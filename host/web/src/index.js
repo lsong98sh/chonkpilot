@@ -14,6 +14,9 @@
 export { default as mq, mqPlugin } from './utils/mq.js'
 export { currentInstanceId } from './utils/instanceState.js'
 
+// 插件 iframe 受控 mq 入口（PLUGIN-UI-1）：插件页 `window.top.ckMq.new(window)`。
+export { createCkMq, installGlobalCkMq } from './plugin-ui/ckMq.js'
+
 export { dialog } from './components/dialog/index.js'
 export { default as DialogShell } from './components/dialog/DialogShell.vue'
 export { Icon, icons } from './components/icon/index.js'
