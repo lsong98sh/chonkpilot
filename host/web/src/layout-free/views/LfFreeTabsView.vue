@@ -6,10 +6,14 @@
     :position="tabPosition"
     :empty-text="emptyText"
     show-close-active
-    :close-active-topic="EventNames.tabsCloseActive"
-    :close-active-payload="{ targetLeafId: leafId }"
     ctx-scope="free"
     :ctx-owner-id="leafId"
+    @activate="onActivate"
+    @close="onClose"
+    @close-active="onCloseActive"
+    @move-front="onMoveFront"
+    @toggle-pin="onTogglePin"
+    @close-mode="onCloseMode"
   >
     <template v-if="tabs.length">
       <div v-for="tab in tabs" v-show="tab.tabId === activeId" :key="tab.tabId" class="pane">
@@ -32,7 +36,7 @@ import LfTabbedContainer from '../components/tabs/LfTabbedContainer.vue'
 import LfViewHost from './LfViewHost.vue'
 import { useRuntimeStore } from '../stores/runtime'
 import { viewIcon, viewLabel } from '../config/views'
-import { EventNames } from '../events/event-names'
+import { activateTab, closeActiveTabs, closeTab, closeTabsMode, moveTabFront, toggleTabPin } from '../stores/actions'
 import { tr } from '../deps.js'
 
 const props = defineProps({
@@ -64,12 +68,28 @@ const tabModels = computed(() =>
     pinned: t.pinned === true,
     title: `${t.label || viewLabel(t.viewKey)}${t.instanceKey ? ` · ${t.instanceKey}` : ''}`,
     closable: t.pinned !== true,
-    topic: EventNames.tabsActivate,
-    payload: { leafId: props.leafId, tabId: t.tabId },
-    closeTopic: EventNames.tabsClose,
-    closePayload: { leafId: props.leafId, tabId: t.tabId },
   })),
 )
+
+/* ── 内联动作（G-89：同进程交互不走 mq）── */
+function onActivate(tab) {
+  activateTab(props.leafId, tab.key)
+}
+function onClose(tab) {
+  closeTab({ leafId: props.leafId, tabId: tab.key })
+}
+function onCloseActive() {
+  closeActiveTabs({ targetLeafId: props.leafId })
+}
+function onMoveFront(tab) {
+  moveTabFront({ scope: 'free', ownerId: props.leafId, key: tab.key })
+}
+function onTogglePin(tab) {
+  toggleTabPin({ scope: 'free', ownerId: props.leafId, key: tab.key })
+}
+function onCloseMode(mode, payload) {
+  closeTabsMode(mode, payload)
+}
 
 function toRef(tab) {
   return { viewKey: tab.viewKey, instanceKey: tab.instanceKey }

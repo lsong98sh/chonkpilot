@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -138,6 +139,31 @@ func isMaximisedWindow(hwnd uintptr) bool {
 	// 仅 SW_SHOWMAXIMIZED(3) 视为最大化；SW_SHOWMINIMIZED(2) 是最小化（见 isMinimizedWindow），
 	// 原实现把 2 并入最大化属误判（最小化窗口会被误报为最大化）。
 	return r != 0 && wp.ShowCmd == 3
+}
+
+// windowNormalPlacement 读取窗口当前放置信息（窗口几何落盘权威校正用，2026-11-04）：
+//   - NormalPosition = 最大化/最小化**之前**的还原边界（物理 px）—— 最大化时前端 WebView2
+//     只能读到最大化几何，落盘会把最大化尺寸当普通尺寸保存 → 下次启动几何失真；
+//   - maximized = ShowCmd == SW_SHOWMAXIMIZED；最小化（SW_SHOWMINIMIZED）按 false 返回
+//     （落盘语义 =「最小化改正常」，启动不最小化）；
+//   - ok=false = GetWindowPlacement 失败（调用方回落前端上报值）。
+func windowNormalPlacement(hwnd uintptr) (x, y, w, h int, maximized, ok bool) {
+	type WINDOWPLACEMENT struct {
+		Length         uint32
+		Flags          uint32
+		ShowCmd        uint32
+		MinPosition    [2]int32
+		MaxPosition    [2]int32
+		NormalPosition [4]int32
+	}
+	var wp WINDOWPLACEMENT
+	wp.Length = uint32(unsafe.Sizeof(wp))
+	r, _, _ := procGetWindowPlacement.Call(hwnd, uintptr(unsafe.Pointer(&wp)))
+	if r == 0 {
+		return 0, 0, 0, 0, false, false
+	}
+	n := wp.NormalPosition
+	return int(n[0]), int(n[1]), int(n[2] - n[0]), int(n[3] - n[1]), wp.ShowCmd == 3, true
 }
 
 // windowState 是前端 SaveWindowState 落盘的窗口几何（prj config 表 window，{"v":"<json>"}）。
@@ -340,6 +366,9 @@ type appHandler struct {
 	authed      func() bool
 	// logDir 是 GUI 文件日志目录（PRODSIM-1 日志窗口经 `/api/log/tail` 读取；空 = 未挂 sink）。
 	logDir string
+	// pluginDataDir 是插件平台数据根（`<root>/plugins/<id>/logs/plugin.log`，G-83 ④）；
+	// 空 = 插件平台未启用（日志窗口只显示宿主）。
+	pluginDataDir string
 	// pluginAssets 提供 `/plugins/<id>/<path>`（插件自持 webui，PLUGIN-UI-1）；nil = 404。
 	pluginAssets *pluginAssetHandler
 	// pluginActions 提供 `/plugins/<id>/api/<action>`（插件 UI 动作面，PLUGIN-UI-1）；nil = 404。
@@ -361,6 +390,8 @@ func (h *appHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handlePublish(w, r)
 	case path == "/api/log/tail":
 		h.serveLogTail(w, r)
+	case path == "/api/log/sources":
+		h.serveLogSources(w, r)
 	case path == "/themes.css":
 		h.serveThemes(w)
 	case strings.HasPrefix(path, "/plugin-ui/"):
@@ -465,8 +496,10 @@ const pluginUIBridgeJS = `(function(){
   });
 })();`
 
-// serveLogTail 返回 GUI 日志文件尾部（日志窗口只读通道，PRODSIM-1）。
-// 只读本进程日志目录下的 gui.log，不接受任意路径（避免变成越权文件读取面）。
+// serveLogTail 返回日志文件尾部（日志窗口只读通道，PRODSIM-1）。
+// source 缺省/`host` = 本进程 gui.log；`plugin:<id>` = 该插件 exe 的 stdout/stderr 日志
+// （`<prjusr>/plugins/<id>/logs/plugin.log`，G-83 ④：外挂后日志不再落 gui.log）。
+// 只接受受控 source（不拼接任意路径，避免变成越权文件读取面）。
 // 查询参数 lines（1..5000，缺省 500）控制返回行数。
 func (h *appHandler) serveLogTail(w http.ResponseWriter, r *http.Request) {
 	if h.logDir == "" {
@@ -479,7 +512,12 @@ func (h *appHandler) serveLogTail(w http.ResponseWriter, r *http.Request) {
 			lines = n
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(h.logDir, guiLogFileName))
+	file, ok := resolveLogFile(h.logDir, h.pluginDataDir, r.URL.Query().Get("source"))
+	if !ok {
+		http.Error(w, "unknown log source", http.StatusBadRequest)
+		return
+	}
+	data, err := os.ReadFile(file)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -494,6 +532,50 @@ func (h *appHandler) serveLogTail(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
+}
+
+// pluginLogIDRe 限定插件 id（与插件数据目录 `<DataDir>/plugins/<id>` 同名）；拒绝 `.` / `..`
+// 与路径分隔符，避免 `source` 变成任意文件读取。
+var pluginLogIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// resolveLogFile 把日志源映射到文件路径："" / "host" → gui.log；
+// "plugin:<id>" → `<pluginDataDir>/plugins/<id>/logs/plugin.log`（pluginDataDir 空 = 拒绝）。
+func resolveLogFile(logDir, pluginDataDir, source string) (string, bool) {
+	switch {
+	case source == "" || source == "host":
+		return filepath.Join(logDir, guiLogFileName), true
+	case strings.HasPrefix(source, "plugin:"):
+		id := strings.TrimPrefix(source, "plugin:")
+		if pluginDataDir == "" || !pluginLogIDRe.MatchString(id) || strings.Contains(id, "..") {
+			return "", false
+		}
+		return filepath.Join(pluginDataDir, "plugins", id, "logs", "plugin.log"), true
+	}
+	return "", false
+}
+
+// serveLogSources 返回日志窗口可选日志源：宿主 + 已存在日志目录的插件（按 id 排序）。
+func (h *appHandler) serveLogSources(w http.ResponseWriter, _ *http.Request) {
+	type src struct {
+		ID    string `json:"id"`
+		Label string `json:"label"`
+	}
+	out := []src{{ID: "host", Label: "宿主"}}
+	if h.pluginDataDir != "" {
+		entries, _ := os.ReadDir(filepath.Join(h.pluginDataDir, "plugins"))
+		for _, e := range entries {
+			if !e.IsDir() || !pluginLogIDRe.MatchString(e.Name()) {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(h.pluginDataDir, "plugins", e.Name(), "logs", "plugin.log")); err != nil {
+				continue
+			}
+			out = append(out, src{ID: "plugin:" + e.Name(), Label: e.Name()})
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 // handlePublish 前端事件 → 本地事件优先，否则桥发布到 mq；
@@ -610,7 +692,7 @@ func (h *appHandler) serveStatic(w http.ResponseWriter, r *http.Request, path st
 		return
 	}
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-	// 与 fileserver 同口径：阻止 MIME 嗅探（经 serveWebResource 一并转发给 WebView2）。
+	// 与 fileserver 同口径：阻止 MIME 嗅探（经拦截器的 responseFromRecorder 一并转发给 WebView2）。
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// 首屏注入（61 §4.6，阶段 2a）：
 	//   - `window.__chonkpilotInstanceId`（既有）：前端 mq.emit 据此给业务 payload 统一补
@@ -690,87 +772,114 @@ func readRequestBody(stream io.Reader, limit int64) (body []byte, tooLarge bool)
 	return body, int64(len(body)) > limit
 }
 
-// serveWebResource 适配 WebView2 请求到 http.Handler。
-func serveWebResource(h http.Handler, c *edge.Chromium, request *edge.ICoreWebView2WebResourceRequest, rawURI string) (*edge.ICoreWebView2WebResourceResponse, error) {
+// webRequestSnapshot 是 WebResourceRequested 回调**在 UI 线程**上从 COM 对象读出的请求快照。
+//
+// 为什么先快照：`ICoreWebView2WebResourceRequest` 是 UI 线程的 COM 对象，回调返回后不得再用；
+// 而 handler 执行必须**移出 UI 线程**（见 serveWebSnapshot 注释），故先把全部入参拷成纯 Go 值。
+type webRequestSnapshot struct {
+	method   string
+	url      string
+	body     []byte
+	pluginID string
+	// tooLarge = 请求体超过上限（调用方直接回 413，不进 handler）。
+	tooLarge bool
+}
+
+// snapshotWebRequest 在调用线程（UI 线程）读取请求方法 / URL / 体 / 白名单请求头。
+func snapshotWebRequest(request *edge.ICoreWebView2WebResourceRequest) webRequestSnapshot {
+	snap := webRequestSnapshot{}
 	method, err := request.GetMethod()
 	if err != nil {
-		return nil, err
+		return snap
 	}
-	var body []byte
+	snap.method = method
+	if url, uerr := request.GetUri(); uerr == nil {
+		snap.url = url
+	}
 	if method == "POST" || method == "PUT" {
-		if stream, err := request.GetContent(); err == nil && stream != nil {
+		if stream, cerr := request.GetContent(); cerr == nil && stream != nil {
 			// 请求体上限（D-26）：无界 ReadAll 会把超大 POST/PUT 体整块缓冲进宿主内存；
 			// 读取上限复用响应方向的 maxRecordedBody（D-07），超出即回 413（响应体超限同款式）。
-			tooLarge := false
-			body, tooLarge = readRequestBody(stream, maxRecordedBody)
-			if tooLarge {
-				return c.CreateWebResourceResponse(
-					[]byte("request body too large"),
-					http.StatusRequestEntityTooLarge,
-					"Payload Too Large",
-					"Content-Type: text/plain; charset=utf-8\r\n",
-				)
-			}
+			snap.body, snap.tooLarge = readRequestBody(stream, maxRecordedBody)
 		}
 	}
-	url, err := request.GetUri()
-	if err != nil {
-		return nil, err
+	// 请求头转发（2026-10-26）：WebResourceRequested 回调里新建的 http.Request **不带**浏览器侧的
+	// 自定义头；插件 UI 动作面 `/plugins/<id>/api/<action>` 依赖 `X-CK-Plugin-Id` 校验来源视图，
+	// 不转发即恒 403（plugin id mismatch）→ 插件配置页保存/清除全部失效。
+	snap.pluginID = pluginIDHeaderValue(request)
+	return snap
+}
+
+// serveWebSnapshot 在**任意 goroutine** 上把请求快照喂给 handler，返回响应记录（不触碰 COM）。
+//
+// 为什么不能在 UI 线程上直接跑 handler（2026-11-02）：`/publish` 是**同步总线请求-响应**
+// （数据面读写 / 插件往返），一次慢请求会把本窗口的 UI 线程整个占住 —— 实测首屏可出现
+// 数十秒的卡顿：页面上**所有** fetch（含静态资源）连带排队超时、点击无响应。
+// 故回调只做快照 + 取 deferral 后立即返回，handler 在后台执行，结果再回 UI 线程投递。
+func serveWebSnapshot(h http.Handler, snap webRequestSnapshot) *recorder {
+	if snap.tooLarge {
+		return &recorder{
+			header: http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
+			body:   []byte("request body too large"),
+			status: http.StatusRequestEntityTooLarge,
+		}
 	}
 	// D-31：直接以 *bytes.Reader 包装 body，省去 `string(body)` 对最大 128MB 请求体的整块
 	// 复制（http.NewRequest 对 *bytes.Reader 同样设置 GetBody/ContentLength，行为一致）。
-	req, err := http.NewRequest(method, url, bytes.NewReader(body))
+	req, err := http.NewRequest(snap.method, snap.url, bytes.NewReader(snap.body))
 	if err != nil {
-		return nil, err
+		return &recorder{
+			header: http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
+			body:   []byte(err.Error()),
+			status: http.StatusBadRequest,
+		}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	// 请求头转发（2026-10-26）：WebResourceRequested 回调里新建的 http.Request **不带**浏览器侧的
-	// 自定义头；插件 UI 动作面 `/plugins/<id>/api/<action>` 依赖 `X-CK-Plugin-Id` 校验来源视图，
-	// 不转发即恒 403（plugin id mismatch）→ 插件配置页保存/清除全部失效。这里按需转发该头
-	// （WebView2 侧经 ICoreWebView2HttpRequestHeaders.GetHeader 读取，读完 Release）。
-	forwardRequestHeaders(req, request)
+	if snap.pluginID != "" {
+		req.Header.Set(pluginIDHeader, snap.pluginID)
+	}
 	rr := &recorder{header: make(http.Header), status: 200}
 	h.ServeHTTP(rr, req)
-	// 响应体超上限（D-07）：原 /publish、/show/ 的响应体无界缓冲内存 → 超限即返回 413，
+	return rr
+}
+
+// responseFromRecorder 在 UI 线程把响应记录转成 WebView2 响应对象（COM）。
+func responseFromRecorder(c *edge.Chromium, rr *recorder) (*edge.ICoreWebView2WebResourceResponse, error) {
+	if rr == nil {
+		return nil, nil
+	}
+	// 请求体 / 响应体超上限（D-07）：原 /publish、/show/ 的响应体无界缓冲内存 → 超限即返回 413，
 	// 防止异常/超大响应体把宿主内存吃满（正常静态资源/发布应答远低于上限）。
 	if rr.truncated {
-		resp, err := c.CreateWebResourceResponse(
+		return c.CreateWebResourceResponse(
 			[]byte("response body too large"),
 			http.StatusRequestEntityTooLarge,
 			"Payload Too Large",
 			"Content-Type: text/plain; charset=utf-8\r\n",
 		)
-		if err != nil {
-			return nil, err
-		}
-		return resp, nil
 	}
 	if rr.header.Get("Content-Type") == "" {
 		rr.header.Set("Content-Type", "text/plain; charset=utf-8")
 	}
-	resp, err := c.CreateWebResourceResponse(rr.body, rr.status, "OK", forwardedHeaders(rr.header))
-	if err != nil {
-		return nil, err
-	}
-	return resp, nil
+	return c.CreateWebResourceResponse(rr.body, rr.status, "OK", forwardedHeaders(rr.header))
 }
 
-// forwardRequestHeaders 把浏览器侧请求头按**白名单**补到适配出的 http.Request。
+// pluginIDHeaderValue 读浏览器侧的 `X-CK-Plugin-Id`（白名单唯一项）并在读完 Release。
 //
 // 现状：WebResourceRequested 回调只给 method/uri/body，`http.NewRequest` 造出的请求**没有**
 // 任何浏览器头；业务侧唯一依赖 = 插件 UI 动作面的 `X-CK-Plugin-Id`（来源视图校验，缺 → 403）。
-// 只转发必需项（不整包透传，避免把 Cookie 等敏感头带进 handler）。
-func forwardRequestHeaders(req *http.Request, request *edge.ICoreWebView2WebResourceRequest) {
+// 只取必需项（不整包透传，避免把 Cookie 等敏感头带进 handler）。
+func pluginIDHeaderValue(request *edge.ICoreWebView2WebResourceRequest) string {
 	headers, err := request.GetHeaders()
 	if err != nil || headers == nil {
-		return
+		return ""
 	}
 	defer headers.Release()
-	for _, name := range []string{pluginIDHeader} {
-		if v, gerr := headers.GetHeader(name); gerr == nil && v != "" {
-			req.Header.Set(name, v)
-		}
+	v, gerr := headers.GetHeader(pluginIDHeader)
+	if gerr != nil {
+		return ""
 	}
+	return v
 }
 
 // forwardedHeaders 把 recorder 收集到的响应头拼成 WebView2 需要的多行格式（`K: V\r\n`）。
@@ -804,7 +913,7 @@ type recorder struct {
 func (r *recorder) Header() http.Header { return r.header }
 
 // Write 追加响应体；累计超 maxRecordedBody 时截断并置 truncated。**不返回 error**（否则上游
-// io.Copy 会因短写提前中断，反而拿不到完整状态）；由 serveWebResource 据 truncated 改返回 413。
+// io.Copy 会因短写提前中断，反而拿不到完整状态）；由 responseFromRecorder 据 truncated 改返回 413。
 func (r *recorder) Write(b []byte) (int, error) {
 	if len(r.body)+len(b) > maxRecordedBody {
 		r.truncated = true

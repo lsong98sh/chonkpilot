@@ -8,7 +8,12 @@ import (
 
 // runningPlugin 造一个运行中的插件条目（测试用：不启进程、不读 manifest 文件）。
 func runningPlugin(id, version string) *Plugin {
-	return &Plugin{ID: id, Manifest: &Manifest{ID: id, Version: version}, status: StatusRunning}
+	return &Plugin{
+		ID:       id,
+		Meta:     &PluginMeta{ID: id},
+		Manifest: &Manifest{ID: id, Version: version},
+		status:   StatusRunning,
+	}
 }
 
 // TestUIAssetHit：宿主 → 插件请求 `plugin/v1/ui.asset.get` → base64 往返后字节一致。
@@ -74,5 +79,12 @@ func TestUIAssetVersion(t *testing.T) {
 	p.mu.Unlock()
 	if got := m.UIAssetVersion("codegraph"); got != "1.0.0#1" {
 		t.Fatalf("重启后 version=%q want 1.0.0#1", got)
+	}
+	// 非 running（禁用 / 已停止）→ 空版本：宿主短缓存必然失效 → 重取 → UIAsset 放行检查返回 404。
+	p.mu.Lock()
+	p.status = StatusDisabled
+	p.mu.Unlock()
+	if got := m.UIAssetVersion("codegraph"); got != "" {
+		t.Fatalf("禁用后 version=%q want 空", got)
 	}
 }

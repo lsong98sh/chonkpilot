@@ -6,23 +6,23 @@
         <span class="ico"><LfIcon name="list-tree" :size="13" /></span>
         <b>布局区</b>
         <span class="grow" />
-        <button class="lf-btn ghost tiny" title="全部展开" v-mq:[EventNames.containerClick].click="() => edit.expandAll()">
+        <button class="lf-btn ghost tiny" title="全部展开" @click="edit.expandAll()">
           ⤢
         </button>
       </div>
-      <div class="pane-body" v-mq:[EventNames.layoutSelectNode].click="{ nodeId: '' }" @contextmenu="onRootContext">
+      <div class="pane-body" @click="selectNode('')" @contextmenu="onRootContext">
         <LfLayoutTree :node="config.draft.layout" :depth="0" />
       </div>
       <div class="pane-foot">
         <button
           class="lf-btn"
-          v-mq:[EventNames.layoutSplit].click="{ nodeId: targetNodeId, direction: 'row' }"
+          @click="splitNode(targetNodeId, 'row')"
         >
           ▥ 左右分割
         </button>
         <button
           class="lf-btn"
-          v-mq:[EventNames.layoutSplit].click="{ nodeId: targetNodeId, direction: 'column' }"
+          @click="splitNode(targetNodeId, 'column')"
         >
           ▤ 上下分割
         </button>
@@ -65,7 +65,7 @@ import LfFreeLayoutContainer from '../../components/layout/LfFreeLayoutContainer
 import { useConfigStore } from '../../stores/config'
 import { useEditStore } from '../../stores/edit'
 import { collectLeaves } from '../../utils/layout'
-import { EventNames } from '../../events/event-names'
+import { selectNode, splitNode } from '../../stores/actions'
 
 const config = useConfigStore()
 const edit = useEditStore()
@@ -137,7 +137,7 @@ function onRootContext(event) {
   padding: 0 8px;
   border-bottom: 1px solid var(--lf-border);
   background: #fbfcfe;
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .pane-head .grow {
@@ -145,7 +145,7 @@ function onRootContext(event) {
 }
 
 .pane-head .hint {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
   margin-left: 6px;
 }

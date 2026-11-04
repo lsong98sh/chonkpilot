@@ -95,6 +95,11 @@ const (
 
 	idiApplication = 32512
 
+	// appIconResourceID 是 exe 内 RT_GROUP_ICON 的资源号：由构建脚本用 rsrc 从
+	// `image/favicon-multi-size.ico` 生成 `src/desktop/rsrc_windows_amd64.syso`（脚本可执行文件的首个
+	// 图标组固定为 1，见 rsrc `Embed` 的 newid()）。托盘图标即取它。
+	appIconResourceID = 1
+
 	// 菜单命令 id 段。
 	cmdShowLog     = 1
 	cmdOpenProject = 2
@@ -241,7 +246,12 @@ func (t *tray) setup() error {
 	}
 	t.hwnd = hwnd
 
-	hIcon, _, _ := procLoadIconW.Call(0, idiApplication)
+	// 托盘图标 = exe 内嵌图标资源（与 exe 图标同源，见 appIconResourceID）；
+	// 资源缺失（未生成 syso 的构建）时回落系统缺省应用图标。
+	hIcon, _, _ := procLoadIconW.Call(hInst, appIconResourceID)
+	if hIcon == 0 {
+		hIcon, _, _ = procLoadIconW.Call(0, idiApplication)
+	}
 	t.hIcon = hIcon
 
 	trayMu.Lock()

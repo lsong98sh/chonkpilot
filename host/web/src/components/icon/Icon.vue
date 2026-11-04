@@ -51,7 +51,11 @@ const style = computed(() => ({ fontSize: props.size + 'px', color: props.color 
   display: block;
 }
 .b-icon.is-loading :deep(svg) {
-  animation: b-icon-spin 0.7s linear infinite;
+  /* 2026-11-03 实测：`linear infinite` 旋转会让 WebView2 持续以 ~60fps 推进合成帧
+   *（宿主 UI 线程 CPU 70–85%、WM_NULL 探针 >500ms → 窗口卡顿）。
+   * 改为 8 段阶梯（≈10fps）+ 有限次数（≈12s）：短加载仍可见转圈，长驻「加载中 / 启动中」
+   * 会自动停住（状态文案仍在），避免任何无限动画长期占用渲染帧。 */
+  animation: b-icon-spin 0.8s steps(8, end) 15;
 }
 .b-icon.is-missing {
   line-height: 1;

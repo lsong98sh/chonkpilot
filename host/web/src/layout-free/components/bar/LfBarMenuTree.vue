@@ -15,7 +15,7 @@
           <button
             class="menu-row has-child"
             :class="{ active: edit.dropdowns[`menu-${node.id}`] }"
-            v-mq:[EventNames.dropdownToggle].click="(e) => ({ key: `menu-${node.id}`, keep: openAncestors(e) })"
+            @click="(e) => toggleDropdown(`menu-${node.id}`, openAncestors(e))"
           >
             <LfIcon class="ico" :name="node.icon || 'folder-open'" :size="13" />
             <span class="lbl">{{ node.label }}</span>
@@ -25,13 +25,13 @@
         <LfBarMenuTree :nodes="node.children" />
       </LfDropdown>
 
-      <!-- 叶子：有命令 → 发布 mq 并关闭下拉；无命令 → 禁用 -->
+      <!-- 叶子：有命令 → 执行并关闭下拉；无命令 → 禁用 -->
       <button
         v-else
         class="menu-row"
-        :class="{ disabled: !mqRoute(node) }"
-        :disabled="!mqRoute(node)"
-        v-mq:[mqTopic(node)].click="() => onLeafClick(node)"
+        :class="{ disabled: !hasCommand(node) }"
+        :disabled="!hasCommand(node)"
+        @click="onLeafClick(node)"
       >
         <LfIcon class="ico" :name="node.icon || 'dot'" :size="13" />
         <span class="lbl">{{ node.label }}</span>
@@ -44,9 +44,9 @@
 <script setup>
 import { computed } from 'vue'
 import LfDropdown from '../../components/ui/LfDropdown.vue'
-import { EventNames } from '../../events/event-names'
-import { commandToMq } from '../../utils/commands'
+import { runCommand } from '../../utils/commands'
 import { useEditStore } from '../../stores/edit'
+import { toggleDropdown } from '../../stores/actions'
 
 defineOptions({ name: 'LfBarMenuTree' })
 
@@ -64,22 +64,18 @@ function isSubmenu(node) {
   return Array.isArray(node.children) && node.children.length > 0
 }
 
-function mqRoute(node) {
-  return commandToMq(node.command)
-}
-
-function mqTopic(node) {
-  return mqRoute(node)?.topic ?? EventNames.containerClick
-}
-
-function mqPayload(node) {
-  return mqRoute(node)?.payload ?? null
+/** 是否有可执行命令（`publish-mq` 必须带 topic） */
+function hasCommand(node) {
+  const cmd = node?.command
+  if (!cmd || !cmd.type) return false
+  if (cmd.type === 'publish-mq') return Boolean(cmd.topic)
+  return true
 }
 
 /** 点击叶子条目：先收起整条下拉，再执行命令 */
 function onLeafClick(node) {
   edit.closeDropdowns()
-  return mqPayload(node)
+  runCommand(node?.command)
 }
 
 /** 当前展开的祖先下拉链：沿 DOM 祖先链收集 data-dropdown-name（展开子菜单时保持父菜单不关） */

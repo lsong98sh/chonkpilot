@@ -68,6 +68,15 @@ type CallContext struct {
 	TopSession string `json:"top_session"`
 	Parent     string `json:"parent"`
 	Purpose    string `json:"purpose"`
+	// Sandbox 是本次调用的可写白名单（gateway 在开关开启时注入；nil = 未启用沙箱 → 插件不校验）。
+	Sandbox *SandboxPolicy `json:"sandbox,omitempty"`
+}
+
+// SandboxPolicy 是 `_meta.chonkpilot.sandbox` 的形状（C3，2026-11-03）：
+// 写操作只允许落在 WritableDirs 内（递归；读取不受限）。
+type SandboxPolicy struct {
+	Enabled      bool     `json:"enabled"`
+	WritableDirs []string `json:"writable_dirs"`
 }
 
 // ToolFunc 是工具实现。
@@ -106,6 +115,9 @@ type Plugin struct {
 	cfgMu sync.RWMutex
 	cfg   *Config
 	mf    *Manifest
+
+	// manifestRaw = 插件自读的完整 manifest（D12）：随 `plugin.hello` 上报给宿主。
+	manifestRaw json.RawMessage
 
 	httpSrv  *http.Server
 	mcpURL   string
@@ -161,11 +173,12 @@ func New(opts Options) (*Plugin, error) {
 		subjects: map[string]SubjectHandler{},
 		ui:       map[string]any{},
 	}
+	// D12：完整 manifest 由插件自读，随 hello 上报（宿主不再读目录里的完整 manifest）。
+	p.manifestRaw, p.mf = loadManifestRaw()
 	if err := p.hello(dialCtx); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	p.mf = loadManifest()
 	p.cfg = loadConfig(p.mf)
 	// 宿主保存配置后会发 plugin.config.changed（反向请求）→ 重新读取 config/secrets。
 	p.requests["plugin.config.changed"] = func(_ context.Context, _ map[string]any) (any, error) {
@@ -185,6 +198,9 @@ func (p *Plugin) hello(ctx context.Context) error {
 	payload := map[string]any{"id": p.opts.ID, "name": p.opts.Name, "version": p.opts.Version}
 	if p.opts.Features != nil {
 		payload["features"] = p.opts.Features
+	}
+	if len(p.manifestRaw) > 0 {
+		payload["manifest"] = p.manifestRaw
 	}
 	res, err := p.conn.Call(ctx, "plugin.hello", payload)
 	if err != nil {
@@ -338,13 +354,13 @@ func (p *Plugin) ReportStatus(ctx context.Context, state, detail string) error {
 	return err
 }
 
-// PublishUI 推送一条插件 UI 事件（`plugin.publish`；topic 固定 `plugin-ui-event`）。
+// PublishUI 推送一条插件 UI 事件（`plugin.publish`；topic 固定 `plugin-event`）。
 //
 // instanceID 为空 = 广播给所有窗口（旧口径）；非空 = **只投给该窗口实例**（PLUGIN-INSTANCE-1）。
 // instanceID 必须是**承载插件页的窗口实例**（前端拼进 iframe URL 的 `instance_id`），
 // 不是插件进程自己的实例 id（两者是不同命名空间，混用会投错窗口）。
 func (p *Plugin) PublishUI(ctx context.Context, instanceID string, payload any) error {
-	args := map[string]any{"topic": "plugin-ui-event", "payload": payload}
+	args := map[string]any{"topic": "plugin-event", "payload": payload}
 	if instanceID != "" {
 		args["instance_id"] = instanceID
 	}

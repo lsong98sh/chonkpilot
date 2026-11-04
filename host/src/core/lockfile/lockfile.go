@@ -1,7 +1,8 @@
-// Package lockfile 提供**跨进程文件锁**原语（`LockFileEx` 模式抽象到共用处），
-// 当前用于「同 work-dir 只允许单实例」的启动占用校验（I-74；CLI × GUI 共库冲突（D-45）复用同一原语）。
-// 注：llm/server 的 per-session 文件锁已于 2026-10-27 删除（TURNRUN-1 批次 1：桌面进程单例改为
-// CreateMutexW，进程内互斥由 runner 注册表 `busy` 承担）。
+// Package lockfile 提供**跨进程文件锁**原语（`LockFileEx` 模式抽象到共用处）。
+// 注（2026-10-29 TOPO-1 §2.22.6）：桌面进程单例已改由 `singleinstance`（实例 UDS socket 独占
+// listen）保证，本包的 `AcquireWorkDir` / `AcquirePrjUsr` 已无生产调用点（仅测试与常量使用）；
+// llm/server 的 per-session 文件锁已于 2026-10-27 删除（TURNRUN-1 批次 1：进程内互斥由 runner
+// 注册表 `busy` 承担）。
 //
 // 语义：非阻塞获取；已被其它进程持有 → `ErrBusy`；进程崩溃由 OS 自动释放（Windows
 // LockFileEx 句柄随进程回收）——**不依赖 sticky 锁文件**（文件本身可残留，锁不残留）。

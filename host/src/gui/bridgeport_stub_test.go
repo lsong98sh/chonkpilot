@@ -25,6 +25,7 @@ func (s *stubBridge) SetProjectOpener(func(string) error) {}
 func (s *stubBridge) SetDataOffline(bool)    {}
 func (s *stubBridge) SetDevToolsOpener(func()) {}
 func (s *stubBridge) SetWindowResizer(func(uintptr)) {}
+func (s *stubBridge) SetWindowPlacementSource(func() (int, int, int, int, bool, bool)) {}
 func (s *stubBridge) SetInstanceExitSuppressed(bool) {}
 func (s *stubBridge) SetNoInstance()         {}
 func (s *stubBridge) SetParentInstance(string) {}

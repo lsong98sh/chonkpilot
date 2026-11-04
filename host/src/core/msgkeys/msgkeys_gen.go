@@ -160,6 +160,7 @@ const (
 	TopicLlmInboxList                     = "llm-inbox-list"
 	TopicLlmInboxDiscard                  = "llm-inbox-discard"
 	TopicLlmInboxPromote                  = "llm-inbox-promote"
+	TopicLlmInboxRevert                   = "llm-inbox-revert"
 	TopicLlmCancel                        = "llm-cancel"
 	TopicAskUserReply                     = "ask-user-reply"
 	TopicToolRetry                        = "tool-retry"
@@ -176,11 +177,12 @@ const (
 	TopicSessionComplete                  = "session-complete"
 	TopicSessionRetry                     = "session-retry"
 	TopicSessionInterrupted               = "session-interrupted"
-	TopicSessionCompress                  = "session-compress"
 	TopicSessionAsk                       = "session-ask"
 	TopicSessionTurnStart                 = "session-turn-start"
+	TopicSessionInboxChanged              = "session-inbox-changed"
 	TopicSessionNew                       = "session-new"
 	TopicSubchatOpened                    = "subchat-opened"
+	TopicSessionRunningList               = "session-running-list"
 	TopicSubchatList                      = "subchat-list"
 	TopicSubchatFinish                    = "subchat-finish"
 	TopicSubchatContinue                  = "subchat-continue"
@@ -221,6 +223,8 @@ const (
 	TopicVftsDictGet                      = "vfts.dict.get"
 	TopicVftsDictSet                      = "vfts.dict.set"
 	TopicVftsReindex                      = "vfts.reindex"
+	TopicVftsSessionQuery                 = "vfts.session.query"
+	TopicVftsSessionReindex               = "vfts.session.reindex"
 	TopicProjectConfigOpen                = "project-config-open"
 	TopicPreviewTabOpen                   = "preview-tab-open"
 )
@@ -271,6 +275,7 @@ const (
 	GuiWindowStatusResultMinimized = "minimized"
 
 	// gui.window.open-chat · payload
+	GuiWindowOpenChatPayloadDialogId  = "dialog_id"
 	GuiWindowOpenChatPayloadSessionId = "session_id"
 
 	// gui.window.open-chat · result
@@ -314,7 +319,8 @@ const (
 	GuiDirOpenResultOk = "ok"
 
 	// gui.recent.list · result
-	GuiRecentListResultDirs = "dirs"
+	GuiRecentListResultDefaultDir = "default_dir"
+	GuiRecentListResultDirs       = "dirs"
 
 	// gui.recent.remove · payload
 	GuiRecentRemovePayloadPath = "path"
@@ -888,11 +894,13 @@ const (
 	DataSessionEnsureSessionPayloadKind            = "kind"
 	DataSessionEnsureSessionPayloadLifecycle       = "lifecycle"
 	DataSessionEnsureSessionPayloadLlm             = "llm"
+	DataSessionEnsureSessionPayloadOrigin          = "origin"
 	DataSessionEnsureSessionPayloadParentSessionId = "parent_session_id"
 	DataSessionEnsureSessionPayloadPlaybook        = "playbook"
 	DataSessionEnsureSessionPayloadPurpose         = "purpose"
 	DataSessionEnsureSessionPayloadScenarioId      = "scenario_id"
 	DataSessionEnsureSessionPayloadSessionId       = "session_id"
+	DataSessionEnsureSessionPayloadTitle           = "title"
 
 	// data-session-ensure-session · result
 	DataSessionEnsureSessionResultDialogId = "dialog_id"
@@ -1274,10 +1282,12 @@ const (
 	LlmInboxAddPayloadContent        = "content"
 	LlmInboxAddPayloadEffort         = "effort"
 	LlmInboxAddPayloadIdempotencyKey = "idempotency_key"
+	LlmInboxAddPayloadInsert         = "insert"
 	LlmInboxAddPayloadInstanceId     = "instance_id"
 	LlmInboxAddPayloadLlm            = "llm"
 	LlmInboxAddPayloadScenarioId     = "scenario_id"
 	LlmInboxAddPayloadSession        = "session"
+	LlmInboxAddPayloadSource         = "source"
 	LlmInboxAddPayloadThink          = "think"
 	LlmInboxAddPayloadTurn           = "turn"
 
@@ -1304,11 +1314,20 @@ const (
 
 	// llm-inbox-promote · payload
 	LlmInboxPromotePayloadId         = "id"
+	LlmInboxPromotePayloadIds        = "ids"
 	LlmInboxPromotePayloadInstanceId = "instance_id"
 
 	// llm-inbox-promote · result
 	LlmInboxPromoteResultOk   = "ok"
 	LlmInboxPromoteResultType = "type"
+
+	// llm-inbox-revert · payload
+	LlmInboxRevertPayloadId         = "id"
+	LlmInboxRevertPayloadInstanceId = "instance_id"
+
+	// llm-inbox-revert · result
+	LlmInboxRevertResultOk   = "ok"
+	LlmInboxRevertResultType = "type"
 
 	// llm-cancel · payload
 	LlmCancelPayloadSession = "session"
@@ -1472,15 +1491,6 @@ const (
 	SessionInterruptedEventSession             = "session"
 	SessionInterruptedEventTurn                = "turn"
 
-	// session-compress · event
-	SessionCompressEventDialogId        = "dialog_id"
-	SessionCompressEventInstanceId      = "instance_id"
-	SessionCompressEventLastTurn        = "last_turn"
-	SessionCompressEventMaxContextToken = "max_context_token"
-	SessionCompressEventMaxOutputToken  = "max_output_token"
-	SessionCompressEventSession         = "session"
-	SessionCompressEventSnapshotTurn    = "snapshot_turn"
-
 	// session-ask · event
 	SessionAskEventAnswer      = "answer"
 	SessionAskEventAnswered    = "answered"
@@ -1502,6 +1512,12 @@ const (
 	SessionTurnStartEventSession    = "session"
 	SessionTurnStartEventTurn       = "turn"
 
+	// session-inbox-changed · event
+	SessionInboxChangedEventAction     = "action"
+	SessionInboxChangedEventIds        = "ids"
+	SessionInboxChangedEventInstanceId = "instance_id"
+	SessionInboxChangedEventSession    = "session"
+
 	// session-new · event
 	SessionNewEventDialogId        = "dialog_id"
 	SessionNewEventInstanceId      = "instance_id"
@@ -1514,6 +1530,9 @@ const (
 	SubchatOpenedEventPurpose         = "purpose"
 	SubchatOpenedEventSessionId       = "session_id"
 	SubchatOpenedEventTitle           = "title"
+
+	// session-running-list · result
+	SessionRunningListResultList = "list"
 
 	// subchat-list · payload
 	SubchatListPayloadParentId = "parent_id"
@@ -1849,6 +1868,25 @@ const (
 	VftsReindexResultOk      = "ok"
 	VftsReindexResultStarted = "started"
 
+	// vfts.session.query · payload
+	VftsSessionQueryPayloadInstanceId = "instance_id"
+	VftsSessionQueryPayloadLimit      = "limit"
+	VftsSessionQueryPayloadQuery      = "query"
+	VftsSessionQueryPayloadSessionId  = "session_id"
+
+	// vfts.session.query · result
+	VftsSessionQueryResultError   = "error"
+	VftsSessionQueryResultOk      = "ok"
+	VftsSessionQueryResultReason  = "reason"
+	VftsSessionQueryResultResults = "results"
+
+	// vfts.session.reindex · payload
+	VftsSessionReindexPayloadInstanceId = "instance_id"
+
+	// vfts.session.reindex · result
+	VftsSessionReindexResultOk      = "ok"
+	VftsSessionReindexResultStarted = "started"
+
 	// project-config-open · payload
 	ProjectConfigOpenPayloadTab = "tab"
 
@@ -1861,6 +1899,7 @@ const (
 // ── 通用字段常量（全部字段名并集，跨主题共用；镜像 JS FieldKeys）──
 const (
 	FieldAccepted            = "accepted"
+	FieldAction              = "action"
 	FieldActivated           = "activated"
 	FieldAgent               = "agent"
 	FieldAgents              = "agents"
@@ -1906,6 +1945,7 @@ const (
 	FieldCustom              = "custom"
 	FieldData                = "data"
 	FieldDataDir             = "data_dir"
+	FieldDefaultDir          = "default_dir"
 	FieldDeleted             = "deleted"
 	FieldDeletedAt           = "deleted_at"
 	FieldDescription         = "description"
@@ -1947,6 +1987,7 @@ const (
 	FieldIncludeClosed       = "include_closed"
 	FieldIncludeSnapshot     = "include_snapshot"
 	FieldInitGit             = "init_git"
+	FieldInsert              = "insert"
 	FieldInstanceId          = "instance_id"
 	FieldIsDir               = "is_dir"
 	FieldIsError             = "isError"
@@ -1954,7 +1995,6 @@ const (
 	FieldKey                 = "key"
 	FieldKeys                = "keys"
 	FieldKind                = "kind"
-	FieldLastTurn            = "last_turn"
 	FieldLatencyMs           = "latency_ms"
 	FieldLayout              = "layout"
 	FieldLevel               = "level"
@@ -1964,8 +2004,6 @@ const (
 	FieldLlm                 = "llm"
 	FieldLogDir              = "logDir"
 	FieldMatch               = "match"
-	FieldMaxContextToken     = "max_context_token"
-	FieldMaxOutputToken      = "max_output_token"
 	FieldMaximized           = "maximized"
 	FieldMcpServer           = "mcp_server"
 	FieldMcpServers          = "mcpServers"
@@ -2057,7 +2095,6 @@ const (
 	FieldSessionId           = "session_id"
 	FieldShadow              = "shadow"
 	FieldSnapshot            = "snapshot"
-	FieldSnapshotTurn        = "snapshot_turn"
 	FieldSource              = "source"
 	FieldSpecPath            = "spec_path"
 	FieldStart               = "start"

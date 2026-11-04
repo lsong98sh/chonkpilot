@@ -18,7 +18,7 @@
             <button
               class="icon-btn"
               title="内容设置"
-              v-mq:[EventNames.editorOpen].click="{ tab: 'layout' }"
+              @click="openEditor('layout')"
             >
               <LfIcon name="settings" :size="15" />
             </button>
@@ -62,8 +62,7 @@ import LfContentSettingsDialog from '../components/settings/LfContentSettingsDia
 import { useConfigStore } from '../stores/config'
 import { useEditStore } from '../stores/edit'
 import { useRuntimeStore } from '../stores/runtime'
-import { EventNames } from '../events/event-names'
-import { getMq } from '../deps.js'
+import { openEditor, closeEditor, saveEditor, closeAllDropdowns } from '../stores/actions'
 
 const config = useConfigStore()
 const edit = useEditStore()
@@ -79,10 +78,10 @@ const statusBar = computed(() => config.renderBar('statusbar'))
 function onKeydown(e) {
   if (e.key === 'Escape') {
     edit.closeContextMenu()
-    getMq().emit(EventNames.dropdownCloseAll)
+    closeAllDropdowns()
     if (edit.open) {
       if (edit.showJson) edit.showJson = false
-      else getMq().emit(EventNames.editorClose)
+      else closeEditor()
     } else if (runtime.drawers.length) {
       runtime.closeAllDrawers()
     }
@@ -91,7 +90,7 @@ function onKeydown(e) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
     if (!edit.open) return
     e.preventDefault()
-    getMq().emit(EventNames.editorSave)
+    saveEditor()
   }
 }
 

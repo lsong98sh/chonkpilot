@@ -12,7 +12,8 @@
  *   mq.post('editor-save', showSuccess)
  *   mq.emit('editor-save', payload)
  *
- * Vue 指令 v-mq（本工程**所有点击/交互一律走它**，模板里不出现 @click）：
+ * Vue 指令 v-mq（G-89 起布局域内部交互**不再使用**，改由 `stores/actions.js` 直调；
+ * 指令仅保留给 standalone 演示与极少数跨边界场景）：
  *   v-mq:[topic].[phase].[stop].[prevent].[once]="payload|handler"
  *   - .on/.pre/.post/.error/.final → 订阅模式，绑定值为处理函数；
  *   - 其它（缺省 .click）→ 触发模式，绑定值为 payload，DOM 事件触发 mq.emit(topic, payload)。

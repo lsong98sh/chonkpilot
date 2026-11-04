@@ -11,9 +11,9 @@
           :data-tab-key="tab.key"
           :data-pinned="tab.pinned === true ? 'true' : 'false'"
           :title="tab.title"
-          v-mq:[tab.topic].click="tab.payload"
-          v-mq:[tab.topic].dblclick="() => pinPayload(tab)"
-          v-mq:[EventNames.tabMenuOpen].contextmenu="(e) => ctxPayload(tab, e)"
+          @click="emit('activate', tab)"
+          @dblclick="emit('togglePin', tab)"
+          @contextmenu="openCtx(tab, $event)"
         >
           <LfIcon v-if="tab.pinned" class="tab-pin" name="pin" :size="11" />
           <LfIcon :name="tab.icon" :size="13" class="tab-ico" />
@@ -23,7 +23,7 @@
             v-if="tab.closable"
             class="tab-close"
             :title="tr('container.tabsClose')"
-            v-mq:[EventNames.tabsClose].click.stop="{ scope: ctxScope, ownerId: ctxOwnerId, key: tab.key }"
+            @click.stop="emit('close', tab)"
           >
             ✕
           </button>
@@ -38,7 +38,7 @@
         class="tab-more"
         :class="{ open: moreOpen }"
         :title="tr('container.tabsMoreTip')"
-        v-mq:[EventNames.containerClick].click="() => toggleMore()"
+        @click="toggleMore"
       >
         <LfIcon name="ellipsis" :size="14" />
         <span v-if="hiddenCount" class="tab-more-count">{{ hiddenCount }}</span>
@@ -49,7 +49,7 @@
           class="lf-btn ghost tiny"
           :title="tr('container.tabsCloseActive')"
           :disabled="activeIndex < 0"
-          v-mq:[closeActiveTopic].click="closeActivePayload"
+          @click="emit('closeActive')"
         >
           <LfIcon name="x" :size="12" />
         </button>
@@ -68,7 +68,7 @@
         :ref="setMorePopRef"
         class="tab-more-pop"
         :style="morePopStyle"
-        v-mq:[EventNames.containerClick].mousedown.stop
+        @mousedown.stop
       >
         <div class="tab-more-title">{{ tr('container.tabsAll', { count: displayTabs.length }) }}</div>
         <div class="tab-more-list">
@@ -78,7 +78,7 @@
             class="tab-more-item"
             :class="{ active: tab.key === activeKey }"
             :title="tab.title"
-            v-mq:[EventNames.tabsMoveFront].click="() => selectFromMore(tab)"
+            @click="selectFromMore(tab)"
           >
             <LfIcon v-if="tab.pinned" class="tab-pin" name="pin" :size="11" />
             <LfIcon :name="tab.icon" :size="13" />
@@ -88,7 +88,7 @@
               v-if="tab.closable"
               class="tab-more-close"
               :title="tr('container.tabsClose')"
-              v-mq:[EventNames.tabsClose].click.stop="{ scope: ctxScope, ownerId: ctxOwnerId, key: tab.key }"
+              @click.stop="emit('close', tab)"
             >
               ✕
             </button>
@@ -105,44 +105,44 @@
       <div
         v-if="menu.visible && menu.ownerId === ctxOwnerId"
         class="tab-ctx-mask"
-        v-mq:[EventNames.tabMenuClose].mousedown
+        @mousedown="edit.closeTabMenu()"
       >
         <div
           class="tab-ctx"
           :style="{ left: `${menu.x}px`, top: `${menu.y}px` }"
-          v-mq:[EventNames.containerClick].mousedown.stop
+          @mousedown.stop
         >
-          <button class="tab-ctx-item" v-mq:[EventNames.tabsPin].click="() => runMenu()">
+          <button class="tab-ctx-item" @click="menuAction('pin')">
             <LfIcon :name="menuTabPinned ? 'pin-off' : 'pin'" :size="12" />
             {{ menuTabPinned ? tr('container.menuUnpin') : tr('container.menuPin') }}
           </button>
           <div class="tab-ctx-sep" />
-          <button class="tab-ctx-item" v-mq:[EventNames.tabsCloseThis].click="() => runMenu()">
+          <button class="tab-ctx-item" @click="menuAction('this')">
             <LfIcon name="x" :size="12" /> {{ tr('container.menuCloseThis') }}
           </button>
           <button
             class="tab-ctx-item"
             :disabled="!canCloseLeft"
-            v-mq:[EventNames.tabsCloseLeft].click="() => runMenu()"
+            @click="menuAction('left')"
           >
             <LfIcon name="arrow-left-to-line" :size="12" /> {{ tr('container.menuCloseLeft') }}
           </button>
           <button
             class="tab-ctx-item"
             :disabled="!canCloseRight"
-            v-mq:[EventNames.tabsCloseRight].click="() => runMenu()"
+            @click="menuAction('right')"
           >
             <LfIcon name="arrow-right-to-line" :size="12" /> {{ tr('container.menuCloseRight') }}
           </button>
           <button
             class="tab-ctx-item"
             :disabled="!canCloseOthers"
-            v-mq:[EventNames.tabsCloseOthers].click="() => runMenu()"
+            @click="menuAction('others')"
           >
             <LfIcon name="copy" :size="12" /> {{ tr('container.menuCloseOthers') }}
           </button>
           <div class="tab-ctx-sep" />
-          <button class="tab-ctx-item danger" v-mq:[EventNames.tabsCloseAll].click="() => runMenu()">
+          <button class="tab-ctx-item danger" @click="menuAction('all')">
             <LfIcon name="trash-2" :size="12" /> {{ tr('container.menuCloseAll') }}
           </button>
         </div>
@@ -154,7 +154,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref } from 'vue'
 import { useEditStore } from '../../stores/edit'
-import { EventNames } from '../../events/event-names'
 import { tr } from '../../deps.js'
 
 /**
@@ -169,7 +168,7 @@ import { tr } from '../../deps.js'
  *     （只改内部显示顺序 + 派发选中事件，不改外部传入的 tabs 顺序）。
  */
 const props = defineProps({
-  /** [{ key, label, icon, instanceKey, title, closable, pinned, topic, payload, closeTopic, closePayload }] */
+  /** [{ key, label, icon, instanceKey, title, closable, pinned }] */
   tabs: { type: Array, default: () => [] },
   /** 当前激活 key（'' = 无） */
   activeKey: { type: String, default: '' },
@@ -179,13 +178,17 @@ const props = defineProps({
   position: { type: String, default: 'top' },
   emptyText: { type: String, default: '' },
   showCloseActive: { type: Boolean, default: false },
-  closeActiveTopic: { type: String, default: '' },
-  closeActivePayload: { type: [Object, Function, String, Number, Boolean], default: null },
   /** 右键菜单 / 溢出弹框作用域：'free'（自由容器 key = tabId）| 'fixed'（固定容器 key = 标签 key） */
   ctxScope: { type: String, default: 'free' },
   /** 作用域所有者 id（自由容器 = 区域 id / 固定容器 = 节点 id） */
   ctxOwnerId: { type: String, default: '' },
 })
+
+/**
+ * G-89：标签容器不再发布 `lf-*` 主题，交互一律以事件交给父视图
+ * （父视图直接调用 runtime / config store 动作）。
+ */
+const emit = defineEmits(['activate', 'close', 'closeActive', 'moveFront', 'togglePin', 'closeMode'])
 
 const edit = useEditStore()
 const isVertical = computed(() => props.position === 'left' || props.position === 'right')
@@ -298,25 +301,25 @@ function toggleMore() {
   if (edit.tabMore[props.ctxOwnerId]) nextTick(computeMorePop)
 }
 
-/** 弹框里选中：派发「移到首位」命令（由 store 真正重排，见 mqCommands 的 tabs-move-front） */
+/** 弹框里选中：收起弹框，并把「移到首位」交给父视图（由 store 真正重排） */
 function selectFromMore(tab) {
   edit.closeTabMore()
-  return { scope: props.ctxScope, ownerId: props.ctxOwnerId, key: tab.key }
+  emit('moveFront', tab)
 }
 
 /* ── 右键菜单 ──────────────────────────────────────────── */
-function ctxPayload(tab, e) {
-  // 打开菜单（写 edit store），并把点击坐标带上，由 tab-menu 订阅者落到菜单位置
+function openCtx(tab, e) {
+  // 打开菜单（写 edit store），并把点击坐标带上 → 由 tab 容器落到菜单位置
   edit.openTabMenu(props.ctxScope, props.ctxOwnerId, tab.key, e.clientX, e.clientY)
-  return { scope: props.ctxScope, ownerId: props.ctxOwnerId, key: tab.key, x: e.clientX, y: e.clientY }
 }
 
-/** 菜单项通用载荷：先取值、再收起菜单（顺序不能反，否则读到空菜单态） */
-function runMenu() {
+/** 菜单项通用：先取值、再收起菜单（顺序不能反，否则读到空菜单态），然后派发给父视图 */
+function menuAction(mode) {
   const m = menu.value
   const payload = { scope: m.scope, ownerId: m.ownerId, key: m.key }
   edit.closeTabMenu()
-  return payload
+  if (mode === 'pin') emit('togglePin', payload)
+  else emit('closeMode', mode, payload)
 }
 
 /* ── 右键菜单可用性（对应 VS Code / 参考工程的口径：没有可关的就禁用）── */
@@ -354,10 +357,6 @@ const canCloseOthers = computed(() => {
   if (i < 0) return false
   return hasClosable(displayTabs.value.filter((_, idx) => idx !== i))
 })
-
-function pinPayload(tab) {
-  return { scope: props.ctxScope, ownerId: props.ctxOwnerId, key: tab.key }
-}
 
 /* ── 生命周期：ResizeObserver + 窗口 resize + 点外关闭 ──── */
 let ro = null
@@ -528,8 +527,11 @@ onBeforeUnmount(() => {
 }
 
 .tab-txt {
+  /* flex 子项显式 min-width:0：长 label 才能走省略号，而不是换行 / 溢出 */
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tab-key {

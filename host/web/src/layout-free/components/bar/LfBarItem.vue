@@ -1,6 +1,6 @@
 <template>
-  <div class="bar-item-shell">
-    <!-- view：栏里内嵌一个 view，宽 / 高可配 -->
+  <div class="bar-item-shell" :style="shellStyle" :data-pct="!item.grow && pctWidth ? '1' : undefined">
+    <!-- view：栏里内嵌一个 view，宽 / 高可配（px 或 %） -->
     <div v-if="item.kind === 'view'" class="bar-view" :class="{ grow: item.grow }" :style="viewStyle" :title="item.tooltip || item.label">
       <LfViewHost :view-ref="viewRef" />
     </div>
@@ -12,7 +12,7 @@
       :class="[`style-${item.style}`]"
       :title="item.tooltip || item.label"
       :disabled="item.disabled"
-      v-mq:[topic].click="() => payload"
+      @click="onCommand"
     >
       <LfIcon v-if="item.style !== 'text'" :name="item.icon ?? ''" :size="15" fallback="·" />
       <span v-if="item.style !== 'icon'" class="lbl">{{ item.label }}</span>
@@ -26,11 +26,11 @@
           :class="[`style-${item.style}`, { active: isOpen }]"
           :title="item.tooltip || item.label"
           :disabled="item.disabled"
-          v-mq:[EventNames.dropdownToggle].click="{ key: `bar-${item.id}` }"
+          @click="toggleDropdown(`bar-${item.id}`)"
         >
           <LfIcon v-if="item.style !== 'text'" :name="item.icon ?? ''" :size="15" fallback="·" />
           <span v-if="item.style !== 'icon'" class="lbl">{{ item.label }}</span>
-          <LfIcon class="caret" name="chevron-down" :size="11" />
+          <LfIcon v-if="item.style !== 'icon'" class="caret" name="chevron-down" :size="11" />
         </button>
       </template>
       <LfBarMenuTree :nodes="item.children ?? []" />
@@ -43,9 +43,9 @@ import { computed } from 'vue'
 import LfDropdown from '../../components/ui/LfDropdown.vue'
 import LfBarMenuTree from './LfBarMenuTree.vue'
 import LfViewHost from '../../views/LfViewHost.vue'
-import { EventNames } from '../../events/event-names'
-import { commandToMq } from '../../utils/commands'
+import { runCommand } from '../../utils/commands'
 import { useEditStore } from '../../stores/edit'
+import { toggleDropdown } from '../../stores/actions'
 
 const props = defineProps({
   /** 栏条目（button | menu | view） */
@@ -57,9 +57,10 @@ const props = defineProps({
 const edit = useEditStore()
 const isOpen = computed(() => edit.dropdowns[`bar-${props.item.id}`] === true)
 
-const route = computed(() => commandToMq(props.item.command))
-const topic = computed(() => route.value?.topic ?? EventNames.containerClick)
-const payload = computed(() => route.value?.payload ?? null)
+/** 按钮条目：直接执行配置里的命令（G-89：同进程不走 mq） */
+function onCommand() {
+  runCommand(props.item.command)
+}
 
 /* ── view 条目 ── */
 const viewRef = computed(() => ({
@@ -67,14 +68,59 @@ const viewRef = computed(() => ({
   instanceKey: props.item.instanceKey ?? null,
 }))
 
+/** 尺寸值 → CSS：`数字%` 原样保留，正数 → `${n}px`（与 config-normalize#normBarSize 同口径） */
+function sizeCss(v) {
+  if (typeof v === 'string') {
+    const s = v.trim()
+    if (/^\d+(\.\d+)?%$/.test(s)) return s
+  }
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? `${n}px` : ''
+}
+
+/* ── view 条目尺寸 ──
+ * 百分比必须挂在外层 shell 上才有「确定的参照物」：
+ * `.bar-item-shell` 是 `.bar-zone` 的 flex 子项，zone 有确定宽高；而 shell 自身
+ * 宽度 auto（shrink-to-fit）时，内部子元素的 % 会退化成 auto。
+ * 所以：% → shell 定 %，内层 view 填 100%；px → 仍写在内层 view 上。
+ */
+const pctWidth = computed(() => pctOf(props.item.width))
+const pctHeight = computed(() => pctOf(props.item.height))
+
+function pctOf(v) {
+  if (typeof v !== 'string') return ''
+  const s = v.trim()
+  return /^\d+(\.\d+)?%$/.test(s) ? s : ''
+}
+
+const shellStyle = computed(() => {
+  const s = {}
+  if (props.item.grow) return s // 撑满所在区时忽略定尺
+  if (pctWidth.value) {
+    s.width = pctWidth.value
+    s.flex = 'none'
+  }
+  if (pctHeight.value) s.height = '100%'
+  return s
+})
+
 /** 尺寸：给了宽 / 高就定尺；grow = true 时撑满所在区（不写尺寸） */
 const viewStyle = computed(() => {
   if (props.item.grow) return {}
   const s = {}
-  const w = Number(props.item.width)
-  const h = Number(props.item.height)
-  if (Number.isFinite(w) && w > 0) s.width = `${w}px`
-  if (Number.isFinite(h) && h > 0) s.height = `${h}px`
+  if (pctWidth.value) {
+    s.width = '100%'
+  } else {
+    const w = sizeCss(props.item.width)
+    if (w) s.width = w
+  }
+  if (pctHeight.value) {
+    // shell 已撑满区高（100%），这里的 % 因此等价于「相对所在区」
+    s.height = pctHeight.value
+  } else {
+    const h = sizeCss(props.item.height)
+    if (h) s.height = h
+  }
   return s
 })
 </script>

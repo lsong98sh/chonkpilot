@@ -41,7 +41,13 @@ export {
 } from './layout/persist.js'
 export {
   useProfileStore,
-  installProfileCommands,
+  createLayoutProfile,
+  switchLayoutProfile,
+  editLayoutProfile,
+  renameLayoutProfile,
+  deleteLayoutProfile,
+  restoreLayoutProfile,
+  openNewLayoutDialog,
   profileEditorSave,
 } from './layout/profiles.js'
 

@@ -4,7 +4,7 @@
     v-if="hasModal"
     class="drawer-overlay"
     :style="{ zIndex: overlayZ }"
-    v-mq:[EventNames.drawerClose].click="() => topModalDrawer()"
+    @click="closeTopModal"
   />
 
   <div
@@ -21,7 +21,7 @@
       <button
         class="d-btn"
         title="关闭抽屉"
-        v-mq:[EventNames.drawerClose].click="{ drawerId: item.drawerId }"
+        @click="closeDrawer(item.drawerId)"
       >
         ✕
       </button>
@@ -54,7 +54,7 @@
             :key="`${t.viewKey}-${t.instanceKey}-${i}`"
             class="drawer-tab"
             :class="{ active: activeKey(item) === tabKey(t, i) }"
-            v-mq:[EventNames.containerClick].click="() => selectTab(item.drawerId, tabKey(t, i))"
+            @click="selectTab(item.drawerId, tabKey(t, i))"
           >
             <LfIcon :name="viewIcon(t.viewKey)" :size="13" />
             <span>{{ t.label || viewLabel(t.viewKey) }}</span>
@@ -96,7 +96,7 @@ import LfBarStrip from '../../components/bar/LfBarStrip.vue'
 import { useConfigStore } from '../../stores/config'
 import { useRuntimeStore } from '../../stores/runtime'
 import { viewIcon, viewLabel } from '../../config/views'
-import { EventNames } from '../../events/event-names'
+import { closeDrawer } from '../../stores/actions'
 
 const config = useConfigStore()
 const runtime = useRuntimeStore()
@@ -133,6 +133,12 @@ function topModalDrawer() {
   const modal = openDrawers.value.filter((d) => d.modal)
   const last = modal[modal.length - 1]
   return last ? { drawerId: last.drawerId } : null
+}
+
+/** 点击蒙板：关闭最上层模态抽屉（G-89：直接调 store 动作，不走 mq） */
+function closeTopModal() {
+  const top = topModalDrawer()
+  if (top) closeDrawer(top.drawerId)
 }
 
 /* ── 抽屉自定义工具栏 ─────────────────────────────────── */

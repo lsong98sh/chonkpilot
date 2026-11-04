@@ -32,15 +32,30 @@ type PluginHooks struct {
 	UnregisterMCP func(ctx context.Context, pluginID string) error
 	// RegisterUI 登记/覆盖插件 UI（视图/菜单/状态栏）。
 	RegisterUI func(pluginID string, payload json.RawMessage)
+	// RegisterManifest 接收插件在 `plugin.hello` 上报的完整 manifest（PLUGIN-LOAD-1 D12）；
+	// 宿主只校验 id，返回错误 = hello 失败（插件进程退出）。
+	RegisterManifest func(pluginID string, payload json.RawMessage) error
 	// Status 接收插件自报状态（running / degraded / error）。
 	Status func(pluginID, state, detail string)
-	// Publish 接收插件推送给自己 UI 的事件（topic 固定 plugin-ui-event）。
+	// Publish 接收插件推送给自己 UI 的事件（topic 固定 plugin-event）。
 	// instanceID 为空 = 广播给所有窗口；非空 = 只投给该窗口实例（PLUGIN-INSTANCE-1）。
 	Publish func(pluginID, instanceID, topic string, payload json.RawMessage)
 	// DataGuard 校验插件是否有权执行某个业务数据操作（manifest permissions）。
 	DataGuard func(pluginID, resource, op string) error
 	// Storage 是 storage.self 的宿主实现（插件私有 KV）。
 	Storage func(pluginID, op string, params map[string]any) (any, error)
+	// SandboxResolve 是 `plugin/v1/sandbox.resolve{work_dir}` 的宿主实现（SANDBOX-WRITE-1 P2）：
+	// 返回该 work_dir 的**可写白名单**（prj `security-*` 快照 + 内置默认项，去重）。
+	// nil = 未启用该能力（插件按 fail-open 处理：不隔离执行并留痕）。
+	SandboxResolve func(workDir string) ([]string, error)
+	// WorkdirEnsure 是 `plugin/v1/workdir.ensure{work_dir, hidden?}` 的宿主实现（SANDBOX-WRITE-1 P3）：
+	// 确保该 work_dir 的项目已打开（未打开 → **隐藏打开**，C13/C17），返回主实例 id。
+	// nil = 未启用该能力（插件按「本轮跳过 + 记错」处理，不 disable 任务）。
+	WorkdirEnsure func(workDir string, hidden bool) (WorkdirEnsureResult, error)
+	// Data 是**数据能力端点**的宿主实现（SANDBOX-WRITE-1 P6 / 方案 §9.1）：
+	// `data.kv.*` / `data.bucket.*` / `prj.users.list` / `session.export`。
+	// 零值 = 全部不可用（桥回 method_not_found）；实现方负责键空间隔离 / 跨用户默认拒绝 / 审计。
+	Data PluginDataHooks
 }
 
 // SetPluginHooks 注入插件平台回调（可重复调用，后者覆盖）。
@@ -170,7 +185,7 @@ func handlePublish(_ context.Context, sess *Session, args json.RawMessage) (any,
 		return nil, errf(CodePluginUnregistered, "请先发送 plugin.hello")
 	}
 	var in struct {
-		Topic string          `json:"topic"`
+		Topic string `json:"topic"`
 		// InstanceID 为**可选**定向目标（PLUGIN-INSTANCE-1，61 §7.2 只增）：
 		// 空 = 广播给所有窗口（旧口径）；非空 = 宿主提升到广播载荷顶层，GUI 桥按精确相等过滤。
 		InstanceID string          `json:"instance_id"`
@@ -179,8 +194,8 @@ func handlePublish(_ context.Context, sess *Session, args json.RawMessage) (any,
 	if err := decode(args, &in); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(in.Topic) != "plugin-ui-event" {
-		return nil, errf(CodePermissionDenied, "plugin.publish 只允许 plugin-ui-event")
+	if strings.TrimSpace(in.Topic) != "plugin-event" {
+		return nil, errf(CodePermissionDenied, "plugin.publish 只允许 plugin-event")
 	}
 	if h := sess.srv.pluginHooks(); h.Publish != nil {
 		h.Publish(sess.PluginID(), strings.TrimSpace(in.InstanceID), in.Topic, in.Payload)
@@ -329,6 +344,7 @@ func DataTopic(resource, op string, write bool) (string, error) {
 		"session.inbox.add":     msgkeys.TopicLlmInboxAdd,
 		"session.inbox.discard": msgkeys.TopicLlmInboxDiscard,
 		"session.inbox.promote": msgkeys.TopicLlmInboxPromote,
+		"session.inbox.revert":  msgkeys.TopicLlmInboxRevert,
 		"config.prj.get":        msgkeys.TopicDataPrjConfigLoad,
 		"config.prj.list":       msgkeys.TopicDataPrjConfigList,
 		"config.prj.set":        msgkeys.TopicDataPrjConfigSave,

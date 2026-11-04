@@ -14,23 +14,23 @@
           :key="t.id"
           class="tb-row"
           :class="{ selected: t.id === selectedId }"
-          v-mq:[EventNames.toolbarSelect].click="{ id: t.id }"
+          @click="selectToolbar(t.id)"
         >
           <LfIcon class="ico" name="wrench" :size="13" />
           <span class="lbl">{{ t.label }}</span>
           <span class="cnt">{{ t.items.length }}</span>
-          <button class="mini" title="上移" :disabled="i === 0" v-mq:[EventNames.toolbarMove].click.stop="{ id: t.id, delta: -1 }">
+          <button class="mini" title="上移" :disabled="i === 0" @click.stop="moveToolbar(t.id, -1)">
             ↑
           </button>
           <button
             class="mini"
             title="下移"
             :disabled="i === toolbars.length - 1"
-            v-mq:[EventNames.toolbarMove].click.stop="{ id: t.id, delta: 1 }"
+            @click.stop="moveToolbar(t.id, 1)"
           >
             ↓
           </button>
-          <button class="mini danger" title="删除" v-mq:[EventNames.toolbarRemove].click.stop="{ id: t.id }">
+          <button class="mini danger" title="删除" @click.stop="removeToolbar(t.id)">
             ✕
           </button>
         </div>
@@ -39,7 +39,7 @@
         </div>
       </div>
       <div class="pane-foot">
-        <button class="lf-btn primary" v-mq:[EventNames.toolbarAdd].click="{ label: '自定义工具栏' }">
+        <button class="lf-btn primary" @click="addToolbar('自定义工具栏')">
           <LfIcon name="plus" :size="13" /> 新建工具栏
         </button>
       </div>
@@ -97,8 +97,7 @@ import { computed, onMounted } from 'vue'
 import LfBarEditor from './LfBarEditor.vue'
 import { useConfigStore, customBarKey } from '../../stores/config'
 import { useEditStore } from '../../stores/edit'
-import { EventNames } from '../../events/event-names'
-import { getMq } from '../../deps.js'
+import { addToolbar, moveToolbar, removeToolbar, selectToolbar, patchToolbar } from '../../stores/actions'
 
 /** 具名自定义工具栏管理：可挂到抽屉 / 区域的任意一边；条目编辑复用 LfBarEditor */
 const config = useConfigStore()
@@ -111,8 +110,8 @@ const usage = computed(() => (current.value ? config.toolbarUsage(current.value.
 
 /**
  * 列表变化后保证有选中项。
- * 原为 `watch(toolbars, { immediate: true })` —— 改为挂载兜底 + 订阅端收敛
- * （`lf-toolbar-remove` 已在 `stores/mqCommands` 内选中下一项），不侦听 state。
+ * 原为 `watch(toolbars, { immediate: true })` —— 改为挂载兜底 + 动作内收敛
+ * （`stores/actions#removeToolbar` 已选中下一项），不侦听 state。
  */
 function ensureSelection() {
   if (!toolbars.value.some((t) => t.id === selectedId.value)) {
@@ -122,7 +121,7 @@ function ensureSelection() {
 onMounted(ensureSelection)
 
 function patch(obj) {
-  if (current.value) getMq().emit(EventNames.toolbarPatch, { id: current.value.id, patch: obj })
+  if (current.value) patchToolbar(current.value.id, obj)
 }
 </script>
 
@@ -154,7 +153,7 @@ function patch(obj) {
   padding: 0 8px;
   border-bottom: 1px solid var(--lf-border);
   background: #fbfcfe;
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .pane-head .grow {
@@ -178,7 +177,7 @@ function patch(obj) {
 }
 
 .zone-empty {
-  font-size: 12px;
+  font-size: 11px;
   color: var(--lf-text-weak);
   padding: 6px 10px;
 }
@@ -257,7 +256,7 @@ function patch(obj) {
 }
 
 .tb-row .cnt {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
 }
 
@@ -268,7 +267,7 @@ function patch(obj) {
   border-radius: 4px;
   background: transparent;
   color: var(--lf-text-weak);
-  font-size: 11px;
+  font-size: 10px;
   line-height: 1;
 }
 
@@ -290,7 +289,7 @@ function patch(obj) {
   justify-content: center;
   gap: 8px;
   color: var(--lf-text-weak);
-  font-size: 13px;
+  font-size: 12px;
   padding: 20px;
   text-align: center;
 }
@@ -302,7 +301,7 @@ function patch(obj) {
 }
 
 .usage-chip {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-accent);
   background: var(--lf-accent-soft);
   border-radius: 10px;
@@ -310,13 +309,13 @@ function patch(obj) {
 }
 
 .usage-empty {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
 }
 
 .mono {
   font-family: Consolas, monospace;
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
 }
 </style>

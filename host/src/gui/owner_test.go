@@ -41,7 +41,7 @@ func TestOpenChatOwnerIsMainWindow(t *testing.T) {
 	r.setMain(mainHost)
 	env.setOwner("s-main", "inst-main", "t-1")
 
-	windowID, activated, ok := r.open(env, nil, nil, "s-main", "")
+	windowID, activated, ok := r.open(env, nil, nil, "s-main", "", "")
 	if !ok || !activated {
 		t.Fatalf("主窗口持有时 open-chat 应 ok=true/activated=true，got ok=%v activated=%v", ok, activated)
 	}
@@ -65,7 +65,7 @@ func TestOpenChatOwnerIsChatWindow(t *testing.T) {
 	r.mu.Unlock()
 	env.setOwner("s-chat", "inst-chat", "t-1")
 
-	windowID, activated, ok := r.open(env, nil, nil, "s-chat", "")
+	windowID, activated, ok := r.open(env, nil, nil, "s-chat", "", "")
 	if !ok || !activated || windowID != "w1" {
 		t.Fatalf("应激活持有点的对话窗口：window_id=%q activated=%v ok=%v", windowID, activated, ok)
 	}
@@ -84,7 +84,7 @@ func TestOpenChatIdempotentWithoutOwner(t *testing.T) {
 	r.bySession["s-idem"] = "w1"
 	r.mu.Unlock()
 
-	windowID, activated, ok := r.open(env, nil, nil, "s-idem", "")
+	windowID, activated, ok := r.open(env, nil, nil, "s-idem", "", "")
 	if !ok || !activated || windowID != "w1" {
 		t.Fatalf("无归属时仍应复用既有窗口：window_id=%q activated=%v ok=%v", windowID, activated, ok)
 	}

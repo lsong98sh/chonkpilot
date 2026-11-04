@@ -16,16 +16,18 @@
             :key="item.id"
             class="item-row"
             :class="{ selected: item.id === selectedId }"
-            v-mq:[EventNames.barItemSelect].click="{ bar: bar, id: item.id }"
+            @click="selectBarItem(bar, item.id)"
           >
-            <LfIcon class="ico" :name="itemIcon(item)" :size="13" fallback="·" />
-            <span class="lbl">{{ item.label || kindLabel(item.kind) }}</span>
-            <span class="kind">{{ kindLabel(item.kind) }}</span>
+            <!-- 图标表示**类型**（按钮 / 菜单 / 视图），label 表示**名称**（视图条目取视图名） -->
+            <span class="type" :title="kindLabel(item.kind)">
+              <LfIcon :name="typeIcon(item.kind)" :size="13" />
+            </span>
+            <span class="lbl" :title="itemTitle(item)">{{ itemTitle(item) }}</span>
             <button
               v-if="zone.value !== 'left'"
               class="mini"
               :title="`移到${prevZoneLabel(zone.value)}`"
-              v-mq:[EventNames.barItemZone].click.stop="{ bar: bar, id: item.id, zone: prevZone(zone.value) }"
+              @click.stop="setBarItemZone(bar, item.id, prevZone(zone.value))"
             >
               ←
             </button>
@@ -33,17 +35,17 @@
               v-if="zone.value !== 'right'"
               class="mini"
               :title="`移到${nextZoneLabel(zone.value)}`"
-              v-mq:[EventNames.barItemZone].click.stop="{ bar: bar, id: item.id, zone: nextZone(zone.value) }"
+              @click.stop="setBarItemZone(bar, item.id, nextZone(zone.value))"
             >
               →
             </button>
-            <button class="mini" title="上移" v-mq:[EventNames.barItemMove].click.stop="{ bar: bar, id: item.id, delta: -1 }">
+            <button class="mini" title="上移" @click.stop="moveBarItem(bar, item.id, -1)">
               ↑
             </button>
-            <button class="mini" title="下移" v-mq:[EventNames.barItemMove].click.stop="{ bar: bar, id: item.id, delta: 1 }">
+            <button class="mini" title="下移" @click.stop="moveBarItem(bar, item.id, 1)">
               ↓
             </button>
-            <button class="mini danger" title="删除" v-mq:[EventNames.barItemRemove].click.stop="{ bar: bar, id: item.id }">
+            <button class="mini danger" title="删除" @click.stop="removeBarItem(bar, item.id)">
               ✕
             </button>
           </div>
@@ -51,14 +53,14 @@
         </template>
       </div>
       <div class="pane-foot">
-        <button class="lf-btn" v-mq:[EventNames.barItemAdd].click="{ bar: bar, kind: 'button', zone: 'left' }">
+        <button class="lf-btn" @click="addBarItem(bar, 'button', 'left')">
           <LfIcon name="square" :size="12" /> 按钮
         </button>
-        <button class="lf-btn" v-mq:[EventNames.barItemAdd].click="{ bar: bar, kind: 'menu', zone: 'left' }">
+        <button class="lf-btn" @click="addBarItem(bar, 'menu', 'left')">
           <LfIcon name="menu" :size="12" /> 菜单
         </button>
-        <button class="lf-btn" v-mq:[EventNames.barItemAdd].click="{ bar: bar, kind: 'view', zone: 'left' }">
-          <LfIcon name="search" :size="12" /> 视图
+        <button class="lf-btn" @click="addBarItem(bar, 'view', 'left')">
+          <LfIcon name="layout-panel-left" :size="12" /> 视图
         </button>
       </div>
     </aside>
@@ -72,7 +74,7 @@
           :key="t.key"
           class="be-subtab"
           :class="{ active: subTab === t.key }"
-          v-mq:[EventNames.containerClick].click="() => (subTab = t.key)"
+          @click="subTab = t.key"
         >
           <LfIcon :name="t.icon" :size="12" />{{ t.label }}
         </button>
@@ -106,7 +108,7 @@
           <span class="ico"><LfIcon name="square" :size="13" /></span>
           <b>按钮编辑</b>
           <span class="grow" />
-          <span class="kind-tag">按钮</span>
+          <span class="kind-tag">{{ itemTitle(current) }}</span>
         </div>
         <div class="pane-body">
           <div class="form-cols">
@@ -128,18 +130,7 @@
                   />
                   <span class="icon-preview"><LfIcon :name="current.icon ?? ''" :size="16" fallback="—" /></span>
                 </div>
-                <div class="icon-presets">
-                  <button
-                    v-for="ic in iconPresets"
-                    :key="ic"
-                    class="icon-chip"
-                    :class="{ active: current.icon === ic }"
-                    :title="ic"
-                    v-mq:[EventNames.containerClick].click="() => patch({ icon: ic })"
-                  >
-                    <LfIcon :name="ic" :size="14" />
-                  </button>
-                </div>
+                <p class="tip">图标从下拉选择器里按分类挑选（IDE / 办公 / LLM / 代码 / 文件 / 工具 / 配置 / 箭头 / 媒体 / 通用）。</p>
               </div>
               <div class="lf-field">
                 <label>按钮样式</label>
@@ -149,7 +140,7 @@
                     :key="s.key"
                     class="seg-btn"
                     :class="{ active: current.style === s.key }"
-                    v-mq:[EventNames.containerClick].click="() => patch({ style: s.key })"
+                    @click="patch({ style: s.key })"
                   >
                     {{ s.label }}
                   </button>
@@ -181,7 +172,7 @@
                     :key="z.value"
                     class="seg-btn"
                     :class="{ active: (current.zone ?? 'left') === z.value }"
-                    v-mq:[EventNames.barItemZone].click="{ bar: bar, id: current.id, zone: z.value }"
+                    @click="setBarItemZone(bar, current.id, z.value)"
                   >
                     {{ z.label }}
                   </button>
@@ -202,12 +193,12 @@
       <template v-else-if="current.kind === 'menu'">
         <div class="pane-head">
           <span class="ico"><LfIcon name="menu" :size="13" /></span>
-          <b>菜单编辑 · {{ current.label }}</b>
+          <b>菜单编辑 · {{ itemTitle(current) }}</b>
           <span class="grow" />
-          <button class="lf-btn" v-mq:[EventNames.menuNodeAdd].click="{ bar: bar, itemId: current.id, parentId: null, sub: false }">
+          <button class="lf-btn" @click="addMenuNode(bar, current.id, null, false)">
             ＋ 条目
           </button>
-          <button class="lf-btn" v-mq:[EventNames.menuNodeAdd].click="{ bar: bar, itemId: current.id, parentId: null, sub: true }">
+          <button class="lf-btn" @click="addMenuNode(bar, current.id, null, true)">
             ＋ 子菜单
           </button>
         </div>
@@ -255,14 +246,7 @@
                     <input
                       type="checkbox"
                       :checked="!!currentMenuNode.children?.length"
-                      v-mq:[EventNames.menuNodeSub].change="
-                        () => ({
-                          bar,
-                          itemId: current.id,
-                          nodeId: currentMenuNode.id,
-                          sub: !currentMenuNode.children?.length,
-                        })
-                      "
+                      @change="setMenuNodeSub(bar, current.id, currentMenuNode.id, !currentMenuNode.children?.length)"
                     />
                     作为子菜单（子菜单不需要命令，可继续添加下级条目）
                   </label>
@@ -304,7 +288,7 @@
                     :key="s.key"
                     class="seg-btn"
                     :class="{ active: current.style === s.key }"
-                    v-mq:[EventNames.containerClick].click="() => patch({ style: s.key })"
+                    @click="patch({ style: s.key })"
                   >
                     {{ s.label }}
                   </button>
@@ -318,7 +302,7 @@
                     :key="z.value"
                     class="seg-btn"
                     :class="{ active: (current.zone ?? 'left') === z.value }"
-                    v-mq:[EventNames.barItemZone].click="{ bar: bar, id: current.id, zone: z.value }"
+                    @click="setBarItemZone(bar, current.id, z.value)"
                   >
                     {{ z.label }}
                   </button>
@@ -342,10 +326,10 @@
       <!-- ③ 视图：内嵌一个 view，必须定义宽 / 高 -->
       <template v-else>
         <div class="pane-head">
-          <span class="ico"><LfIcon name="search" :size="13" /></span>
+          <span class="ico"><LfIcon name="layout-panel-left" :size="13" /></span>
           <b>视图编辑</b>
           <span class="grow" />
-          <span class="kind-tag">视图</span>
+          <span class="kind-tag">{{ itemTitle(current) }}</span>
         </div>
         <div class="pane-body">
           <div class="lf-field">
@@ -386,25 +370,45 @@
           </div>
           <div v-if="!current.grow" class="size-row">
             <div class="lf-field">
-              <label>宽度（px）</label>
-              <input
-                type="number"
-                min="40"
-                :value="current.width"
-                @change="patch({ width: Number($event.target.value) || 0 })"
-              />
+              <label>宽度</label>
+              <div class="size-input">
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  :value="sizeParts(current.width).num"
+                  @change="patchSize('width', $event.target.value, sizeParts(current.width).unit)"
+                />
+                <select
+                  :value="sizeParts(current.width).unit"
+                  @change="patchSize('width', sizeParts(current.width).num, $event.target.value)"
+                >
+                  <option value="px">px</option>
+                  <option value="%">%</option>
+                </select>
+              </div>
             </div>
             <div class="lf-field">
-              <label>高度（px）</label>
-              <input
-                type="number"
-                min="24"
-                :value="current.height"
-                @change="patch({ height: Number($event.target.value) || 0 })"
-              />
+              <label>高度</label>
+              <div class="size-input">
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  :value="sizeParts(current.height).num"
+                  @change="patchSize('height', $event.target.value, sizeParts(current.height).unit)"
+                />
+                <select
+                  :value="sizeParts(current.height).unit"
+                  @change="patchSize('height', sizeParts(current.height).num, $event.target.value)"
+                >
+                  <option value="px">px</option>
+                  <option value="%">%</option>
+                </select>
+              </div>
             </div>
           </div>
-          <p class="tip">view 条目直接在栏里内嵌渲染（例如搜索框），不再是一个按钮。</p>
+          <p class="tip">view 条目直接在栏里内嵌渲染（例如搜索框），不再是一个按钮。尺寸可选 px 或 %（百分比相对所在区）。</p>
 
           <div class="group-title">位置与外观</div>
           <div class="lf-field">
@@ -415,7 +419,7 @@
                 :key="z.value"
                 class="seg-btn"
                 :class="{ active: (current.zone ?? 'left') === z.value }"
-                v-mq:[EventNames.barItemZone].click="{ bar: bar, id: current.id, zone: z.value }"
+                @click="setBarItemZone(bar, current.id, z.value)"
               >
                 {{ z.label }}
               </button>
@@ -448,8 +452,17 @@ import { useConfigStore } from '../../stores/config'
 import { useEditStore } from '../../stores/edit'
 import { useKeysStore } from '../../stores/keys'
 import { getView } from '../../config/views'
-import { EventNames } from '../../events/event-names'
-import { getMq } from '../../deps.js'
+import {
+  selectBarItem,
+  setBarItemZone,
+  moveBarItem,
+  removeBarItem,
+  addBarItem,
+  addMenuNode,
+  setMenuNodeSub,
+  setBarBackground,
+  setZoneBackground,
+} from '../../stores/actions'
 
 const props = defineProps({
   /** 栏标识：topToolbar | statusbar | custom:<toolbarId>（旧写法 'toolbar' 自动映射） */
@@ -475,12 +488,6 @@ const styles = [
   { key: 'icon-text', label: '图片+文本' },
 ]
 
-const iconPresets = [
-  'settings', 'sliders-horizontal', 'wrench', 'plug', 'bot', 'folder-open', 'list-tree', 'messages-square',
-  'gallery-horizontal', 'gallery-vertical', 'panel-right', 'save', 'search', 'filter', 'refresh-cw', 'trash-2',
-  'eye', 'eye-off', 'lock', 'external-link', 'plus', 'ellipsis', 'chevron-down', 'command', 'terminal', 'activity',
-]
-
 const title = computed(() => config.barLabel(bar.value))
 const items = computed(() => config.barList(bar.value))
 const selectedId = computed(() => edit.selectedBarItem[bar.value] ?? '')
@@ -489,9 +496,9 @@ const current = computed(() => items.value.find((i) => i.id === selectedId.value
 /** 栏本身的配置对象（背景色 / 每区背景色都在这里） */
 const barObject = computed(() => config.barObject(bar.value) ?? {})
 
-/** 整条栏背景色：走 mq（组件的交互一律发主题，不直连 store） */
+/** 整条栏背景色（组件只发域动作，不直连 store） */
 function patchBarBackground(color) {
-  getMq().emit(EventNames.barSetBackground, { bar: bar.value, color })
+  setBarBackground(bar.value, color)
 }
 
 /**
@@ -509,9 +516,9 @@ function chooseViewKey(viewKey) {
   })
 }
 
-/** 某个区的背景色：走 mq */
+/** 某个区的背景色：走域动作 */
 function patchZoneBackground(zone, color) {
-  getMq().emit(EventNames.zoneSetBackground, { bar: bar.value, zone, color })
+  setZoneBackground(bar.value, zone, color)
 }
 
 /** 栏级页签：条目 / 背景 */
@@ -540,11 +547,42 @@ function kindLabel(kind) {
   return kind === 'menu' ? '菜单' : kind === 'view' ? '视图' : '按钮'
 }
 
-function itemIcon(item) {
-  if (item.icon) return item.icon
-  if (item.kind === 'menu') return 'menu'
-  if (item.kind === 'view') return 'search'
-  return 'square'
+/** 类型图标（编辑器列表用图标表示类型，不再用文字徽标） */
+function typeIcon(kind) {
+  if (kind === 'menu') return 'menu'
+  if (kind === 'view') return 'layout-panel-left'
+  return 'mouse-pointer-click'
+}
+
+/**
+ * 条目显示名：
+ *  - 视图条目没有自定义文本 → 用**视图名**（如「对话」「文件树」），而不是「视图」二字；
+ *  - 菜单显示**顶层名**（item.label）；按钮显示**按钮名**。
+ */
+function itemTitle(item) {
+  if (item.kind === 'view') {
+    if (item.label) return item.label
+    const def = getView(item.viewKey)
+    return def?.label ?? (item.viewKey ? `未知视图(${item.viewKey})` : '未选择视图')
+  }
+  const name = (item.label ?? '').trim()
+  return name || (item.kind === 'menu' ? '未命名菜单' : '未命名按钮')
+}
+
+/** 尺寸值 → { num, unit }：数字 = px；`数字%` = 百分比 */
+function sizeParts(v) {
+  if (typeof v === 'string' && /^\d+(\.\d+)?%$/.test(v.trim())) {
+    return { num: parseFloat(v), unit: '%' }
+  }
+  const n = Number(v)
+  return { num: Number.isFinite(n) && n > 0 ? n : '', unit: 'px' }
+}
+
+/** 写回尺寸：%` 存字符串，px 存数字（与 config-normalize 口径一致） */
+function patchSize(key, num, unit) {
+  const n = Number(num)
+  if (!Number.isFinite(n) || n <= 0) return
+  patch({ [key]: unit === '%' ? `${Math.round(n)}%` : Math.round(n) })
 }
 
 function nextZone(zone) {
@@ -567,8 +605,8 @@ function prevZoneLabel(zone) {
 
 /**
  * 条目列表变化后保证有选中项（不落到空面板）。
- * 原为 `watch(items, { immediate: true })` —— 改为挂载兜底 + 订阅端收敛
- * （`lf-bar-item-remove` 已在 `stores/mqCommands` 内选中同区首项），不侦听 state（§4.2 禁 watch）。
+ * 原为 `watch(items, { immediate: true })` —— 改为挂载兜底 + 动作内收敛
+ * （`stores/actions#removeBarItem` 已选中同区首项），不侦听 state（§4.2 禁 watch）。
  */
 function ensureSelection() {
   const list = items.value
@@ -623,7 +661,7 @@ function patchMenu(obj) {
   justify-content: center;
   gap: 8px;
   color: var(--lf-text-weak);
-  font-size: 13px;
+  font-size: 12px;
   padding: 24px;
   text-align: center;
 }
@@ -648,7 +686,7 @@ function patchMenu(obj) {
   border-radius: 6px;
   background: transparent;
   color: var(--lf-text-weak);
-  font-size: 12px;
+  font-size: 11px;
   cursor: pointer;
 }
 
@@ -737,7 +775,7 @@ function patchMenu(obj) {
   display: flex;
   align-items: center;
   padding: 0 10px;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--lf-text-weak);
   border-bottom: 1px solid var(--lf-border);
@@ -760,7 +798,7 @@ function patchMenu(obj) {
   padding: 0 8px;
   border-bottom: 1px solid var(--lf-border);
   background: #fbfcfe;
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .pane-head .grow {
@@ -791,7 +829,7 @@ function patchMenu(obj) {
 }
 
 .pane-head .kind-tag {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-accent);
   background: var(--lf-accent-soft);
   border-radius: 8px;
@@ -802,7 +840,7 @@ function patchMenu(obj) {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
   padding: 8px 10px 4px;
   font-weight: 600;
@@ -816,7 +854,7 @@ function patchMenu(obj) {
 }
 
 .zone-empty {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
   padding: 0 10px 4px;
 }
@@ -840,9 +878,16 @@ function patchMenu(obj) {
   box-shadow: inset 2px 0 0 var(--lf-select-border);
 }
 
-.item-row .ico {
-  color: var(--lf-accent);
+.item-row .type {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 4px;
+  color: var(--lf-accent);
+  background: var(--lf-accent-soft);
 }
 
 .item-row .lbl {
@@ -853,14 +898,6 @@ function patchMenu(obj) {
   white-space: nowrap;
 }
 
-.item-row .kind {
-  font-size: 10px;
-  color: var(--lf-text-weak);
-  background: #eef1f6;
-  border-radius: 8px;
-  padding: 0 5px;
-}
-
 .mini {
   width: 20px;
   height: 20px;
@@ -868,7 +905,7 @@ function patchMenu(obj) {
   border-radius: 4px;
   background: transparent;
   color: var(--lf-text-weak);
-  font-size: 11px;
+  font-size: 10px;
   line-height: 1;
 }
 
@@ -915,21 +952,6 @@ function patchMenu(obj) {
   flex: none;
 }
 
-.icon-presets {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.icon-chip {
-  height: 24px;
-  min-width: 24px;
-  font-size: 13px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
 .size-row {
   display: flex;
   gap: 10px;
@@ -939,11 +961,75 @@ function patchMenu(obj) {
   flex: 1;
 }
 
+/* 宽 / 高：数值 + 单位（px / %） */
+.size-input {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.size-input input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--lf-border-strong);
+  border-radius: var(--lf-radius);
+  background: #fff;
+  width: 100%;
+}
+
+.size-input select {
+  flex: none;
+  width: 58px;
+  height: 26px;
+  padding: 0 4px;
+  border: 1px solid var(--lf-border-strong);
+  border-radius: var(--lf-radius);
+  background: #fff;
+}
+
+/* 分段选择（所在区 / 按钮样式）：必须有容器底 + 选中态，否则分不清选中的是哪个 */
+.seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: #eef1f6;
+}
+
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lf-text-weak);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.seg-btn:hover {
+  color: var(--lf-accent);
+}
+
+.seg-btn.active {
+  background: #fff;
+  border-color: var(--lf-accent);
+  color: var(--lf-accent);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(20, 30, 50, 0.14);
+}
+
 .desc {
   display: flex;
   align-items: center;
   gap: 5px;
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
   margin: 4px 0 0;
 }
@@ -975,7 +1061,7 @@ function patchMenu(obj) {
 }
 
 .tip {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
   line-height: 1.6;
   margin: 4px 0 0;
@@ -986,7 +1072,7 @@ function patchMenu(obj) {
   align-items: center;
   gap: 6px;
   font-weight: 600;
-  font-size: 12px;
+  font-size: 11px;
   margin: 10px 0 8px;
   color: var(--lf-text);
 }

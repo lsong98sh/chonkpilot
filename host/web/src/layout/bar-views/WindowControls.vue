@@ -27,37 +27,17 @@
 </template>
 
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue'
 import mq from '../../utils/mq'
 import { EventNames } from '../../events/event-names'
+import { useWindowMaximized } from '../../components/shell/useWindowMaximized'
 
-const isMaximized = ref(false)
-
-async function syncMaximizeState() {
-  try {
-    const env = await mq.emit(EventNames.guiWindowStatus, { command: null })
-    const r = env && env.backend && env.backend.result
-    if (r && typeof r.maximized === 'boolean') isMaximized.value = r.maximized
-  } catch (_) { /* 忽略 */ }
-}
+// 最大化状态跟踪收敛到 useWindowMaximized（与 WindowResizeHandles / ChonkTopBar 共用，
+// 2026-11-04：最大化时三者统一禁用 resize/move 命中）。
+const { isMaximized } = useWindowMaximized()
 
 function send(command) {
   mq.emit(EventNames.guiWindowStatus, { command })
 }
-
-const _unsubs = []
-onMounted(() => {
-  syncMaximizeState()
-  window.addEventListener('resize', syncMaximizeState)
-  _unsubs.push(mq.on(EventNames.windowMaximizedChanged, (data) => {
-    if (data && typeof data.maximized === 'boolean') isMaximized.value = data.maximized
-  }))
-})
-onUnmounted(() => {
-  window.removeEventListener('resize', syncMaximizeState)
-  _unsubs.forEach((fn) => fn())
-  _unsubs.length = 0
-})
 </script>
 
 <style scoped>
@@ -72,6 +52,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 0;
+  flex: none;
   -webkit-app-region: no-drag;
 }
 .win-btn {

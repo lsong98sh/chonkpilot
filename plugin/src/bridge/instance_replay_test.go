@@ -78,6 +78,69 @@ func TestReplayInstanceRegisterOnRegister(t *testing.T) {
 	mustNoFrame(t, events2, 500*time.Millisecond)
 }
 
+// TestReplayInstanceRegisterOnRestart：插件**崩溃重启**（断开重连）后，仍处于活动状态的实例
+// 必须再次补发 —— 否则重启后的插件要等下一轮载荷才恢复（G-83 ③ 的「推迟一轮」残留）。
+func TestReplayInstanceRegisterOnRestart(t *testing.T) {
+	bus, err := mq.New(mq.Options{})
+	if err != nil {
+		t.Fatalf("bus: %v", err)
+	}
+	defer bus.Close()
+
+	im := instance.New(bus)
+	if err := im.Start(); err != nil {
+		t.Fatalf("instance manager: %v", err)
+	}
+	defer im.Stop()
+
+	srv := New(Options{
+		Bus:       bus,
+		Addr:      filepath.Join(t.TempDir(), "plugin.sock"),
+		Version:   "test",
+		Instances: im,
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	bus.Emit(ctx, "instance-register", map[string]any{
+		"instance_id": "gui-2", "work_dir": `C:\proj\restart`, "client_type": "gui",
+	}).Wait()
+
+	// 第一次连接：注册即补发
+	cli1 := dialPlugin(t, ctx, srv.Addr())
+	events1 := recvEvents(cli1)
+	registerPlugin(t, ctx, cli1, "instance-register")
+	if f := recvFrame(t, events1, 3*time.Second); f.Name != "instance-register" {
+		t.Fatalf("首次连接补发事件名 = %q", f.Name)
+	}
+	_ = cli1.Close() // 模拟插件崩溃
+
+	// 第二次连接（重启）：活动实例仍在 → 必须再次补发
+	cli2 := dialPlugin(t, ctx, srv.Addr())
+	defer cli2.Close()
+	events2 := recvEvents(cli2)
+	registerPlugin(t, ctx, cli2, "instance-register")
+	var got struct {
+		InstanceID string `json:"instance_id"`
+		WorkDir    string `json:"work_dir"`
+	}
+	f := recvFrame(t, events2, 3*time.Second)
+	if f.Name != "instance-register" {
+		t.Fatalf("重启后补发事件名 = %q，期望 instance-register", f.Name)
+	}
+	if err := json.Unmarshal(f.Payload, &got); err != nil {
+		t.Fatalf("重启后补发载荷解析失败: %v（%s）", err, f.Payload)
+	}
+	if got.InstanceID != "gui-2" || got.WorkDir != `C:\proj\restart` {
+		t.Fatalf("重启后补发载荷 = %+v", got)
+	}
+}
+
 // dialPlugin 连接插件前门并完成 plugin.hello。
 func dialPlugin(t *testing.T, ctx context.Context, addr string) transport.Conn {
 	t.Helper()

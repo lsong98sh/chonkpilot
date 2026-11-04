@@ -5,10 +5,13 @@
         class="mn-row"
         :class="{ selected: edit.selectedMenuNodeId === node.id }"
         :style="{ paddingLeft: `${depth * 16 + 6}px` }"
-        v-mq:[EventNames.menuNodeSelect].click="{ nodeId: node.id }"
+        @click="selectMenuNode(node.id)"
       >
-        <span class="ico"><LfIcon :name="node.icon || (node.children?.length ? 'folder-open' : 'dot')" :size="12" /></span>
-        <span class="lbl">{{ node.label }}</span>
+        <!-- 图标表示类型（子菜单 / 可执行条目），label 表示名称 -->
+        <span class="type" :title="node.children?.length ? '子菜单' : '菜单条目'">
+          <LfIcon :name="node.children?.length ? 'folder-open' : 'mouse-pointer-click'" :size="12" />
+        </span>
+        <span class="lbl" :title="node.label">{{ node.label || '未命名条目' }}</span>
         <span class="cmd">
           {{ node.children?.length ? `子菜单 · ${node.children.length} 项` : describeCommand(node.command) }}
         </span>
@@ -16,35 +19,35 @@
         <button
           class="mini"
           title="添加子条目"
-          v-mq:[EventNames.menuNodeAdd].click.stop="{ bar, itemId, parentId: node.id, sub: false }"
+          @click.stop="addMenuNode(bar, itemId, node.id, false)"
         >
           ＋
         </button>
         <button
           class="mini"
           title="添加子菜单"
-          v-mq:[EventNames.menuNodeAdd].click.stop="{ bar, itemId, parentId: node.id, sub: true }"
+          @click.stop="addMenuNode(bar, itemId, node.id, true)"
         >
           <LfIcon name="folder-open" :size="12" />
         </button>
         <button
           class="mini"
           title="上移"
-          v-mq:[EventNames.menuNodeMove].click.stop="{ bar, itemId, nodeId: node.id, delta: -1 }"
+          @click.stop="moveMenuNode(bar, itemId, node.id, -1)"
         >
           ↑
         </button>
         <button
           class="mini"
           title="下移"
-          v-mq:[EventNames.menuNodeMove].click.stop="{ bar, itemId, nodeId: node.id, delta: 1 }"
+          @click.stop="moveMenuNode(bar, itemId, node.id, 1)"
         >
           ↓
         </button>
         <button
           class="mini danger"
           title="删除"
-          v-mq:[EventNames.menuNodeRemove].click.stop="{ bar, itemId, nodeId: node.id }"
+          @click.stop="removeMenuNode(bar, itemId, node.id)"
         >
           ✕
         </button>
@@ -64,7 +67,7 @@
 <script setup>
 import { useEditStore } from '../../stores/edit'
 import { describeCommand } from '../../utils/commands'
-import { EventNames } from '../../events/event-names'
+import { selectMenuNode, addMenuNode, moveMenuNode, removeMenuNode } from '../../stores/actions'
 
 defineOptions({ name: 'LfMenuNodeList' })
 
@@ -92,6 +95,19 @@ const edit = useEditStore()
   cursor: pointer;
 }
 
+/* 类型图标（子菜单 / 菜单条目） */
+.mn-row .type {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  flex: none;
+  border-radius: 4px;
+  color: var(--lf-accent);
+  background: var(--lf-accent-soft);
+}
+
 .mn-row:hover {
   background: var(--lf-tree-hover);
 }
@@ -110,7 +126,7 @@ const edit = useEditStore()
 }
 
 .mn-row .cmd {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -129,7 +145,7 @@ const edit = useEditStore()
   height: 19px;
   min-width: 19px;
   line-height: 1;
-  font-size: 11px;
+  font-size: 10px;
   opacity: 0;
   cursor: pointer;
 }

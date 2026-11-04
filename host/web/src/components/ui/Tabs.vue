@@ -55,6 +55,10 @@ const currentValue = computed(() => props.modelValue || props.tabs?.[0]?.name ||
   cursor: pointer;
   transition: color 0.15s;
   white-space: nowrap;
+  /* 长 label：不换行，超出显示省略号 */
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .b-tabs-item:hover {

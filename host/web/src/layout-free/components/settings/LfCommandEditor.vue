@@ -105,6 +105,20 @@
       <p class="ce-tip">已打开则关闭，未打开则打开。</p>
     </template>
 
+    <!-- 运行态显示 / 隐藏区域（WIN-025） -->
+    <template v-else-if="model?.type === 'toggle-area-visible'">
+      <div class="ce-row">
+        <label>目标区域</label>
+        <select :value="model.nodeId ?? ''" @change="onArea">
+          <option value="" disabled>必须选择一个区域…</option>
+          <option v-for="l in areaNodes" :key="l.id" :value="l.id">
+            {{ l.label }}（{{ l.id }}）
+          </option>
+        </select>
+      </div>
+      <p class="ce-tip">运行态直接改生效布局并落盘：已隐藏则显示、已显示则隐藏（至少保留一个可见区域）；选容器 = 整块子树一起显隐。</p>
+    </template>
+
     <!-- 关闭当前标签页 -->
     <template v-else-if="model?.type === 'close-tabs-active'">
       <div class="ce-row">
@@ -164,6 +178,7 @@
 import { computed, ref } from 'vue'
 import { allViews, getView } from '../../config/views'
 import { useConfigStore } from '../../stores/config'
+import { isSplit, walk } from '../../utils/layout'
 import { useKeysStore } from '../../stores/keys'
 import { describeCommand, COMMAND_TYPES } from '../../utils/commands'
 
@@ -188,11 +203,21 @@ const keyList = computed(() => keys.list)
 const freeTabLeaves = computed(() => config.freeTabsLeaves)
 const drawers = computed(() => config.drawers)
 
+/** 显隐目标清单：叶子 + 容器（容器 = 整棵子树一起显隐） */
+const areaNodes = computed(() => {
+  const out = []
+  walk(config.draft.layout, (n) => {
+    if (isSplit(n)) out.push({ id: n.id, label: `容器 ${n.id}` })
+    else out.push({ id: n.id, label: n.title || config.leafSummary(n.id) })
+  })
+  return out
+})
+
 /** 打开 view 类命令（含 viewKey / instanceKey） */
 const viewCmd = computed(() => {
   const m = props.model
   if (!m) return null
-  if (['close-tabs-active', 'open-drawer', 'toggle-drawer', 'publish-mq'].includes(m.type)) return null
+  if (['close-tabs-active', 'open-drawer', 'toggle-drawer', 'toggle-area-visible', 'publish-mq'].includes(m.type)) return null
   return m
 })
 
@@ -238,6 +263,8 @@ function onType(e) {
     emit('change', { type, drawerId: drawers.value[0]?.id ?? '', viewKey: null, instanceKey: null })
   } else if (type === 'toggle-drawer') {
     emit('change', { type, drawerId: drawers.value[0]?.id ?? '' })
+  } else if (type === 'toggle-area-visible') {
+    emit('change', { type, nodeId: areaNodes.value[0]?.id ?? '', viewKey: '' })
   } else if (type === 'publish-mq') {
     emit('change', { type, topic: '', payload: {} })
   } else emit('change', { type: 'close-tabs-active', targetLeafId: null })
@@ -315,6 +342,12 @@ function onDrawerKey(e) {
   if (!props.model) return
   emit('change', { ...props.model, instanceKey: e.target.value || null })
 }
+
+/** 「显示 / 隐藏区域」：改目标区域 */
+function onArea(e) {
+  if (!props.model) return
+  emit('change', { ...props.model, nodeId: e.target.value || '', viewKey: '' })
+}
 </script>
 
 <style scoped>
@@ -335,7 +368,7 @@ function onDrawerKey(e) {
 .ce-row > label {
   width: 120px;
   flex: none;
-  font-size: 12px;
+  font-size: 11px;
   color: var(--lf-text-weak);
 }
 
@@ -351,7 +384,7 @@ function onDrawerKey(e) {
 }
 
 .ce-tip {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
   margin: 4px 0 0;
   line-height: 1.5;

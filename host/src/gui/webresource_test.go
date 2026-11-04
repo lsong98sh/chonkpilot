@@ -11,7 +11,7 @@ import (
 )
 
 // TestReadRequestBodyLimit 请求体读取上限（D-26）：limit 内正常读入；超出 limit 判
-// tooLarge（serveWebResource 据此回 413），limit 复用响应方向 maxRecordedBody 常量。
+// tooLarge（snapshotWebRequest 记录 → serveWebSnapshot 回 413），limit 复用响应方向 maxRecordedBody 常量。
 func TestReadRequestBodyLimit(t *testing.T) {
 	// ① 恰等于 limit → 正常，不判超限
 	body, tooLarge := readRequestBody(strings.NewReader("0123456789abcdef"), 16)

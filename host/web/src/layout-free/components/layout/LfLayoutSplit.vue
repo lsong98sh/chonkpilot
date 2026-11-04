@@ -42,8 +42,7 @@ import { useEditStore } from '../../stores/edit'
 import { useConfigStore } from '../../stores/config'
 import { useRuntimeStore } from '../../stores/runtime'
 import { nodeSizeRange, pairDragRange } from '../../utils/regions'
-import { EventNames } from '../../events/event-names'
-import { getMq } from '../../deps.js'
+import { setSplitSizes } from '../../stores/actions'
 import { PAIR_PROBE, clampPx, splitDragRange } from './splitPanel'
 import LfLayoutNodeRenderer from './LfLayoutNodeRenderer.vue'
 
@@ -404,12 +403,8 @@ function commit() {
   const sizes = raw.map((v) => v / total)
   // 用户拖拽落账：配置即将等于该占比 → 记账之，避免「配置自己变了」触发重量测覆盖运行态（G-57）
   markRatiosKnown(sizes)
-  // 走 mq：设计态改草稿、运行态直接改 live（随后由 saveLiveLayout 落盘）
-  getMq().emit(EventNames.layoutSetSizes, {
-    nodeId: props.node.id,
-    sizes,
-    target: props.design ? 'draft' : 'live',
-  })
+  // 设计态改草稿、运行态直接改 live（随后由 saveLiveLayout 落盘）
+  setSplitSizes(props.node.id, sizes, props.design ? 'draft' : 'live')
   if (!props.design) config.saveLiveLayout()
 }
 
@@ -472,11 +467,7 @@ function captureHideSnapshot(nextVisible) {
   if (!(sum > 0)) return false
   const sizes = raw.map((v) => Number((v / sum).toFixed(6)))
   if (ratiosEqual(sizes, ratios.value)) return false
-  getMq().emit(EventNames.layoutSetSizes, {
-    nodeId: props.node.id,
-    sizes,
-    target: props.design ? 'draft' : 'live',
-  })
+  setSplitSizes(props.node.id, sizes, props.design ? 'draft' : 'live')
   if (!props.design) config.saveLiveLayout()
   return true
 }

@@ -106,19 +106,33 @@ type ConfigField struct {
 	Options  []any  `json:"options"`
 }
 
-// loadManifest 从 CHONKPILOT_PLUGIN_ROOT 读取 plugin.json；失败返回 nil（不阻塞插件启动）。
+// loadManifest 读取插件自带的**完整** manifest（PLUGIN-LOAD-1 D12）：优先 `<root>/manifest.json`；
+// 兼容旧布局：`<root>/plugin.json` 若含 `schema`（完整 manifest）则直接使用（极简启动文件不含 schema）。
+// 失败返回 nil（不阻塞插件启动；宿主用极简 plugin.json 的 id/name/icon 兜底）。
 func loadManifest() *Manifest {
+	_, m := loadManifestRaw()
+	return m
+}
+
+// loadManifestRaw 返回完整 manifest 的原始 JSON（随 `plugin.hello` 上报）与解析结果。
+func loadManifestRaw() (json.RawMessage, *Manifest) {
 	root := strings.TrimSpace(os.Getenv(EnvRoot))
 	if root == "" {
-		return nil
+		return nil, nil
 	}
-	raw, err := os.ReadFile(filepath.Join(root, "plugin.json"))
-	if err != nil {
-		return nil
+	for _, name := range []string{"manifest.json", "plugin.json"} {
+		raw, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			continue
+		}
+		var m Manifest
+		if json.Unmarshal(raw, &m) != nil {
+			continue
+		}
+		if name == "plugin.json" && m.Schema == "" {
+			continue // 极简启动文件（D12）：不是完整 manifest
+		}
+		return raw, &m
 	}
-	var m Manifest
-	if json.Unmarshal(raw, &m) != nil {
-		return nil
-	}
-	return &m
+	return nil, nil
 }

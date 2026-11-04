@@ -139,6 +139,24 @@ func New(o Options) *Server {
 	registerGUICapabilities(s.reg, o.GUI)
 	// PLUGIN-INSTANCE-1：可选能力 `plugin/v1/instance.resolve{work_dir}`（插件侧定向投递用）。
 	s.reg.Register(methodInstanceResolve, s.handleInstanceResolve)
+	// SANDBOX-WRITE-1 P2：可选能力 `plugin/v1/sandbox.resolve{work_dir}`（定时任务等无
+	// tools/call 上下文的场景拉取可写白名单）。
+	s.reg.Register(methodSandboxResolve, s.handleSandboxResolve)
+	// SANDBOX-WRITE-1 P3：可选能力 `plugin/v1/workdir.ensure{work_dir, hidden?}`（定时任务执行前
+	// 要求宿主把未打开的项目隐藏打开，C13/C17）。
+	s.reg.Register(methodWorkdirEnsure, s.handleWorkdirEnsure)
+	// SANDBOX-WRITE-1 P6：数据能力端点（插件不直接开库；C8/C18，方案 §9.1）。
+	s.reg.Register(methodDataKVGet, s.handleDataKVGet)
+	s.reg.Register(methodDataKVSet, s.handleDataKVSet)
+	s.reg.Register(methodDataKVDelete, s.handleDataKVDelete)
+	s.reg.Register(methodDataKVList, s.handleDataKVList)
+	// G-104：前缀批量删除 + 桶内查询（TTL 为 data.kv.set 的可选参数，无新方法）。
+	s.reg.Register(methodDataKVDelPrefix, s.handleDataKVDelPrefix)
+	s.reg.Register(methodDataBucketEnsure, s.handleDataBucketEnsure)
+	s.reg.Register(methodDataBucketList, s.handleDataBucketList)
+	s.reg.Register(methodDataBucketQuery, s.handleDataBucketQuery)
+	s.reg.Register(methodPrjUsersList, s.handlePrjUsersList)
+	s.reg.Register(methodSessionExport, s.handleSessionExport)
 	s.existing = o.ExistingInstanceIDs
 	return s
 }

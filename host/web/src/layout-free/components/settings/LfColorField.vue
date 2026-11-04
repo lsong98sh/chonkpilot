@@ -15,7 +15,7 @@
         :placeholder="placeholder"
         @input="onText"
       />
-      <button class="cf-clear" title="清除（跟随主题）" v-mq:[EventNames.containerClick].click="() => emitColor('')">
+      <button class="cf-clear" title="清除（跟随主题）" @click="emitColor('')">
         <LfIcon name="x" :size="12" />
       </button>
     </div>
@@ -27,7 +27,7 @@
         :class="{ active: (model ?? '') === c.value }"
         :style="{ background: c.value || 'transparent' }"
         :title="c.label"
-        v-mq:[EventNames.containerClick].click="() => emitColor(c.value)"
+        @click="emitColor(c.value)"
       >
         <span v-if="!c.value" class="cf-slash" />
       </button>
@@ -37,7 +37,6 @@
 
 <script setup>
 import { computed } from 'vue'
-import { EventNames } from '../../events/event-names'
 
 /**
  * 背景色选择：预设色块 + 取色器 + 手写值（任意 CSS 颜色）+ 清除。
@@ -136,7 +135,7 @@ function onText(e) {
   padding: 0 7px;
   border: 1px solid var(--lf-border-strong);
   border-radius: 5px;
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .cf-clear {

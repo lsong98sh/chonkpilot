@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -67,16 +68,12 @@ func (m *Manager) installMessages() {
 		m.mu.Unlock()
 	}
 	on(TopicList, func(_ context.Context, v *mq.Value) error {
-		m.mu.Lock()
-		ids := append([]string(nil), m.order...)
-		m.mu.Unlock()
-		out := make([]pluginView, 0, len(ids))
-		for _, id := range ids {
-			if pv, ok := m.viewByID(id); ok {
-				out = append(out, pv)
-			}
-		}
-		v.Result = map[string]any{"plugins": out}
+		v.Result = map[string]any{"plugins": m.snapshot()}
+		return nil
+	})
+	// D2：重扫插件根 + 差量收敛 + 拉起新插件，返回与 plugin-list 同结构的全量快照。
+	on(TopicRefresh, func(ctx context.Context, v *mq.Value) error {
+		v.Result = map[string]any{"plugins": m.refresh(ctx)}
 		return nil
 	})
 	on(TopicSetEnabled, func(_ context.Context, v *mq.Value) error {
@@ -167,6 +164,7 @@ func (m *Manager) setEnabled(id string, enabled bool) error {
 	p.mu.Lock()
 	already := p.enabled
 	p.enabled = enabled
+	p.lifeSeq++
 	p.mu.Unlock()
 	// 让 UI 立即刷新 enabled 标记（状态另有 plugin-status 事件）。
 	m.publishRegistered(p)
@@ -177,11 +175,8 @@ func (m *Manager) setEnabled(id string, enabled bool) error {
 		p.mu.Lock()
 		p.stopReq = false
 		p.mu.Unlock()
-		if p.Manifest.Runtime.Mode == "managed" {
-			m.startSupervise(p)
-		} else {
-			m.setStatus(p, StatusStarting, "等待外部进程连接")
-		}
+		// D14：插件一律由宿主 spawn。
+		m.startSupervise(p)
 		return nil
 	}
 	go m.stopPlugin(p, true)
@@ -295,37 +290,42 @@ func (m *Manager) registerMCP(ctx context.Context, pluginID string, req pluginbr
 	if p == nil {
 		return fmt.Errorf("插件未登记: %s", pluginID)
 	}
-	if p.Manifest.MCP.Mode == "tools" || req.Mode == "tools" {
+	mf := p.manifest()
+	if mf.MCP.Mode == "tools" || req.Mode == "tools" {
 		return errors.New("tools 模式暂未实现（请使用 mcp.mode=http）")
 	}
 	name := "plugin-" + pluginID
 	ns := strings.TrimSpace(req.Namespace)
 	if ns == "" {
-		ns = p.Manifest.MCP.Namespace
+		ns = mf.MCP.Namespace
 	}
 	if ns == "" {
 		ns = "-"
 	}
 	hot := req.HotTools
 	if len(hot) == 0 {
-		hot = p.Manifest.MCP.HotTools
+		hot = mf.MCP.HotTools
 	}
 	if len(hot) == 0 {
 		hot = []string{"*"}
 	}
 	category := req.Category
 	if category == "" {
-		category = p.Manifest.MCP.Category
+		category = mf.MCP.Category
 	}
 	if category == "" {
 		category = "plugin"
 	}
+	// D15：MCP 调用超时 = 宿主默认 60s + 上报可选覆盖。
 	timeout := req.Timeout
 	if timeout <= 0 {
-		timeout = p.Manifest.MCP.Timeout
+		timeout = mf.MCP.Timeout
+	}
+	if timeout <= 0 {
+		timeout = 60
 	}
 	if m.opts.RegisterMCP != nil {
-		if err := m.opts.RegisterMCP(ctx, name, req.URL, req.Token, ns, hot, category, p.Manifest.MCP.Origin, timeout); err != nil {
+		if err := m.opts.RegisterMCP(ctx, name, req.URL, req.Token, ns, hot, category, mf.MCP.Origin, timeout); err != nil {
 			m.setStatus(p, StatusError, "MCP 注册失败: "+err.Error())
 			return err
 		}
@@ -335,6 +335,7 @@ func (m *Manager) registerMCP(ctx context.Context, pluginID string, req pluginbr
 	p.status = StatusRunning
 	p.detail = ""
 	p.mu.Unlock()
+	m.signalHello(p)
 	m.publishRegistered(p)
 	m.broadcast(TopicStatus, map[string]any{"id": p.ID, "status": StatusRunning})
 	return nil
@@ -355,7 +356,41 @@ func (m *Manager) registerUI(pluginID string, payload json.RawMessage) {
 	p.mu.Lock()
 	p.ui = payload
 	p.mu.Unlock()
+	m.signalHello(p)
 	m.publishRegistered(p)
+}
+
+// registerManifest 接收插件在 `plugin.hello` 上报的完整 manifest（PLUGIN-LOAD-1 D12/D13）：
+// 宿主**只校验 id**（必须等于插件 id），其余字段一律信任；合并后重发 `plugin-registered`
+// （此时才带 views / statusbar / actions / version）。
+func (m *Manager) registerManifest(pluginID string, raw json.RawMessage) error {
+	p := m.plugin(pluginID)
+	if p == nil {
+		return fmt.Errorf("插件未登记: %s", pluginID)
+	}
+	var mf Manifest
+	if err := json.Unmarshal(raw, &mf); err != nil {
+		return fmt.Errorf("manifest 解析失败: %w", err)
+	}
+	if mf.ID != "" && mf.ID != pluginID {
+		m.setStatus(p, StatusError, fmt.Sprintf("manifest.id(%s) 与插件 id(%s) 不一致", mf.ID, pluginID))
+		return fmt.Errorf("manifest.id(%s) 必须等于插件 id(%s)", mf.ID, pluginID)
+	}
+	mf.ID = pluginID
+	if mf.Name == "" {
+		mf.Name = p.Meta.Name
+	}
+	if mf.Icon == "" {
+		mf.Icon = p.Meta.Icon
+	}
+	normalizeManifest(&mf)
+	p.mu.Lock()
+	p.Manifest = &mf
+	p.ui = mf.uiPayload()
+	p.mu.Unlock()
+	m.signalHello(p)
+	m.publishRegistered(p)
+	return nil
 }
 
 func (m *Manager) pluginStatus(pluginID, state, detail string) {
@@ -369,6 +404,7 @@ func (m *Manager) pluginStatus(pluginID, state, detail string) {
 		p.status = StatusRunning
 		p.detail = detail
 		p.mu.Unlock()
+		m.signalHello(p)
 		m.publishRegistered(p)
 	case StatusDegraded, StatusError:
 		m.setStatus(p, state, detail)
@@ -381,11 +417,15 @@ func (m *Manager) pluginStatus(pluginID, state, detail string) {
 
 func (m *Manager) dataGuard(pluginID, resource, op string) error {
 	p := m.plugin(pluginID)
-	if p == nil || len(p.Manifest.Permissions.Data) == 0 {
-		return nil // 无 manifest / 未声明 → 兼容放行（第三方 legacy）
+	if p == nil {
+		return nil
+	}
+	perms := p.manifest().Permissions.Data
+	if len(perms) == 0 {
+		return nil // 未声明 → 兼容放行（第三方 legacy）
 	}
 	want := resource + "." + op
-	for _, perm := range p.Manifest.Permissions.Data {
+	for _, perm := range perms {
 		base := perm
 		if i := strings.Index(base, ":"); i >= 0 {
 			base = base[:i]
@@ -413,7 +453,8 @@ func (m *Manager) configGet(id string) ([]ConfigField, map[string]any, error) {
 		return nil, nil, err
 	}
 	values := map[string]any{}
-	for _, f := range p.Manifest.Config.Fields {
+	fields := p.manifest().Config.Fields
+	for _, f := range fields {
 		if f.Default != nil {
 			values[f.Key] = f.Default
 		}
@@ -421,7 +462,7 @@ func (m *Manager) configGet(id string) ([]ConfigField, map[string]any, error) {
 	for k, v := range config {
 		values[k] = v
 	}
-	for _, f := range p.Manifest.Config.Fields {
+	for _, f := range fields {
 		if !f.Secret {
 			continue
 		}
@@ -429,7 +470,7 @@ func (m *Manager) configGet(id string) ([]ConfigField, map[string]any, error) {
 			values[f.Key] = maskSecret(fmt.Sprint(v))
 		}
 	}
-	return p.Manifest.Config.Fields, values, nil
+	return fields, values, nil
 }
 
 func (m *Manager) configSet(id string, values map[string]any) error {
@@ -438,7 +479,8 @@ func (m *Manager) configSet(id string, values map[string]any) error {
 		return fmt.Errorf("插件不存在: %s", id)
 	}
 	allowed := map[string]ConfigField{}
-	for _, f := range p.Manifest.Config.Fields {
+	fields := p.manifest().Config.Fields
+	for _, f := range fields {
 		allowed[f.Key] = f
 	}
 	config, secrets, err := m.readConfig(id)
@@ -459,7 +501,7 @@ func (m *Manager) configSet(id string, values map[string]any) error {
 		}
 		config[k] = v
 	}
-	for _, f := range p.Manifest.Config.Fields {
+	for _, f := range fields {
 		if !f.Required || f.Secret {
 			continue
 		}
@@ -467,7 +509,7 @@ func (m *Manager) configSet(id string, values map[string]any) error {
 			return fmt.Errorf("config_invalid: %s 必填", f.Key)
 		}
 	}
-	for _, f := range p.Manifest.Config.Fields {
+	for _, f := range fields {
 		if !f.Required || !f.Secret {
 			continue
 		}
@@ -536,17 +578,54 @@ const MethodUIAssetGet = "plugin/v1/ui.asset.get"
 // uiAssetTimeout 是单次资源请求超时；超时 / 未就绪 / 未命中由宿主一律按 404 处理。
 const uiAssetTimeout = 5 * time.Second
 
-// UIAsset 向插件请求其自持 webui 资源（插件 embed 进 exe，宿主不读磁盘）。
+// UIAssetsSpec 是生效中的 webui 资源来源（PLUGIN-ASSET-1，28-plugins §3A.3）。
+type UIAssetsSpec struct {
+	Mode    string // bytes（默认）| dir | resource
+	Root    string // dir：已约束在插件目录内的绝对路径
+	Version string
+	SHA256  string
+}
+
+// Assets 返回插件声明的资源来源；未声明 → bytes（旧插件零改动）。
+func (m *Manager) Assets(id string) (UIAssetsSpec, bool) {
+	p := m.plugin(id)
+	if p == nil {
+		return UIAssetsSpec{}, false
+	}
+	spec := UIAssetsSpec{Mode: "bytes"}
+	if a := p.manifest().UI.Assets; a != nil {
+		spec.Mode = a.Mode
+		if spec.Mode == "" {
+			spec.Mode = "bytes"
+		}
+		spec.Version = a.Version
+		spec.SHA256 = a.SHA256
+		if spec.Mode == "dir" {
+			spec.Root = filepath.Join(p.Root, filepath.FromSlash(a.Root))
+		}
+	}
+	return spec, true
+}
+
+// UIAsset 按声明来源取一条插件 webui 资源：
+//   - dir：宿主直读 `<root>/<path>`（不经桥，插件无需就绪）；
+//   - resource：读插件 exe 的 PE `RT_RCDATA`（manifest 或单次响应声明）；
+//   - bytes（默认 / 兼容）：经 `plugin/v1/ui.asset.get` 向插件请求。
 //
-// 返回 (data, found, err)：
-//   - found=false → 插件未登记 / 未就绪 / 资源未命中 / 解析失败（本阶段宿主一律回 404）；
-//   - err 仅供宿主日志诊断，**不向浏览器暴露细节**。
-//
-// 插件返回的错误信封（如 `not_found: x`）经 RequestPlugin 转成 err —— 调用方按未命中处理。
+// 返回 (data, found, err)：found=false → 未命中（宿主按 404 处理）；
+// err 仅供宿主日志诊断，不向浏览器暴露细节。
 func (m *Manager) UIAsset(ctx context.Context, id, path string) ([]byte, bool, error) {
 	p := m.plugin(id)
 	if p == nil {
 		return nil, false, fmt.Errorf("插件未登记: %s", id)
+	}
+	if a := p.manifest().UI.Assets; a != nil {
+		switch a.Mode {
+		case "dir":
+			return readDirAsset(filepath.Join(p.Root, filepath.FromSlash(a.Root)), path)
+		case "resource":
+			return loadExeResource(m.pluginExe(p), path)
+		}
 	}
 	if m.opts.RequestPlugin == nil {
 		return nil, false, errors.New("宿主未启用插件请求通道")
@@ -569,11 +648,21 @@ func (m *Manager) UIAsset(ctx context.Context, id, path string) ([]byte, bool, e
 	}
 	// data 用 *[]byte：`null` / 缺字段 = nil（未命中），空文件 = 非 nil 空切片（合法）。
 	var out struct {
-		Data *[]byte `json:"data"`
-		Size int     `json:"size"`
+		Data       *[]byte `json:"data"`
+		Size       int     `json:"size"`
+		Mode       string  `json:"mode"`
+		ResourceID string  `json:"resource_id"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, false, fmt.Errorf("ui.asset.get 响应解析失败: %w", err)
+	}
+	// 可选：个别文件改走 exe 资源（PLUGIN-ASSET-1）；缺省 = bytes。
+	if out.Mode == "resource" {
+		rid := out.ResourceID
+		if rid == "" {
+			rid = path
+		}
+		return loadExeResource(m.pluginExe(p), rid)
 	}
 	if out.Data == nil {
 		return nil, false, errors.New("ui.asset.get 响应缺少 data")
@@ -584,10 +673,16 @@ func (m *Manager) UIAsset(ctx context.Context, id, path string) ([]byte, bool, e
 	return *out.Data, true, nil
 }
 
-// UIAssetVersion 返回插件自持 webui 资源的缓存版本分量 = `manifest.version#运行代次`。
+// UIAssetVersion 返回插件 webui 资源的缓存版本分量。
 //
-// 版本变化（插件升级）或重启（同版本新进程 → 代次 +1）都会改变分量 →
-// 宿主短缓存（键 = 插件 id + 路径 + 本分量）自动失效。
+// 基础分量 = `manifest.version#运行代次`；再按来源追加：
+//   - dir：root 的 mtime+size（开发期改文件即时生效）；
+//   - resource：exe 的 mtime+size。
+//
+// 非 running 状态返回空串：宿主 `/plugins/<id>/…` 的短缓存（pluginAssetHandler）按
+// 「版本相等」命中，空版本与任何已缓存条目都不相等 → 失效重取；而插件未就绪时
+// `UIAsset` 只放行 running，故重取即 404（否则禁用/停止后仍会命中旧缓存返回 200，
+// 与「未就绪一律 404」的契约相悖）。
 func (m *Manager) UIAssetVersion(id string) string {
 	p := m.plugin(id)
 	if p == nil {
@@ -595,8 +690,78 @@ func (m *Manager) UIAssetVersion(id string) string {
 	}
 	p.mu.Lock()
 	gen := p.gen
+	status := p.status
 	p.mu.Unlock()
-	return p.Manifest.Version + "#" + strconv.FormatUint(gen, 10)
+	if status != StatusRunning {
+		return ""
+	}
+	mf := p.manifest()
+	ver := mf.Version + "#" + strconv.FormatUint(gen, 10)
+	if a := mf.UI.Assets; a != nil {
+		switch a.Mode {
+		case "dir":
+			if st, err := os.Stat(filepath.Join(p.Root, filepath.FromSlash(a.Root))); err == nil {
+				ver += fmt.Sprintf("#%d-%d", st.ModTime().UnixNano(), st.Size())
+			}
+		case "resource":
+			if st, err := os.Stat(m.pluginExe(p)); err == nil {
+				ver += fmt.Sprintf("#%d-%d", st.ModTime().UnixNano(), st.Size())
+			}
+		}
+	}
+	return ver
+}
+
+// pluginExe 返回插件可执行文件路径（与 runOnce 同口径；PATH 上的解释器按原样返回）。
+func (m *Manager) pluginExe(p *Plugin) string {
+	exe, _ := p.Meta.command()
+	if !filepath.IsAbs(exe) && (strings.ContainsAny(exe, `/\`) || strings.HasSuffix(strings.ToLower(exe), ".exe")) {
+		exe = filepath.Join(p.Root, exe)
+	}
+	return exe
+}
+
+// readDirAsset 直读 `<root>/<sub>`（PLUGIN-ASSET-1 dir 模式）。
+//
+// 只接受宿主拼出的相对子路径；Clean + EvalSymlinks 后必须仍在 root 内，否则按未命中处理
+// （URL 层的 `..` / `%2e` 已由宿主 handler 以 403 拒绝）。
+func readDirAsset(root, sub string) ([]byte, bool, error) {
+	if root == "" {
+		return nil, false, errors.New("ui.assets.root 为空")
+	}
+	clean := path.Clean("/" + sub)
+	rel := strings.TrimPrefix(clean, "/")
+	if rel == "" || rel == "." {
+		return nil, false, errors.New("资源路径为空")
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, false, err
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return nil, false, err
+	}
+	full := filepath.Join(rootReal, filepath.FromSlash(rel))
+	fullReal, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	relToRoot, err := filepath.Rel(rootReal, fullReal)
+	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
+		return nil, false, errors.New("资源路径越权")
+	}
+	data, err := os.ReadFile(fullReal)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return data, true, nil
 }
 
 // ── 插件 UI 动作面（PLUGIN-UI-1 第二段）────────────────────────────

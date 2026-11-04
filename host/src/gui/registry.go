@@ -176,7 +176,12 @@ func (r *windowRegistry) destroyMain() {
 // 改异步即需新增消息面（新增 msg/payload，须经用户确认——测试准则明令禁止擅改），
 // 同时会使 --test-port 多窗口路由（window_id 定向）失去确定性，回归风险高。
 // 故保持同步语义并在此明确声明取舍（若后续引入异步完成事件，可据此改造）。
-func (r *windowRegistry) open(env *hostEnv, proj *projectCtx, br Bridge, sessionID, parentInstance string) (string, bool, bool) {
+//
+// dialogID（G-105，2026-11-03）：调用方可选携带目标 dialog id（如 crontab 定时任务子会话，
+// 其 dialog 不进顶层会话列表、前端 session→dialog 反查会自举空库）。非空时**仅**影响建窗
+// URL（追加 `dialog-id` 查询串，前端据此直连该 dialog 读历史/标题，免反查）；激活、归属、
+// 额度、幂等等行为完全不变；空串时与既有行为逐字节一致（向后兼容）。
+func (r *windowRegistry) open(env *hostEnv, proj *projectCtx, br Bridge, sessionID, dialogID, parentInstance string) (string, bool, bool) {
 	if sessionID == "" {
 		return "", false, false
 	}
@@ -224,7 +229,8 @@ func (r *windowRegistry) open(env *hostEnv, proj *projectCtx, br Bridge, session
 		// 父子链（"谁开的指谁"，逐层链；61 §4.1 ④）：本窗口实例的直接父 = 调用来源窗口实例。
 		parentInstance: parentInstance,
 		// URL 路由承载视图与绑定会话（24 §1.1 / §6.1）：宿主零视图判断，前端按 URL 分派。
-		url:       appOrigin + "/?session-id=" + url.QueryEscape(sessionID) + "#chat",
+		// G-105：dialog_id 非空时追加 `dialog-id` 查询串（前端 chat 窗口据此直连该 dialog）。
+		url:       chatWindowURL(sessionID, dialogID),
 		frameless: false, // 对话窗口 = 原生标题栏（最大化/最小化/resize 由系统提供）
 		// --test-port 多窗口路由（24 §4.5）：本窗口登记为可选测试目标（window_id 定向）。
 		onWired: func(h *windowHost) error {
@@ -361,6 +367,28 @@ func chatWindowTitle(workDir string) string {
 	return "新会话 " + filepath.Base(workDir)
 }
 
+// chatWindowURL 返回对话窗口的加载 URL（24 §6.1）：`#chat` 视图 + `session-id` 绑定；
+// dialogID 非空时追加 `dialog-id` 查询串（G-105：前端 chat 窗口据此直连该 dialog，
+// 免 session→dialog 反查；空 = 不带该参数，行为与既有完全一致）。
+func chatWindowURL(sessionID, dialogID string) string {
+	u := appOrigin + "/?session-id=" + url.QueryEscape(sessionID)
+	if dialogID != "" {
+		u += "&dialog-id=" + url.QueryEscape(dialogID)
+	}
+	return u + "#chat"
+}
+
+// parseOpenChatPayload 解析 open-chat 载荷（61 §1，G-105）：`{session_id, dialog_id?}`；
+// dialog_id 可选，缺省 = 空串（既有反查路径）。解析失败字段为零值（与既有 `_ =` 口径一致）。
+func parseOpenChatPayload(payloadJSON string) (sessionID, dialogID string) {
+	var p struct {
+		SessionID string `json:"session_id"`
+		DialogID  string `json:"dialog_id"`
+	}
+	_ = json.Unmarshal([]byte(payloadJSON), &p)
+	return p.SessionID, p.DialogID
+}
+
 // isWindowMessage 判定是否为「窗口面」消息：由 appHandler 宿主侧处理（与 gui.window.status
 // 同族，见 61 §1 / 24 §4.2），不进入桥。
 func isWindowMessage(typ string) bool {
@@ -376,14 +404,11 @@ func isWindowMessage(typ string) bool {
 func (h *appHandler) handleWindowMessage(typ, payloadJSON string) (any, []error) {
 	switch typ {
 	case msgkeys.TopicGuiWindowOpenChat:
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		_ = json.Unmarshal([]byte(payloadJSON), &p)
 		// 新窗口的直接父实例 = **本 handler 所属窗口的实例**（"谁开的指谁"，逐层链）。
 		// 本窗口的桥一并传入：建窗前经既有只读 `data-session-get` 判目标会话是否群聊
 		// （群聊窗口**独立额度**，群聊 §9 D28/D30；普通窗口额度与行为不变）。
-		windowID, activated, ok := h.windows().open(h.env, h.proj, h.br, p.SessionID, h.br.InstanceID())
+		sessionID, dialogID := parseOpenChatPayload(payloadJSON)
+		windowID, activated, ok := h.windows().open(h.env, h.proj, h.br, sessionID, dialogID, h.br.InstanceID())
 		return map[string]any{
 			msgkeys.GuiWindowOpenChatResultOk:        ok,
 			msgkeys.GuiWindowOpenChatResultWindowId:  windowID,

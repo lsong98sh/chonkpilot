@@ -25,13 +25,24 @@
   <!-- 运行态 · 池化：只渲染槽位，真实组件由 LfViewPool 经 Teleport 搬进来 -->
   <div v-else-if="comp" ref="slotRef" class="lf-view-slot" :data-view-key="viewRef.viewKey" />
 
-  <!-- 未知 view：明确占位（不静默空白） -->
-  <div v-else class="v-root view-missing">
+  <!-- 未知 view：插件视图先画框 + 「启动中」（PLUGIN-LOAD-1 P5），其它才明确占位 -->
+  <div v-else class="v-root" :class="isPluginView ? 'view-starting' : 'view-missing'">
     <div class="v-head">
-      <LfIcon class="v-icon" name="circle-alert" :size="13" />
+      <LfIcon
+        class="v-icon"
+        :name="isPluginView ? 'loading' : 'circle-alert'"
+        :size="13"
+        :class="{ 'is-loading': isPluginView }"
+      />
       <span class="v-title">{{ viewRef.label || viewRef.viewKey }}</span>
     </div>
-    <div class="v-body lf-empty">{{ tr('container.viewMissing', { key: viewRef.viewKey }) }}</div>
+    <div class="v-body lf-empty">
+      {{
+        isPluginView
+          ? tr('container.viewStarting', { key: viewRef.viewKey })
+          : tr('container.viewMissing', { key: viewRef.viewKey })
+      }}
+    </div>
   </div>
 </template>
 
@@ -54,6 +65,8 @@ const comp = computed(() => resolveViewComponent(props.viewRef.viewKey))
 const def = computed(() => getView(props.viewRef.viewKey))
 const title = computed(() => def.value?.label || props.viewRef.label || props.viewRef.viewKey)
 const iconName = computed(() => viewIcon(props.viewRef.viewKey))
+/** 插件视图（`plugin:<id>:<view>`）：组件尚未注册时先画框 + 「启动中」，不判缺失。 */
+const isPluginView = computed(() => String(props.viewRef.viewKey || '').startsWith('plugin:'))
 
 /* ── 视图池：注册 / 迁移 / 注销槽位 ───────────────────── */
 const slotRef = ref(null)
@@ -130,6 +143,11 @@ onBeforeUnmount(() => {
 
 .view-missing {
   border: 1px dashed var(--lf-border-strong);
+}
+
+/* 插件视图尚未注册：实线框 + 启动中（不是「未实现」） */
+.view-starting {
+  border: 1px solid var(--lf-border);
 }
 
 /* 池化槽位：撑满区域（真实组件由 Teleport 搬进来） */

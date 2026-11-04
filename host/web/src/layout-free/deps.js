@@ -3,7 +3,7 @@
  *
  * 机制层（`layout-free/`）**不认识任何一个 ChonkPilot 区块**：宿主经
  * `createLayoutEngine({...})` 注入 mq / views / persist / i18n / icons / dialog，
- * 深层模块（`<LfIcon>` 注册、`LfIconPicker`、`stores/mqCommands`、`utils/commands`）
+ * 深层模块（`<LfIcon>` 注册、`LfIconPicker`、`stores/actions`、`utils/commands`）
  * 一律从这里取值，不直接 import 宿主代码。
  *
  * 缺省（未注入）时的行为：
@@ -28,6 +28,8 @@ const state = {
   iconResolver: null,
   /** 图标名清单（供图标选择器分组；来自宿主既有 icons.js） */
   iconNames: [],
+  /** 图标分类清单 `[{ key, label, icons: [name] }]`（图标选择器下拉分组）；缺省 → 用 iconNames 单组 */
+  iconGroups: [],
   /**
    * 去重注入（§3.10）：复用宿主既有实现，避免同 bundle 两份同名组件。
    *   Icon        → 注册为全局组件 `LfIcon`

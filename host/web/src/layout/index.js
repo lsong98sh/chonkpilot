@@ -17,12 +17,12 @@
 import { createLayoutEngine } from '../layout-free/engine.js'
 import { createLayoutTranslator, setLayoutTranslator } from './i18n.js'
 import { createLayoutPersist } from './persist.js'
-import { installProfileCommands, profileEditorSave, useProfileStore } from './profiles.js'
+import { profileEditorSave, useProfileStore } from './profiles.js'
 import { setLayoutDeps } from '../layout-free/deps.js'
 import { getHostDeps } from '../host-deps.js'
 import mq from '../utils/mq.js'
 import { dialog } from '../components/dialog/index.js'
-import { Icon, icons } from '../components/icon/index.js'
+import { Icon, icons, iconGroups } from '../components/icon/index.js'
 import { SplitPanel } from '../components/split/index.js'
 
 let engine = null
@@ -54,6 +54,8 @@ export function setupLayoutEngine(app) {
     /** 图标：复用宿主 `components/icon/icons.js`（name → svg 串），不引入 lucide-static（§3.1） */
     iconResolver: (name) => icons[name] || '',
     iconNames: Object.keys(icons),
+    /** 图标分类（图标选择器按下拉分组；成员同上 `icons`） */
+    iconGroups,
     /** 去重（§3.10）：图标 / 分栏复用宿主既有实现（注册为 `LfIcon` / `LfSplitPanel`） */
     components: { Icon, SplitPanel },
     /** 去重：复用宿主既有全局对话框服务（不再自建 DialogManager） */
@@ -61,9 +63,8 @@ export function setupLayoutEngine(app) {
   })
   engine.install(app)
 
-  // 布局档案（UILAYOUT-2 / WIN-026）：编辑器保存钩子 + 命令订阅
+  // 布局档案（UILAYOUT-2 / WIN-026）：编辑器保存钩子（档案动作由宿主组件直调）
   setLayoutDeps({ editorSaveHook: profileEditorSave })
-  installProfileCommands()
 
   // 诊断/联调入口（非业务 API；不参与任何逻辑）
   if (typeof window !== 'undefined') {

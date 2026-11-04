@@ -319,8 +319,12 @@ onUnmounted(() => {
   border-color: var(--border);
 }
 .tb-name {
+  /* flex 子项默认 min-width:auto 会撑到内容宽 → 省略号失效、长 label 溢出；
+     显式 min-width:0 + nowrap 保证「不换行、超出显示 …」 */
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tb-close {
   width: 14px;

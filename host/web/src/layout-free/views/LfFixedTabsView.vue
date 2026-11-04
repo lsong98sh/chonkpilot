@@ -7,6 +7,11 @@
     :empty-text="tr('container.fixedTabsEmpty')"
     ctx-scope="fixed"
     :ctx-owner-id="nodeId"
+    @activate="onActivate"
+    @close="onClose"
+    @move-front="onMoveFront"
+    @toggle-pin="onTogglePin"
+    @close-mode="onCloseMode"
   >
     <!-- 保活（§3.11）：**全部标签页都渲染**，仅用 v-show 控制可见 —— 切标签不卸载，
          区块身份（会话 / 流式 / 页签集合）不因切换而丢失。
@@ -23,8 +28,8 @@ import { computed } from 'vue'
 import LfTabbedContainer from '../components/tabs/LfTabbedContainer.vue'
 import LfViewHost from './LfViewHost.vue'
 import { viewIcon, viewLabel } from '../config/views'
-import { EventNames } from '../events/event-names'
 import { useRuntimeStore } from '../stores/runtime'
+import { closeTab, closeTabsMode, moveTabFront, setFixedTab, toggleTabPin } from '../stores/actions'
 import { tr } from '../deps.js'
 
 const props = defineProps({
@@ -89,10 +94,25 @@ const tabModels = computed(() =>
     pinned: t.pinned === true,
     title: `${t.label || viewLabel(t.viewKey)}${t.instanceKey ? ` · ${t.instanceKey}` : ''}`,
     closable: t.pinned !== true,
-    topic: EventNames.fixedTabsActivate,
-    payload: { nodeId: props.nodeId, key: tabKey(t), index: i },
   })),
 )
+
+/* ── 内联动作（G-89：同进程交互不走 mq）── */
+function onActivate(tab) {
+  setFixedTab(props.nodeId, tab.key)
+}
+function onClose(tab) {
+  closeTab({ scope: 'fixed', ownerId: props.nodeId, key: tab.key })
+}
+function onMoveFront(tab) {
+  moveTabFront({ scope: 'fixed', ownerId: props.nodeId, key: tab.key })
+}
+function onTogglePin(tab) {
+  toggleTabPin({ scope: 'fixed', ownerId: props.nodeId, key: tab.key })
+}
+function onCloseMode(mode, payload) {
+  closeTabsMode(mode, payload)
+}
 
 const activeKey = computed(() => {
   const t = props.tabs[activeIndex.value]

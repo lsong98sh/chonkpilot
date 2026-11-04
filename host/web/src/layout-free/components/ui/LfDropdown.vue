@@ -3,7 +3,7 @@
     ref="triggerRef"
     class="b-dropdown-trigger"
     :data-dropdown-name="name"
-    v-mq:[EventNames.dropdownToggle].mouseenter="hoverPayload"
+    @mouseenter="onHover"
   >
     <slot name="trigger" :open="isOpen" />
     <Teleport to="body">
@@ -14,7 +14,7 @@
         :class="{ 'b-dropdown-sub': submenu }"
         :data-dropdown-name="name"
         :style="popperStyle"
-        v-mq:[EventNames.containerClick].mousedown.stop
+        @mousedown.stop
       >
         <slot :close="close" />
       </div>
@@ -25,7 +25,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useEditStore } from '../../stores/edit'
-import { EventNames } from '../../events/event-names'
+import { toggleDropdown } from '../../stores/actions'
 
 /**
  * 下拉菜单容器：弹层 Teleport 到 body，并按触发元素实测位置固定定位（fixed）。
@@ -160,13 +160,13 @@ function close() {
 }
 
 /**
- * mouseenter 的 payload：只在 `openOnHover` 时给出「打开」意图 + 祖先链。
- * 鼠标移入时若已经展开，返回 false 让订阅方直接跳过（避免重复 setState 触发重渲染）。
+ * mouseenter：只在 `openOnHover` 时给出「打开」意图 + 祖先链。
+ * 鼠标移入时若已经展开，直接跳过（避免重复 state 写入触发重渲染）。
  */
-function hoverPayload(e) {
-  if (!props.openOnHover) return false
-  if (isOpen.value) return false
-  return { key: props.name, keep: ancestorNames(e), open: true }
+function onHover(e) {
+  if (!props.openOnHover) return
+  if (isOpen.value) return
+  toggleDropdown(props.name, ancestorNames(e), true)
 }
 
 function onDocMouseDown(e) {
@@ -203,7 +203,7 @@ function onViewportChange() {
 
 /**
  * 弹层挂载即量测（替代原 `watch(isOpen)`）。
- * 展开态由 mq（`lf-ui-dropdown-toggle`）驱动，弹层是 `v-if` 渲染 ——
+ * 展开态由域动作（`stores/actions#toggleDropdown`）驱动，弹层是 `v-if` 渲染 ——
  * 挂载这一刻就是「刚打开」，用函数式 ref 在这时量测，不需要侦听状态变化。
  *
  * ⚠️ 函数式 ref **不只挂载时调用**：元素每轮 patch 都会重入本函数（Vue 在 `patch` 末尾

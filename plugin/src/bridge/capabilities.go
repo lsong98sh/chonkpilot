@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	mq "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/bus"
 	msgkeys "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/topics"
@@ -30,11 +31,13 @@ var defaultMQMethods = []mqMethod{
 	{"plugin/v1/session.rename", "data-session-title"},
 	{"plugin/v1/session.delete", "data-session-delete"},
 	{"plugin/v1/session.active", "data-session-active-set"},
+	{"plugin/v1/session.active.get", "data-session-active-get"},
 	// 中途插话 inbox
 	{"plugin/v1/session.inbox.add", "llm-inbox-add"},
 	{"plugin/v1/session.inbox.list", "llm-inbox-list"},
 	{"plugin/v1/session.inbox.discard", "llm-inbox-discard"},
 	{"plugin/v1/session.inbox.promote", "llm-inbox-promote"},
+	{"plugin/v1/session.inbox.revert", "llm-inbox-revert"},
 	// 任务
 	{"plugin/v1/task.tree", "data-tasktree-list"},
 	{"plugin/v1/task.tasks", "data-tasktree-tasks"},
@@ -59,6 +62,9 @@ var defaultMQMethods = []mqMethod{
 	{"plugin/v1/config.prompt.get", "data-prompt-load"},
 	{"plugin/v1/config.prompt.load", "data-prompt-load"},
 	{"plugin/v1/config.prompt.set", "data-prompt-save"},
+	{"plugin/v1/config.prompt.delete", "data-prompt-delete"},
+	// 记忆域写（memory 插件配置页：删除自定义类别）
+	{"plugin/v1/memory.delete", "data-memory-delete"},
 	{"plugin/v1/knowledge.list", "data-knowledge-list"},
 	{"plugin/v1/knowledge.read", "data-knowledge-read"},
 	// 会话写（压缩插件）
@@ -115,6 +121,7 @@ var commandMethods = map[string]bool{
 	"plugin/v1/session.inbox.add":     true,
 	"plugin/v1/session.inbox.discard": true,
 	"plugin/v1/session.inbox.promote": true,
+	"plugin/v1/session.inbox.revert":  true,
 	"plugin/v1/task.stop":             true,
 	"plugin/v1/task.background":       true,
 	"plugin/v1/task.verify":           true,
@@ -126,8 +133,9 @@ var commandMethods = map[string]bool{
 	"plugin/v1/file.rename":           true,
 	"plugin/v1/file.copy":             true,
 	"plugin/v1/tools.call":            true,
-	"plugin/v1/tools.register":        true,
-	"plugin/v1/tools.unregister":      true,
+	// `plugin/v1/tools.register` / `tools.unregister` **不是**命令类（2026-10-31，G-83②）：
+	// 注册必须拿到 gateway 的真实应答（{kind,name,registered} 或错误），否则插件会把
+	// 「网关拒绝 / 未就绪」误判为注册成功，工具静默缺失。二者走 Emit+等待（5s 超时）。
 	"plugin/v1/servers.register":      true,
 	"plugin/v1/servers.unregister":    true,
 	"plugin/v1/memory.flush":          true,
@@ -167,6 +175,22 @@ func registerMQCapabilities(reg *Registry, bus mq.Bus) {
 		m := m
 		command := commandMethods[m.Method]
 		reg.Register(m.Method, func(ctx context.Context, _ *Session, args json.RawMessage) (any, error) {
+			// data-* 是 persist 的「请求 + 同主题应答」异步面：Emit().Wait() 的 v.Result 恒空，
+			// 必须走 EmitData（挂临时订阅收 req_id 应答），否则读类方法永远拿到空结果。
+			if !command && strings.HasPrefix(m.Topic, "data-") {
+				payload := map[string]any{}
+				if len(args) > 0 {
+					if err := json.Unmarshal(args, &payload); err != nil {
+						return nil, &Error{Code: CodeArgsInvalid, Msg: "payload 解析失败: " + err.Error()}
+					}
+				}
+				res, err := EmitData(ctx, bus, m.Topic, payload)
+				if err != nil {
+					return nil, &Error{Code: CodeInternal, Msg: err.Error()}
+				}
+				// EmitData 成功时返回的是 data 应答的 result（如 `{list:[...]}`），不是外层信封。
+				return res, nil
+			}
 			return forwardMQ(ctx, bus, m.Topic, command, args)
 		})
 	}
@@ -187,6 +211,7 @@ func registerMQCapabilities(reg *Registry, bus mq.Bus) {
 		})
 	}
 	registerUserConfigCapabilities(reg, bus)
+	registerPrjUsrConfigCapabilities(reg, bus)
 }
 
 // forwardMQ 把一个桥方法调用原样转发到既有 MQ 主题：命令类且未带 `request_id` → 两次 publish

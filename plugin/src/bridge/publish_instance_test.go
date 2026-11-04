@@ -23,17 +23,17 @@ func TestPluginPublishInstanceID(t *testing.T) {
 	sess := &Session{srv: srv, pluginID: "com.example.bot"}
 
 	// ① 有值 → 定向
-	args := json.RawMessage(`{"topic":"plugin-ui-event","instance_id":"win-1","payload":{"progress":3}}`)
+	args := json.RawMessage(`{"topic":"plugin-event","instance_id":"win-1","payload":{"progress":3}}`)
 	if _, err := handlePublish(context.Background(), sess, args); err != nil {
 		t.Fatalf("publish targeted: %v", err)
 	}
 	if calls != 1 || last.pluginID != "com.example.bot" || last.instanceID != "win-1" ||
-		last.topic != "plugin-ui-event" || string(last.payload) != `{"progress":3}` {
+		last.topic != "plugin-event" || string(last.payload) != `{"progress":3}` {
 		t.Fatalf("targeted publish mismatch: %+v", last)
 	}
 
 	// ② 缺省 → 广播（instanceID 空）
-	args = json.RawMessage(`{"topic":"plugin-ui-event","payload":{}}`)
+	args = json.RawMessage(`{"topic":"plugin-event","payload":{}}`)
 	if _, err := handlePublish(context.Background(), sess, args); err != nil {
 		t.Fatalf("publish broadcast: %v", err)
 	}

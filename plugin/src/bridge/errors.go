@@ -21,7 +21,15 @@ const (
 	CodeFilterFailed       = "filter_failed"
 	CodeFilterTimeout      = "filter_timeout"
 	CodePermissionDenied   = "permission_denied"
-	CodeInternal           = "internal"
+	// CodeValueTooLarge 是数据能力端点的值大小超限（明确拒绝，不截断）。
+	CodeValueTooLarge = "value_too_large"
+	// CodeAuthRequired 是跨用户访问 / 导出缺少授权（默认拒绝；授权口径未定 → 41 U2/U3）。
+	CodeAuthRequired = "auth_required"
+	// CodeUnsupported 是该能力当前形态不支持（如共享数据根形态下的跨用户枚举）。
+	CodeUnsupported = "unsupported"
+	// CodeNotFound 是目标资源不存在（如 `data.bucket.query` 的桶不存在；不静默回空结果）。
+	CodeNotFound = "not_found"
+	CodeInternal = "internal"
 )
 
 // Error 是带稳定错误码的错误。

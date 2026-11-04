@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
+	"sort"
 
 	"github.com/lsong98sh/chonkpilot-framework/host/core/mq"
 )
@@ -34,6 +35,8 @@ type EnvConfig struct {
 	ProjectDataDir string // 项目数据根（prj 层；fileserver 白名单用）
 	PrjUsrRoot     string // prjusr 数据根（附件/截图落盘根）
 	LogDir         string
+	// PluginDataDir = 插件平台数据根（日志窗口按插件查看 `logs/plugin.log`，G-83 ④）。
+	PluginDataDir string
 	Form           string
 	// Server = 内嵌会话服务（nil = --no-server UI 注入测试模式 / 远程薄壳模式）。
 	// ⚠️ host 传入 **nil 接口值**（非 typed-nil），否则 `env.srv != nil` 判定会失真。
@@ -65,6 +68,7 @@ func NewEnv(cfg EnvConfig) *Env {
 		projectDataDir: cfg.ProjectDataDir,
 		prjUsrRoot:     cfg.PrjUsrRoot,
 		logDir:         cfg.LogDir,
+		pluginDataDir:  cfg.PluginDataDir,
 		form:           cfg.Form,
 		srv:            cfg.Server,
 		dataOffline:    cfg.DataOffline,
@@ -97,6 +101,11 @@ type ProjectConfig struct {
 	ProjectDataDir string
 	PrjUsrRoot     string
 	Title          string
+	// Hidden = 以**隐藏**方式打开（SANDBOX-WRITE-1 P3 / C13·C17：定时任务首次执行时由宿主隐藏打开）。
+	// 窗口**照常创建、走完整打开流程**（`instance-register` / `workdir-opened` / 通知各插件 / 索引
+	// 全部照常），只是建窗后**不显示、不抢焦点**；用户从托盘「项目列表」点选即显形
+	// （`ActivateProject` → show）。**已打开**的项目再以 Hidden 调用 → 不改变可见性（不前置）。
+	Hidden bool
 	// OnWired 在**窗口线程**上、webview 建好（句柄/桥/handler 就绪）后、导航前调用；
 	// 返回错误 → 中止建窗。
 	OnWired func(*Window) error
@@ -109,13 +118,18 @@ type ProjectInfo struct {
 }
 
 // OpenProject 打开或**激活**一个项目的主窗口（同 work_dir 唯一，PRODSIM-1）：
-//   - 已打开 → ShowWindow 前置该主窗口，返回 (window, true, nil)；
-//   - 未打开 → 新建主窗口并登记 `work_dir → 项目上下文`，返回 (window, false, nil)。
+//   - 已打开 → ShowWindow 前置该主窗口，返回 (window, true, nil)（`cfg.Hidden` → **不前置**，
+//     只复用既有窗口，可见性不变）；
+//   - 未打开 → 新建主窗口并登记 `work_dir → 项目上下文`，返回 (window, false, nil)
+//     （`cfg.Hidden` → 建窗后保持隐藏，见 [ProjectConfig.Hidden]）。
 //
 // 主窗口 URL 携带 `?work-dir=<path>`（前端 claim 时作为提议上送，服务端不再回落启动参数）。
 func (e *Env) OpenProject(cfg ProjectConfig) (*Window, bool, error) {
 	if old := e.lookupProject(cfg.WorkDir); old != nil && old.mainHost != nil {
-		old.mainHost.show()
+		if !cfg.Hidden {
+			old.mainHost.show()
+			e.setLastActive(old.workDir)
+		}
 		return old.mainHost, true, nil
 	}
 	p := &projectCtx{
@@ -127,7 +141,10 @@ func (e *Env) OpenProject(cfg ProjectConfig) (*Window, bool, error) {
 	}
 	got, created := e.addProject(p)
 	if !created && got.mainHost != nil {
-		got.mainHost.show()
+		if !cfg.Hidden {
+			got.mainHost.show()
+			e.setLastActive(got.workDir)
+		}
 		return got.mainHost, true, nil
 	}
 	p = got
@@ -142,6 +159,8 @@ func (e *Env) OpenProject(cfg ProjectConfig) (*Window, bool, error) {
 		title:     cfg.Title,
 		url:       appOrigin + "/?work-dir=" + url.QueryEscape(cfg.WorkDir),
 		frameless: true,
+		// 隐藏打开（C13/C17）：窗口照常创建（桥 → instance-register 照发），仅不显示 / 不抢焦点。
+		hidden: cfg.Hidden,
 		// owner 暂不启用（PRODSIM-1）：Windows 的 owned window **不出现在任务栏**，
 		// 主窗口设 owner=日志窗口 会让用户无法从任务栏切回。窗口从属关系改造留待真机验收。
 		onWired: onWired,
@@ -152,6 +171,10 @@ func (e *Env) OpenProject(cfg ProjectConfig) (*Window, bool, error) {
 	}
 	p.mainHost = h
 	p.windows.setMain(h)
+	if !cfg.Hidden {
+		// 隐藏打开不参与「最近活动项目」判定（单实例二次启动的前置目标不应是隐藏窗口）。
+		e.setLastActive(p.workDir)
+	}
 	return h, false, nil
 }
 
@@ -173,9 +196,51 @@ func (e *Env) Projects() []ProjectInfo {
 func (e *Env) ActivateProject(workDir string) bool {
 	if p := e.lookupProject(workDir); p != nil && p.mainHost != nil {
 		p.mainHost.show()
+		e.setLastActive(p.workDir)
 		return true
 	}
 	return false
+}
+
+// ActivateProjectAny 前置**一个**已打开的项目主窗口（单实例二次启动用，49 §2.22.6-5）：
+//  1. preferred（本次启动解析出的 work_dir）已打开 → 激活它；
+//  2. 否则当前前台窗口是某项目主窗口 → 激活它；
+//  3. 否则最近一次被打开/激活的项目；
+//  4. 再否则按 work_dir 字典序取第一个（确定性兜底）。
+//
+// 一个项目都没打开 → false（调用方据此执行「打开工作目录」）。
+func (e *Env) ActivateProjectAny(preferred string) bool {
+	if preferred != "" && e.ActivateProject(preferred) {
+		return true
+	}
+	if wd, ok := e.foregroundProject(); ok && e.ActivateProject(wd) {
+		return true
+	}
+	if wd := e.lastActiveWorkDir(); wd != "" && e.ActivateProject(wd) {
+		return true
+	}
+	infos := e.Projects()
+	sort.Slice(infos, func(i, j int) bool { return infos[i].WorkDir < infos[j].WorkDir })
+	for _, info := range infos {
+		if e.ActivateProject(info.WorkDir) {
+			return true
+		}
+	}
+	return false
+}
+
+// foregroundProject 返回当前前台窗口所属的项目 work_dir（不是项目主窗口 → false）。
+func (e *Env) foregroundProject() (string, bool) {
+	hwnd, _, _ := procGetForegroundWindow.Call()
+	if hwnd == 0 {
+		return "", false
+	}
+	for _, p := range e.projectsSnapshot() {
+		if p.mainHost != nil && p.mainHost.hwnd == hwnd {
+			return p.workDir, true
+		}
+	}
+	return "", false
 }
 
 // LogWindowSpec 描述日志窗口（PRODSIM-1）：进程级唯一、创建后默认隐藏、关闭 = 收起。

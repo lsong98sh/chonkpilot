@@ -18,12 +18,11 @@
  * 分层：机制层只认「区域树 + 命令 + 配置协议」，不认识任何宿主区块；
  * 区块↔viewKey↔落点由适配层（`src/frontend/src/layout/`，§7 P3）负责。
  *
- * 本阶段（P0/P1）只做门面本身：`install` 注册 v-mq / 全局去重组件并装配 mq 订阅；
+ * 本阶段（P0/P1）只做门面本身：`install` 注册 v-mq / 全局去重组件；
  * host 装配（注册表 / 命令落点 / 持久化 / MainLayout 换装）属 P3。
  */
 import { mqPlugin as standaloneMqPlugin } from './utils/mq.js'
 import { getLayoutDeps, setLayoutDeps } from './deps.js'
-import { installMqCommands, uninstallMqCommands } from './stores/mqCommands.js'
 import { useConfigStore } from './stores/config.js'
 import { useEditStore } from './stores/edit.js'
 import { useRuntimeStore } from './stores/runtime.js'
@@ -45,9 +44,7 @@ export function createLayoutEngine(deps = {}) {
       // 去重复用宿主既有组件（§3.10）：注册为子系统命名域下的全局组件
       if (d.components.Icon) app.component('LfIcon', d.components.Icon)
       if (d.components.SplitPanel) app.component('LfSplitPanel', d.components.SplitPanel)
-      // 装配：所有交互（UI 行为 / 编辑动作 / 运行期命令）都在这里订阅
-      uninstallMqCommands()
-      installMqCommands()
+      // G-89：布局域内部交互一律直调 `stores/actions.js`，不再装配 mq 订阅
     },
 
     /** 布局域 store 实例（供诊断/测试直取，不供组件直写） */

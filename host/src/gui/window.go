@@ -71,6 +71,7 @@ var (
 	procCoInitializeEx      = ole32.NewProc("CoInitializeEx")
 	procCoUninitialize      = ole32.NewProc("CoUninitialize")
 	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	procGetForegroundWindow = user32.NewProc("GetForegroundWindow")
 )
 
 // hostEnv 是窗口工厂的共享装配上下文（进程级，只读）：总线 / 内嵌 dist / 形态 / 内嵌 server
@@ -84,6 +85,8 @@ type hostEnv struct {
 	projectDataDir string // 项目数据根（prj 层；fileserver 白名单用）
 	prjUsrRoot     string // prjusr 数据根（附件/截图落盘根；[24 §3.2] MW-8）
 	logDir         string
+	// pluginDataDir 是插件平台数据根（`<root>/plugins/<id>/logs/plugin.log`，G-83 ④）。
+	pluginDataDir string
 	form           string
 	srv            Server // nil = --no-server（UI 注入测试模式）/ 远程薄壳模式
 	windows        *windowRegistry
@@ -113,6 +116,9 @@ type hostEnv struct {
 	// 主窗口关闭 → 该项目从这里移除（进程继续常驻）。
 	projMu   sync.Mutex
 	projects map[string]*projectCtx
+	// lastActive = 最近一次被打开/激活（含托盘点选）的项目 work_dir；单实例二次启动时
+	// 据此选择要前置的窗口（与 projects 共用 projMu）。
+	lastActive string
 	// projectOpener 是宿主注入的「同进程打开项目」回调（gui.dir.open 用）；
 	// nil = 未接线（flash 等形态）→ 桥回落 spawn 新进程。
 	projectOpener func(dir string) error
@@ -128,6 +134,9 @@ type hostEnv struct {
 	owners       map[string]ownerRec
 	ownerSubs    []mq.Sub
 	ownerTracked bool
+	// ownerStore 是宿主（PM）注入的归属**存储单源**（2026-11-03 / 41 G-101）：
+	// 非 nil → 归属读写全部委托它（本包不再自持副本）；nil → 回落上面的 owners（测试 / 无 PM 形态）。
+	ownerStore OwnerStore
 }
 
 // projectKey 归一 work_dir 作为映射键（Windows 大小写不敏感）。
@@ -166,6 +175,23 @@ func (e *hostEnv) removeProject(p *projectCtx) {
 	if e.projects[k] == p {
 		delete(e.projects, k)
 	}
+	if e.lastActive != "" && projectKey(e.lastActive) == k {
+		e.lastActive = ""
+	}
+}
+
+// setLastActive 记录最近一次被打开/激活的项目 work_dir。
+func (e *hostEnv) setLastActive(workDir string) {
+	e.projMu.Lock()
+	e.lastActive = workDir
+	e.projMu.Unlock()
+}
+
+// lastActiveWorkDir 返回最近一次被打开/激活的项目 work_dir（空 = 无）。
+func (e *hostEnv) lastActiveWorkDir() string {
+	e.projMu.Lock()
+	defer e.projMu.Unlock()
+	return e.lastActive
 }
 
 // projectsSnapshot 返回全部已打开项目（托盘「项目列表」）。
@@ -289,7 +315,8 @@ type windowSpec struct {
 	// 导航前调用（主窗口用于 --test-port 接线）；返回错误 → 中止建窗。
 	onWired func(h *windowHost) error
 	// ── PRODSIM-1 窗口层级 ─────────────────────────────────────────────
-	// hidden = 建窗后保持隐藏，且首次导航完成也**不自动 Show**（日志窗口）。
+	// hidden = 建窗后保持隐藏，且首次导航完成也**不自动 Show**（日志窗口；🆕 隐藏打开的项目主窗口，
+	// 见 `ProjectConfig.Hidden` / C13·C17）。
 	hidden bool
 	// hideOnClose = 用户点关闭只隐藏、不销毁（日志窗口：关闭 = 收回托盘）。
 	hideOnClose bool
@@ -463,7 +490,16 @@ func createWindow(env *hostEnv, spec windowSpec) (*windowHost, error) {
 	// **仅 frameless 装配**；非 frameless（对话窗口走原生标题栏/边框）保持 nil → 明确失败。
 	if spec.frameless {
 		if rs, ok := w.(webview2.WindowResizer); ok {
-			h.br.SetWindowResizer(rs.StartResize)
+			// 最大化时禁用 resize/move（2026-11-04 用户口径）：系统 caption 拖拽对最大化窗口
+			// 会触发「拖动还原」，边缘 resize 也不应可用 → 宿主侧统一拦截（权威守卫）；
+			// 前端仅同步关闭命中光标/命中发送（WindowResizeHandles / ChonkTopBar）。
+			startResize := rs.StartResize
+			h.br.SetWindowResizer(func(code uintptr) {
+				if isMaximisedWindow(h.hwnd) {
+					return
+				}
+				startResize(code)
+			})
 		}
 	}
 	// flash 远程薄壳：非主窗口关闭不发 instance-exit（共享实例由主窗口/连接断开收尾）。
@@ -487,6 +523,12 @@ func createWindow(env *hostEnv, spec windowSpec) (*windowHost, error) {
 	}
 	h.chromium = interceptor.Chromium()
 	h.br.SetHWND(h.hwnd)
+	// 窗口几何落盘权威校正（2026-11-04）：宿主 GetWindowPlacement 提供还原边界（最大化前的
+	// NormalPosition）与精确最大化标记；桥落盘 window.* 时以此为准 —— 前端 WebView2 读不到
+	// 还原边界（最大化时 innerWidth 即最大化尺寸），且 isMaximizedNow 是屏幕尺寸近似判断。
+	h.br.SetWindowPlacementSource(func() (int, int, int, int, bool, bool) {
+		return windowNormalPlacement(h.hwnd)
+	})
 
 	// ── 每窗口一个 appHandler（MW-2）────────────────────────────────────
 	// 拦截器天然 per-webview → /publish、/show/、静态资源都绑定到**来源窗口**；故窗口定向
@@ -515,6 +557,7 @@ func createWindow(env *hostEnv, spec windowSpec) (*windowHost, error) {
 		windowID:      spec.windowID,
 		sessionID:     spec.sessionID,
 		logDir:        env.logDir, // 日志窗口 /api/log/tail（PRODSIM-1）
+		pluginDataDir: env.pluginDataDir,
 		pluginAssets:  env.pluginAssets,
 		pluginActions: env.pluginActions,
 	}
@@ -529,11 +572,30 @@ func createWindow(env *hostEnv, spec windowSpec) (*windowHost, error) {
 		if err != nil || !isAppOrigin(uri) {
 			return
 		}
-		resp, err := serveWebResource(h.handler, h.chromium, request, uri)
-		if err != nil || resp == nil {
+		// ① UI 线程：把请求拷成纯 Go 快照（COM 对象不得跨线程 / 回调返回后再用）。
+		snap := snapshotWebRequest(request)
+		// ② 取 deferral：回调可立即返回，WebView2 继续等待我们在 UI 线程 PutResponse + Complete。
+		//    拿不到（运行时过旧 / 非预期失败）→ 退回同步路径，行为与改造前一致。
+		deferral, derr := args.GetDeferral()
+		if derr != nil || deferral == nil {
+			rr := serveWebSnapshot(h.handler, snap)
+			if resp, rerr := responseFromRecorder(h.chromium, rr); rerr == nil && resp != nil {
+				_ = args.PutResponse(resp)
+			}
 			return
 		}
-		_ = args.PutResponse(resp)
+		// ③ 后台执行 handler（总线 / 数据面 / 插件往返都可能耗时数十秒），UI 线程立即回到消息循环。
+		go func() {
+			rr := serveWebSnapshot(h.handler, snap)
+			// ④ 回 UI 线程：构造响应对象（COM）+ 投递 + 结束延迟。
+			w.Dispatch(func() {
+				resp, rerr := responseFromRecorder(h.chromium, rr)
+				if rerr == nil && resp != nil {
+					_ = args.PutResponse(resp)
+				}
+				_ = deferral.Complete()
+			})
+		}()
 	})
 
 	if lifecycle, ok := w.(webview2.WebViewLifecycle); ok {
@@ -548,7 +610,11 @@ func createWindow(env *hostEnv, spec windowSpec) (*windowHost, error) {
 				// 主窗口：恢复上次位置/尺寸/最大化（含超屏正常化）；
 				// 对话窗口**不持久化几何**（24 §3.3 C5），按缺省位置打开。
 				logStartupStageOnce("main-first-paint", "主窗口首屏渲染完成") // OP-15（一次）
-				restoreWindowFromConfig(h.br, h.hwnd)
+				// 隐藏打开（C13/C17）**不套用几何**：`SetWindowPlacement(SW_RESTORE)` 会把隐藏窗口
+				// 显示出来（破坏「窗口不显示」这一唯一差别）→ 跳过，保持 webview 缺省尺寸。
+				if !spec.hidden {
+					restoreWindowFromConfig(h.br, h.hwnd)
+				}
 			}
 			// 隐藏窗口（日志窗口）保持隐藏，仅由托盘「显示日志」显式 Show。
 			if !spec.hidden {

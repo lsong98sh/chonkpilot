@@ -4,7 +4,7 @@ import { sortPinnedFirst } from '../utils/regions'
 /**
  * 运行时状态：自由 tab 容器的标签页、抽屉、当前激活区域、提示。
  * 它是「保存后的 JSON」在渲染期的现场数据，不参与配置持久化。
- * 所有变更都由 mq 主题驱动（见 stores/mqCommands.js）。
+ * 所有变更都由域动作驱动（见 stores/actions.js）。
  */
 let tabSeq = 0
 

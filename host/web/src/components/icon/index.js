@@ -1,2 +1,2 @@
 export { default as Icon } from './Icon.vue'
-export { icons } from './icons.js'
+export { icons, iconGroups } from './icons.js'

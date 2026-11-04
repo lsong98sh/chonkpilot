@@ -1,7 +1,7 @@
 /**
  * 布局档案 · 宿主接线（UILAYOUT-2 / WIN-026）。
  *
- * 职责：档案 store（`layout.profiles` / `layout.activeProfile`）、切换、编辑目标、命令订阅、
+ * 职责：档案 store（`layout.profiles` / `layout.activeProfile`）、切换、编辑目标、档案动作、
  * 编辑器保存钩子。纯数据逻辑在 `profiles-core.js`（node:test 直跑）。
  */
 import { defineStore } from 'pinia'
@@ -28,10 +28,8 @@ import { useConfigStore } from '../layout-free/stores/config.js'
 import { useEditStore } from '../layout-free/stores/edit.js'
 import { useRuntimeStore } from '../layout-free/stores/runtime.js'
 import { captureViewRects, playViewTransitions } from '../layout-free/stores/viewPool.js'
-import { EventNames } from '../layout-free/events/event-names.js'
 import { getHostDeps } from '../host-deps.js'
 import { dialog } from '../components/dialog/index.js'
-import mq from '../utils/mq.js'
 
 export const useProfileStore = defineStore('layoutProfiles', {
   state: () => ({
@@ -204,7 +202,7 @@ export const useProfileStore = defineStore('layoutProfiles', {
 })
 
 /** 打开「新建布局」对话框 */
-function openNewDialog() {
+export function openNewLayoutDialog() {
   if (!dialog || typeof dialog.show !== 'function') {
     useRuntimeStore().setHint('对话框服务不可用，无法新建布局')
     return
@@ -266,20 +264,41 @@ export async function profileEditorSave({ profileId, draft, validate }) {
   return { ok: true }
 }
 
-/** 订阅档案命令（由 `layout/index.js` 装配一次） */
-export function installProfileCommands() {
+/* ── 档案命令（G-89：同前端进程直调，不再经 lf-layout-profile-* MQ 主题）── */
+
+/** 新建档案；成功后进入编辑器（保存只写档案，不切换当前布局） */
+export function createLayoutProfile(name, from = 'blank') {
   const store = useProfileStore()
-  mq.on(EventNames.layoutProfileNew, () => openNewDialog())
-  mq.on(EventNames.layoutProfileCreate, (d) => {
-    const res = store.create(d?.name, d?.from || 'blank')
-    if (res.ok) store.openEditor(res.profile.id)
-    return res.ok
-  })
-  mq.on(EventNames.layoutProfileSwitch, (d) => store.apply(d?.id))
-  mq.on(EventNames.layoutEdit, (d) => store.openEditor(d?.id || store.activeId))
-  mq.on(EventNames.layoutProfileRename, (d) => store.rename(d?.id, d?.name))
-  mq.on(EventNames.layoutProfileDelete, (d) => store.remove(d?.id))
-  mq.on(EventNames.layoutProfileRestore, (d) => store.restore(d?.id || store.activeId))
+  const res = store.create(name, from)
+  if (res.ok) store.openEditor(res.profile.id)
+  return res.ok
+}
+
+/** 切换活动档案 */
+export function switchLayoutProfile(id) {
+  return useProfileStore().apply(id)
+}
+
+/** 编辑档案：缺省 = 当前活动档案（无活动档案 → 编辑当前工作区） */
+export function editLayoutProfile(id = '') {
+  const store = useProfileStore()
+  return store.openEditor(id || store.activeId)
+}
+
+/** 重命名档案 */
+export function renameLayoutProfile(id, name) {
+  return useProfileStore().rename(id, name)
+}
+
+/** 删除档案 */
+export function deleteLayoutProfile(id) {
+  return useProfileStore().remove(id)
+}
+
+/** 恢复种子档案：缺省 = 当前活动档案 */
+export function restoreLayoutProfile(id = '') {
+  const store = useProfileStore()
+  return store.restore(id || store.activeId)
 }
 
 /** 默认布局文档（供宿主首次装配 / 测试引用） */

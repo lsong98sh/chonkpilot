@@ -2,9 +2,9 @@ import { useConfigStore } from '../stores/config'
 import { useRuntimeStore } from '../stores/runtime'
 import { viewLabel } from '../config/views'
 import { regionKind } from '../utils/regions'
-import { EventNames } from '../events/event-names'
 import { getMq } from '../deps.js'
 import { tr } from '../deps.js'
+import { openDialog, openTabs, openDrawer, toggleDrawer, closeActiveTabs, toggleAreaVisible } from '../stores/actions'
 
 /** 自由 tab 容器区域 → 展示名（targetLeafId 为空表示自动） */
 export function describeTabsTarget(targetLeafId) {
@@ -21,57 +21,61 @@ export function describeTabsTarget(targetLeafId) {
 }
 
 /**
- * 命令 → MQ 主题 + payload（所有命令统一走消息中心执行）。
+ * 执行一条布局文档里的命令（所有入口统一走这里）。
+ *
+ * G-89（2026-10-31）：机制层内部命令（对话框 / 页签 / 抽屉）**直接调用域动作**，
+ * 不再经 `lf-*` MQ 主题；只有 `publish-mq` 仍发布**既有宿主主题**（跨模块边界，合法）。
  *   { type: 'open-dialog', viewKey, instanceKey, title? }
  *   { type: 'open-tabs',   viewKey, instanceKey, targetLeafId? }
  *   { type: 'open-drawer', drawerId, viewKey?, instanceKey? }
  *   { type: 'close-tabs-active', targetLeafId? }
+ *   { type: 'toggle-drawer', drawerId }
+ *   { type: 'toggle-area-visible', nodeId? | viewKey? }   运行态显隐（WIN-025）
+ *   { type: 'publish-mq', topic, payload? }
  */
-export function commandToMq(cmd) {
-  if (!cmd || !cmd.type) return null
+export function runCommand(cmd) {
+  const runtime = useRuntimeStore()
+  if (!cmd || !cmd.type) {
+    runtime.setHint('该条目未配置命令')
+    return { ok: false, message: '该条目未配置命令' }
+  }
   switch (cmd.type) {
     case 'open-dialog':
-      return {
-        topic: EventNames.dialogOpen,
-        payload: { viewKey: cmd.viewKey, instanceKey: cmd.instanceKey ?? null, title: cmd.title || '' },
-      }
+      openDialog({ viewKey: cmd.viewKey, instanceKey: cmd.instanceKey ?? null, title: cmd.title || '' })
+      break
     case 'open-tabs':
-      return {
-        topic: EventNames.tabsOpen,
-        payload: {
-          targetLeafId: cmd.targetLeafId ?? null,
-          viewKey: cmd.viewKey,
-          instanceKey: cmd.instanceKey ?? null,
-        },
-      }
+      openTabs({
+        targetLeafId: cmd.targetLeafId ?? null,
+        viewKey: cmd.viewKey,
+        instanceKey: cmd.instanceKey ?? null,
+      })
+      break
     case 'open-drawer':
-      return {
-        topic: EventNames.drawerOpen,
-        payload: { drawerId: cmd.drawerId, viewKey: cmd.viewKey ?? null, instanceKey: cmd.instanceKey ?? null },
-      }
+      openDrawer({ drawerId: cmd.drawerId, viewKey: cmd.viewKey ?? null, instanceKey: cmd.instanceKey ?? null })
+      break
     case 'toggle-drawer':
-      return { topic: EventNames.drawerToggle, payload: { drawerId: cmd.drawerId } }
+      toggleDrawer(cmd.drawerId)
+      break
     case 'close-tabs-active':
-      return { topic: EventNames.tabsCloseActive, payload: { targetLeafId: cmd.targetLeafId ?? null } }
+      closeActiveTabs({ targetLeafId: cmd.targetLeafId ?? null })
+      break
+    case 'toggle-area-visible':
+      toggleAreaVisible({ nodeId: cmd.nodeId ?? '', viewKey: cmd.viewKey ?? '' })
+      break
     case 'publish-mq':
       // 〔UILAYOUT-1 裁决 1（2026-10-16）〕条目可直接发布一条**既有宿主主题** + 载荷。
       // 机制层不认识任何宿主主题，只把配置里的 `{topic, payload}` 原样交给 mq；
       // **零新增/零改形**（配置里只允许引用既有主题）。缺 topic → 无效命令（按钮点击 no-op / 菜单项禁用）。
-      return cmd.topic ? { topic: cmd.topic, payload: cmd.payload ?? {} } : null
+      if (!cmd.topic) {
+        runtime.setHint('该条目未配置命令')
+        return { ok: false, message: '该条目未配置命令' }
+      }
+      getMq().emit(cmd.topic, cmd.payload ?? {})
+      break
     default:
-      return null
+      runtime.setHint('该条目未配置命令')
+      return { ok: false, message: '该条目未配置命令' }
   }
-}
-
-/** 通过 MQ 执行一条命令（所有入口统一走这里）。 */
-export function runCommand(cmd) {
-  const runtime = useRuntimeStore()
-  const route = commandToMq(cmd)
-  if (!route) {
-    runtime.setHint('该条目未配置命令')
-    return { ok: false, message: '该条目未配置命令' }
-  }
-  getMq().emit(route.topic, route.payload)
   return { ok: true, message: describeCommand(cmd) }
 }
 
@@ -96,6 +100,10 @@ export function describeCommand(cmd) {
       const label = drawer ? drawer.label : cmd.drawerId || '未选择抽屉'
       return `开 / 关抽屉「${label}」（已打开则关闭）`
     }
+    case 'toggle-area-visible': {
+      const target = cmd.nodeId || (cmd.viewKey ? viewLabel(cmd.viewKey) : '未选择区域')
+      return `显示 / 隐藏区域「${target}」（运行态，立即落盘）`
+    }
     case 'publish-mq':
       return cmd.topic
         ? tr('command.describe.publishMq', { topic: cmd.topic })
@@ -112,6 +120,7 @@ export const COMMAND_TYPES = [
   { value: 'open-drawer', label: '3. 打开抽屉（抽屉内容 = view）' },
   { value: 'toggle-drawer', label: '3b. 开 / 关抽屉（同一个按钮切换）' },
   { value: 'close-tabs-active', label: '4. 关闭目标自由 tab 容器的当前标签页' },
+  { value: 'toggle-area-visible', label: '4b. 显示 / 隐藏区域（运行态）' },
   { value: 'publish-mq', label: '5. 发布 MQ 动作（既有主题 + 载荷）' },
 ]
 

@@ -18,6 +18,10 @@ type Deps struct {
 	Bus mq.Bus
 	// Logf 插件日志（宿主统一转发；格式同 log.Printf）。
 	Logf func(format string, args ...any)
+	// LogfWD 是**带项目标签**的日志出口（PLUGIN-LOG-1）：行尾追加 `wd=<workDir>`，宿主据此
+	// 把该行镜像到 `<workDir>/.chonkpilot/users/<OS 用户名>/logs/plugins/<id>.log`。
+	// nil → 回落 Logf（行只进全局 plugin.log）。生产装配 = `pluginsdk.Plugin.Logf`。
+	LogfWD func(workDir, format string, args ...any)
 	// Notify 插件**失败**的用户可见上报（可选；nil = 不上报，行为同改前）。
 	// 2026-09-20 新增：插件失败（跳过类）原先只 Logf → 用户不可见（GUI 无控制台时连日志
 	// 也不可见）。宿主（server）负责**去重/限频 + 呈现**（经既有通知面，不新增 MQ 主题）；

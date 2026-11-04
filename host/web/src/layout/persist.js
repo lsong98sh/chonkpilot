@@ -19,10 +19,13 @@
  */
 import { normalize } from '../layout-free/config/config-normalize'
 import { cloneTree } from '../layout-free/utils/layout'
-import { EventNames as LfEventNames } from '../layout-free/events/event-names.js'
 
-/** 文档版本（沿用参考工程 `defaultConfig.js` 的单文档模型，结构不改） */
-export const DOC_VERSION = 6
+/** 文档版本（沿用参考工程 `defaultConfig.js` 的单文档模型，结构不改）
+ *
+ * v7（2026-11-02）：顶部工具栏分区重排（配置移到左侧、右侧图标化、任务详情改为区域显隐）
+ * → 见 `migrateDoc`：旧文档的 `topToolbar` 整体替换为新默认条目。
+ */
+export const DOC_VERSION = 7
 
 /* ── 默认尺寸（语义命名，不复用已删除的旧配置键名）──────────── */
 const D = {
@@ -136,9 +139,17 @@ function barWith(items) {
   return { background: '', zoneBackground: { left: '', center: '', right: '' }, items }
 }
 
-/** 顶部工具栏条目（§3.4 栏拆解表） */
+/** 顶部工具栏条目（§3.4 栏拆解表）
+ *
+ * 分区（2026-11-02 用户定稿）：
+ *   左：打开 / 最近（箭头）/ 配置；
+ *   中：全局搜索；
+ *   右：场景 / 主题 / 语言 / 会话 / 任务详情 / 布局（一律图标，hover 出 tooltip）。
+ * 插件维护入口已并入「配置」菜单（`tb_set_plugins`），不再单列按钮。
+ * 窗口控件（最小化 / 最大化 / 关闭）属于外壳固定件，不在此表（§4.2）。
+ */
 export function chonkTopToolbar() {
-  const settings = barMenu('tb_settings', 'right', '设置', 'setting',
+  const settings = barMenu('tb_settings', 'left', '配置', 'setting',
     [
       menuLeaf('tb_set_llm', 'LLM 配置', 'magic-stick', pmq('preview-tab-open', { kind: 'settings-llm' })),
       menuLeaf('tb_set_mcp', 'MCP 配置', 'link', pmq('preview-tab-open', { kind: 'settings-mcp' })),
@@ -149,33 +160,34 @@ export function chonkTopToolbar() {
       menuLeaf('tb_set_project', '项目配置', 'setting', pmq('preview-tab-open', { kind: 'settings-project' })),
       // 插件维护视图（每个插件一张卡片：启动命令 / 说明 / 启用开关 / 配置 + 插件注册的动作按钮）
       menuLeaf('tb_set_plugins', '插件维护', 'tool', pmq('preview-tab-open', { kind: 'plugin-manager' })),
-    ])
+    ], { style: 'icon-text', tooltip: '配置' })
 
   const theme = barMenu('tb_theme', 'right', '主题', 'magic-stick', [
     menuLeaf('tb_theme_light', '浅色', 'sunny', pmq('theme-select', { themeId: 'light' })),
     menuLeaf('tb_theme_nord', 'Nord', 'moon-night', pmq('theme-select', { themeId: 'nord' })),
     menuLeaf('tb_theme_dark', '深色', 'moon', pmq('theme-select', { themeId: 'dark' })),
-  ])
+  ], { style: 'icon', tooltip: '主题' })
 
   const lang = barMenu('tb_lang', 'right', '语言', 'language', [
     menuLeaf('tb_lang_zh', '简体中文', 'flag', pmq('lang-select', { lang: 'zh-CN' })),
     menuLeaf('tb_lang_en', 'English', 'flag', pmq('lang-select', { lang: 'en-US' })),
-  ])
+  ], { style: 'icon', tooltip: '语言' })
 
   return barWith([
-    // 靠左区
+    // 靠左区：打开 / 最近项目 / 配置
     barButton('tb_open', 'left', '打开', 'folder-opened', pmq('workdir-open', {})),
     barView('tb_recent', 'left', 'recent-dirs'),
+    settings,
     // 中间区：全局搜索（栏视图条目，§3.4）
     barView('tb_search', 'center', 'search', { grow: true }),
-    // 靠右区（条目顺序 = 从右到左的视觉顺序的反向：机制层靠右区右对齐）
-    settings,
-    barButton('tb_plugins', 'right', '插件', 'tool', pmq('preview-tab-open', { kind: 'plugin-manager' })),
-    barButton('tb_scenario', 'right', '场景', 'collection', pmq('scenario-open', {})),
+    // 靠右区（数组顺序 = 视觉左 → 右，机制层靠右区右对齐）
+    barButton('tb_scenario', 'right', '场景', 'collection', pmq('scenario-open', {}), { style: 'icon' }),
     theme,
     lang,
-    barButton('tb_sessions', 'right', '会话', 'message-box', pmq('sessions-open', {})),
-    barButton('tb_drawer', 'right', '任务详情', 'panel-right', pmq(LfEventNames.drawerToggle, { drawerId: 'drawer_task' })),
+    barButton('tb_sessions', 'right', '会话', 'message-box', pmq('sessions-open', {}), { style: 'icon' }),
+    // 任务详情 = 任务区（任务树 + 任务详情）整体显隐（2026-11-02 用户定稿）
+    barButton('tb_drawer', 'right', '任务详情', 'panel-right',
+      { type: 'toggle-area-visible', nodeId: 'split_left_bottom' }, { style: 'icon', tooltip: '任务详情（显示 / 隐藏任务区）' }),
     // 布局档案下拉（UILAYOUT-2）：列表 / 切换 / 新建 / 编辑当前 / 恢复初始布局
     barView('tb_layouts', 'right', 'layout-profiles'),
     barView('tb_chrome', 'right', 'chrome-warn'),
@@ -242,10 +254,37 @@ export function parseFreeDoc(raw) {
   }
   if (!obj || typeof obj !== 'object' || !obj.layout) return null
   try {
-    return normalize(cloneTree(obj))
+    return normalize(migrateDoc(obj))
   } catch {
     return null
   }
+}
+
+/**
+ * 布局文档版本迁移（只做「旧 → 新」单向补齐，幂等）。
+ *
+ * v7（2026-11-02 用户定稿）：
+ *   ① 顶部工具栏分区重排 —— 配置移到左侧、右侧图标化、任务详情改为任务区显隐；
+ *      旧存档里的 `topToolbar.items` 无法逐项重排（缺新条目 / 旧命令语义已变）→ **整体替换**为新默认条目，
+ *      保留用户设置过的 `background` / `zoneBackground`。
+ *   ② 历史 `toggle-drawer{drawerId:'drawer_task'}` 命令由①一并收敛为新命令。
+ */
+export function migrateDoc(obj) {
+  const doc = cloneTree(obj)
+  const v = Number(doc.version) || 0
+  if (v >= DOC_VERSION) {
+    doc.version = DOC_VERSION
+    return doc
+  }
+  if (v < 7) {
+    const prev = doc.topToolbar
+    const next = chonkTopToolbar()
+    next.background = prev?.background || ''
+    next.zoneBackground = { ...next.zoneBackground, ...(prev?.zoneBackground || {}) }
+    doc.topToolbar = next
+  }
+  doc.version = DOC_VERSION
+  return doc
 }
 
 /**

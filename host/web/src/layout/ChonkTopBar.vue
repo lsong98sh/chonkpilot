@@ -11,15 +11,17 @@
 -->
 <template>
   <div class="toolbar ck-topbar" v-mq:[EventNames.windowToggle].dblclick @mousedown="onDragStart">
-    <div class="ck-brand">Chonk Pilot</div>
+    <div class="ck-brand">
+      <img class="ck-brand-logo" src="/chonkpilot.png" alt="ChonkPilot" draggable="false" />
+    </div>
     <div class="ck-zones">
       <LfBarZones
         name="topToolbar"
         :items="items"
         :background="bar.background"
         :zone-background="bar.zoneBackground"
-        :default-left-width="150"
-        :default-right-width="760"
+        :default-left-width="190"
+        :default-right-width="340"
         :max-side-width="1400"
         empty-text=""
       >
@@ -40,11 +42,16 @@ import { GuiWindowResizeKeys } from '../events/msgkeys'
 import mq from '../utils/mq'
 import { getLayoutEngine } from './index.js'
 import { getHostDeps } from '../host-deps.js'
+import { useWindowMaximized } from '../components/shell/useWindowMaximized'
 
 const engine = getLayoutEngine()
 
-// 顶栏拖拽移动（frameless 主窗口）：WebView2 的 `app-region` 非客户区在本项目
-// `WM_NCCALCSIZE=0` 的自绘窗口上实测不触发（settings9 enabled=true 仍无效）→
+// 最大化时禁用 move（2026-11-04 用户口径）：caption 命中不发（宿主 StartResize 亦有权威拦截）。
+const { isMaximized } = useWindowMaximized()
+
+// 顶栏拖拽移动（frameless 主窗口）：WebView2 的 `app-region` 非客户区**能生效**，但命中区按
+// DOM 元素逐个切分 —— 顶栏实测被切成 40 多条 2~3px 细条，直觉位置（顶栏中部 y=20）返回
+// HTCLIENT，实际点不中（2026-11-01 复测，判据见 `TECH-POC/webview2-windowgesture`）→
 // 与边缘 resize 同链路：非交互区 mousedown → gui.window.resize{hit:'caption'} →
 // 宿主 `WM_NCLBUTTONDOWN(HTCAPTION)` 进入系统移动模态循环（61 §1）。
 const NO_DRAG = 'button, input, textarea, select, a, .bar-item-shell, .bar-view, .split-resizer'
@@ -61,6 +68,7 @@ function onDragStart(e) {
 }
 function onDragMove(e) {
   if (!dragState) return
+  if (isMaximized.value) { cleanupDrag(); return }
   const dx = e.screenX - dragState.x
   const dy = e.screenY - dragState.y
   if (dx * dx + dy * dy < 16) return
@@ -108,17 +116,21 @@ onUnmounted(() => {
 }
 .ck-brand {
   flex: none;
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--accent);
-  letter-spacing: 0.5px;
-  white-space: nowrap;
   padding: 0 10px 0 4px;
   margin-right: 4px;
   border-right: 1px solid var(--border);
   height: 100%;
   display: flex;
   align-items: center;
+}
+/* 品牌 logo：源 `image/chonkpilot.png`（构建前由 `src/frontend/public/` 静态投放，URL 恒定 `/chonkpilot.png`）。
+   图片 512x123，顶栏 44px 高 → 取 24px 高（宽 ≈ 100px），与原文字品牌宽度相当。 */
+.ck-brand-logo {
+  height: 24px;
+  width: auto;
+  display: block;
+  -webkit-user-drag: none;
+  user-select: none;
 }
 .ck-zones {
   flex: 1;
@@ -134,6 +146,7 @@ onUnmounted(() => {
    故这些容器自身也标 drag（`app-region` 标准属性 + `-webkit-app-region` 兼容别名）。 */
 .toolbar.ck-topbar,
 .toolbar.ck-topbar .ck-brand,
+.toolbar.ck-topbar .ck-brand-logo,
 .toolbar.ck-topbar .bar-zones,
 .toolbar.ck-topbar .bar-zone {
   app-region: drag;

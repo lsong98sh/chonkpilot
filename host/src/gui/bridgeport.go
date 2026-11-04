@@ -27,6 +27,10 @@ type Bridge interface {
 	SetDataOffline(v bool)
 	SetDevToolsOpener(fn func())
 	SetWindowResizer(fn func(uintptr))
+	// SetWindowPlacementSource 注入「读宿主窗口当前放置信息」能力（窗口几何落盘权威校正用，
+	// 2026-11-04）：返回 GetWindowPlacement.NormalPosition（最大化/最小化前的还原边界，物理 px）
+	// 与是否最大化；ok=false = 读取失败（调用方回落前端上报值）。
+	SetWindowPlacementSource(fn func() (x, y, w, h int, maximized, ok bool))
 	SetInstanceExitSuppressed(v bool)
 	SetNoInstance()
 	SetParentInstance(id string)

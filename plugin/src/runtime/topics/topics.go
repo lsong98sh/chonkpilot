@@ -24,6 +24,10 @@ const (
 	TopicLlmInboxAdd     = "llm-inbox-add"
 	TopicLlmInboxDiscard = "llm-inbox-discard"
 	TopicLlmInboxPromote = "llm-inbox-promote"
+	// TopicLlmInboxRevert 取消插话意向（insert → next_turn；2026-11-01）。
+	TopicLlmInboxRevert = "llm-inbox-revert"
+	// TopicSessionInboxChanged inbox 变更广播（桌面 / H5 两端刷新；2026-11-01）。
+	TopicSessionInboxChanged = "session-inbox-changed"
 
 	// ── 配置 ──
 	// TopicDataPrjConfigLoad 读项目配置单键（请求-应答，应答回到同主题）。

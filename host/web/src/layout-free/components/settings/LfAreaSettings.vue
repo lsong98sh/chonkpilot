@@ -11,7 +11,7 @@
           :key="t.key"
           class="as-tab"
           :class="{ active: tab === t.key }"
-          v-mq:[EventNames.containerClick].click="() => setTab(t.key)"
+          @click="setTab(t.key)"
         >
           <LfIcon :name="t.icon" :size="12" />{{ t.label }}
         </button>
@@ -31,7 +31,7 @@
             <button
               class="lf-btn"
               :class="{ primary: visible }"
-              v-mq:[EventNames.areaSetVisible].click="{ nodeId: node.id, visible: !visible }"
+              @click="setAreaVisible(node.id, !visible)"
             >
               <LfIcon :name="visible ? 'eye' : 'eye-closed'" :size="13" />
               {{ visible ? '显示中（点击隐藏）' : '已隐藏（点击显示）' }}
@@ -56,14 +56,14 @@
               <button
                 class="seg-btn"
                 :class="{ active: node.direction === 'row' }"
-                v-mq:[EventNames.containerClick].click="() => setDirection('row')"
+                @click="setDirection('row')"
               >
                 <LfIcon name="columns-2" :size="13" /> 左右
               </button>
               <button
                 class="seg-btn"
                 :class="{ active: node.direction === 'column' }"
-                v-mq:[EventNames.containerClick].click="() => setDirection('column')"
+                @click="setDirection('column')"
               >
                 <LfIcon name="rows-2" :size="13" /> 上下
               </button>
@@ -77,7 +77,7 @@
                 :key="c.id"
                 class="child-chip"
                 :class="{ active: edit.selectedNodeId === c.id }"
-                v-mq:[EventNames.layoutSelectNode].click="{ nodeId: c.id }"
+                @click="selectNode(c.id)"
               >
                 {{ i + 1 }}. {{ childLabel(c) }}
               </button>
@@ -107,7 +107,7 @@
                 :key="p.value"
                 class="seg-btn"
                 :class="{ active: (node.toolbar.position ?? 'top') === p.value }"
-                v-mq:[EventNames.areaSetToolbar].click="{ nodeId: node.id, toolbarId: node.toolbar.toolbarId, position: p.value }"
+                @click="setToolbar({ toolbarId: node.toolbar.toolbarId, position: p.value })"
               >
                 <LfIcon :name="p.icon" :size="13" /> {{ p.label }}
               </button>
@@ -121,13 +121,13 @@
         <div class="as-group">
           <div class="group-title">分割</div>
           <div class="btn-row">
-            <button class="lf-btn primary" v-mq:[EventNames.layoutSplit].click="{ nodeId: node.id, direction: 'row' }">
+            <button class="lf-btn primary" @click="splitNode(node.id, 'row')">
               <LfIcon name="split-square-horizontal" :size="13" /> 左右一分为二
             </button>
-            <button class="lf-btn primary" v-mq:[EventNames.layoutSplit].click="{ nodeId: node.id, direction: 'column' }">
+            <button class="lf-btn primary" @click="splitNode(node.id, 'column')">
               <LfIcon name="split-square-vertical" :size="13" /> 上下一分为二
             </button>
-            <button class="lf-btn" v-mq:[EventNames.layoutAddArea].click="{ nodeId: node.id }">
+            <button class="lf-btn" @click="addAreaToSplit(node.id)">
               <LfIcon name="plus" :size="13" /> 容器内追加区域
             </button>
           </div>
@@ -136,10 +136,10 @@
         <div class="as-group">
           <div class="group-title">顺序（与同级交换）</div>
           <div class="btn-row">
-            <button class="lf-btn" :disabled="!sibling?.canPrev" v-mq:[EventNames.areaSwap].click="{ nodeId: node.id, delta: -1 }">
+            <button class="lf-btn" :disabled="!sibling?.canPrev" @click="swapArea(node.id, -1)">
               <LfIcon :name="swapLabels.prevIcon" :size="13" /> {{ swapLabels.prev }}
             </button>
-            <button class="lf-btn" :disabled="!sibling?.canNext" v-mq:[EventNames.areaSwap].click="{ nodeId: node.id, delta: 1 }">
+            <button class="lf-btn" :disabled="!sibling?.canNext" @click="swapArea(node.id, 1)">
               <LfIcon :name="swapLabels.nextIcon" :size="13" /> {{ swapLabels.next }}
             </button>
           </div>
@@ -163,7 +163,7 @@
             <button
               class="lf-btn"
               :class="{ primary: visible }"
-              v-mq:[EventNames.areaSetVisible].click="{ nodeId: node.id, visible: !visible }"
+              @click="setAreaVisible(node.id, !visible)"
             >
               <LfIcon :name="visible ? 'eye' : 'eye-closed'" :size="13" />
               {{ visible ? '显示中（点击隐藏）' : '已隐藏（点击显示）' }}
@@ -188,7 +188,7 @@
                 :key="k.value"
                 class="kind-btn"
                 :class="{ active: kind === k.value }"
-                v-mq:[EventNames.areaSetKind].click="{ nodeId: node.id, kind: k.value }"
+                @click="setAreaKind(node.id, k.value)"
               >
                 <span class="ki"><LfIcon :name="k.icon" :size="15" /></span>
                 <span class="kl">{{ k.label }}</span>
@@ -204,7 +204,7 @@
                 :key="p.value"
                 class="seg-btn"
                 :class="{ active: tabPos === p.value }"
-                v-mq:[EventNames.areaSetTabPosition].click="{ nodeId: node.id, position: p.value }"
+                @click="setAreaTabPosition(node.id, p.value)"
               >
                 <LfIcon :name="p.icon" :size="13" /> {{ p.label }}
               </button>
@@ -237,10 +237,10 @@
             </div>
           </div>
           <div class="btn-row">
-            <button class="lf-btn" v-mq:[EventNames.containerClick].click="() => setConstraint({ min: '', max: '' })">
+            <button class="lf-btn" @click="setConstraint({ min: '', max: '' })">
               <LfIcon name="unlock" :size="13" /> 不限制
             </button>
-            <button class="lf-btn" v-mq:[EventNames.containerClick].click="() => lockSize()">
+            <button class="lf-btn" @click="lockSize()">
               <LfIcon name="lock" :size="13" /> 锁定为当前尺寸
             </button>
           </div>
@@ -299,7 +299,6 @@
           <LfTabsEditor
             :model="node.tabs ?? []"
             :host-node-id="node.id"
-            :owner="{ type: 'area', id: node.id }"
             :slot="{ prefix: `area:${node.id}`, label: `区域「${node.title || '区域'}」` }"
             :title="kind === 'fixed-tabs' ? '固定标签页' : '预置内容'"
             :empty-text="
@@ -328,7 +327,7 @@
                 :key="p.value"
                 class="seg-btn"
                 :class="{ active: (node.toolbar.position ?? 'top') === p.value }"
-                v-mq:[EventNames.areaSetToolbar].click="{ nodeId: node.id, toolbarId: node.toolbar.toolbarId, position: p.value }"
+                @click="setToolbar({ toolbarId: node.toolbar.toolbarId, position: p.value })"
               >
                 <LfIcon :name="p.icon" :size="13" /> {{ p.label }}
               </button>
@@ -343,10 +342,10 @@
         <div class="as-group">
           <div class="group-title">分割</div>
           <div class="btn-row">
-            <button class="lf-btn primary" v-mq:[EventNames.layoutSplit].click="{ nodeId: node.id, direction: 'row' }">
+            <button class="lf-btn primary" @click="splitNode(node.id, 'row')">
               <LfIcon name="split-square-horizontal" :size="13" /> 左右一分为二
             </button>
-            <button class="lf-btn primary" v-mq:[EventNames.layoutSplit].click="{ nodeId: node.id, direction: 'column' }">
+            <button class="lf-btn primary" @click="splitNode(node.id, 'column')">
               <LfIcon name="split-square-vertical" :size="13" /> 上下一分为二
             </button>
           </div>
@@ -355,10 +354,10 @@
         <div class="as-group">
           <div class="group-title">顺序（与同级交换）</div>
           <div class="btn-row">
-            <button class="lf-btn" :disabled="!sibling?.canPrev" v-mq:[EventNames.areaSwap].click="{ nodeId: node.id, delta: -1 }">
+            <button class="lf-btn" :disabled="!sibling?.canPrev" @click="swapArea(node.id, -1)">
               <LfIcon :name="swapLabels.prevIcon" :size="13" /> {{ swapLabels.prev }}
             </button>
-            <button class="lf-btn" :disabled="!sibling?.canNext" v-mq:[EventNames.areaSwap].click="{ nodeId: node.id, delta: 1 }">
+            <button class="lf-btn" :disabled="!sibling?.canNext" @click="swapArea(node.id, 1)">
               <LfIcon :name="swapLabels.nextIcon" :size="13" /> {{ swapLabels.next }}
             </button>
           </div>
@@ -370,7 +369,7 @@
             <button
               class="lf-btn danger"
               :disabled="leafCount <= 1"
-              v-mq:[EventNames.layoutRemoveArea].click="{ nodeId: node.id }"
+              @click="removeArea(node.id)"
             >
               <LfIcon name="trash-2" :size="13" /> 删除该区域
             </button>
@@ -400,13 +399,30 @@ import {
   regionKindMeta,
   tabPosition,
 } from '../../utils/regions'
-import { EventNames } from '../../events/event-names'
-import { getMq } from '../../deps.js'
+import {
+  selectNode,
+  splitNode,
+  addAreaToSplit,
+  removeArea,
+  swapArea,
+  setSplitDirection,
+  setAreaTitle,
+  setAreaKind,
+  setAreaTabPosition,
+  setAreaView,
+  setAreaInstanceKey,
+  setAreaTabs,
+  setAreaConstraint,
+  setAreaFlex,
+  setAreaVisible,
+  setAreaHideLocked,
+  setAreaToolbar,
+  setNodeBackground,
+} from '../../stores/actions'
 
 const config = useConfigStore()
 const edit = useEditStore()
 const keys = useKeysStore()
-
 /** 区域设置的三个页签 —— 内容都短，任何一屏都不用滚动 */
 const tabs = [
   { key: 'basic', label: '基本', icon: 'info' },
@@ -431,14 +447,14 @@ const visible = computed(() => node.value?.visible !== false)
 function onHideLocked(e) {
   const id = node.value?.id
   if (!id) return
-  getMq().emit(EventNames.areaSetHideLocked, { nodeId: id, locked: e.target.checked })
+  setAreaHideLocked(id, e.target.checked)
 }
 
 /** 数值 / 弹性两态（UILAYOUT-2） */
 function onFlex(e) {
   const id = node.value?.id
   if (!id) return
-  getMq().emit(EventNames.areaSetFlex, { nodeId: id, flex: e.target.checked })
+  setAreaFlex(id, e.target.checked)
 }
 const kindText = computed(() => {
   const n = node.value
@@ -500,15 +516,11 @@ const swapLabels = computed(() => {
 
 const toolbars = computed(() => config.toolbars)
 
-/* ── 所有改动都发布 mq 主题（组件不直连 store，见 stores/mqCommands.js）── */
+/* ── 所有改动都走域动作（组件不直连 store，见 stores/actions.js）── */
 
 function setConstraint(patch) {
   if (!node.value) return
-  getMq().emit(EventNames.areaSetConstraint, {
-    nodeId: node.value.id,
-    direction: parentDir.value ?? 'row',
-    ...patch,
-  })
+  setAreaConstraint(node.value.id, parentDir.value ?? 'row', patch)
 }
 
 function lockSize() {
@@ -516,16 +528,16 @@ function lockSize() {
   const dir = parentDir.value ?? 'row'
   const r = leafSizeRange(node.value, dir)
   const cur = measure() || r.max || r.min
-  getMq().emit(EventNames.areaSetConstraint, { nodeId: node.value.id, direction: dir, min: cur, max: cur })
+  setAreaConstraint(node.value.id, dir, { min: cur, max: cur })
 }
 
 function setBackground(color) {
-  if (node.value) getMq().emit(EventNames.nodeSetBackground, { nodeId: node.value.id, color })
+  if (node.value) setNodeBackground(node.value.id, color)
 }
 
 function setToolbar(patch) {
-  // 复用 areaSetToolbar（它本来就同时服务区域与容器），不再单独开一条主题
-  if (node.value) getMq().emit(EventNames.areaSetToolbar, { nodeId: node.value.id, ...patch })
+  // 复用「区域工具栏」动作（它本来就同时服务区域与容器）
+  if (node.value) setAreaToolbar(node.value.id, patch)
 }
 
 function childLabel(child) {
@@ -535,25 +547,23 @@ function childLabel(child) {
 }
 
 function setDirection(direction) {
-  if (node.value) getMq().emit(EventNames.splitSetDirection, { nodeId: node.value.id, direction })
+  if (node.value) setSplitDirection(node.value.id, direction)
 }
 
 function onTitle(e) {
-  if (node.value) getMq().emit(EventNames.areaSetTitle, { nodeId: node.value.id, title: e.target.value })
+  if (node.value) setAreaTitle(node.value.id, e.target.value)
 }
 
 function onView(e) {
-  if (node.value) getMq().emit(EventNames.areaSetView, { nodeId: node.value.id, viewKey: e.target.value })
+  if (node.value) setAreaView(node.value.id, e.target.value)
 }
 
 function onKey(e) {
-  if (node.value) {
-    getMq().emit(EventNames.areaSetInstanceKey, { nodeId: node.value.id, instanceKey: e.target.value || null })
-  }
+  if (node.value) setAreaInstanceKey(node.value.id, e.target.value || null)
 }
 
 function onTabs(next) {
-  if (node.value) getMq().emit(EventNames.areaSetTabs, { nodeId: node.value.id, tabs: next })
+  if (node.value) setAreaTabs(node.value.id, next)
 }
 </script>
 
@@ -581,7 +591,7 @@ function onTabs(next) {
 }
 
 .as-head .id {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
 }
 
@@ -604,7 +614,7 @@ function onTabs(next) {
   border-radius: 5px;
   background: transparent;
   color: var(--lf-text-weak);
-  font-size: 12px;
+  font-size: 11px;
   cursor: pointer;
 }
 
@@ -632,7 +642,7 @@ function onTabs(next) {
 
 .group-title {
   font-weight: 600;
-  font-size: 12px;
+  font-size: 11px;
   margin-bottom: 8px;
   color: var(--lf-text);
   display: flex;
@@ -685,12 +695,12 @@ function onTabs(next) {
 
 .kind-btn .kl {
   font-weight: 600;
-  font-size: 12px;
+  font-size: 11px;
   color: var(--lf-text);
 }
 
 .kind-btn .kh {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
 }
 
@@ -703,7 +713,7 @@ function onTabs(next) {
 
 .desc,
 .tip {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
   line-height: 1.6;
   margin: 6px 0 0;
@@ -714,7 +724,7 @@ function onTabs(next) {
   align-items: center;
   gap: 5px;
   margin-top: 6px;
-  font-size: 11px;
+  font-size: 10px;
   color: var(--lf-text-weak);
   cursor: pointer;
 }
@@ -726,7 +736,7 @@ function onTabs(next) {
 }
 
 .warn {
-  font-size: 11px;
+  font-size: 10px;
   color: #b23c00;
   background: #fff3e8;
   border: 1px solid #f5d3b8;
@@ -776,7 +786,7 @@ function onTabs(next) {
   border-radius: 14px;
   background: #fff;
   color: var(--lf-text);
-  font-size: 12px;
+  font-size: 11px;
   cursor: pointer;
 }
 
@@ -821,7 +831,7 @@ function onTabs(next) {
   height: 25px;
   display: flex;
   align-items: center;
-  font-size: 12px;
+  font-size: 11px;
   color: var(--lf-text-weak);
   font-family: Consolas, monospace;
 }

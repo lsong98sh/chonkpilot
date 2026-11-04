@@ -324,10 +324,18 @@ export const useConfigStore = defineStore('config', {
           }
           return
         }
-        if (cmd.type === 'open-drawer') {
+        if (cmd.type === 'open-drawer' || cmd.type === 'toggle-drawer') {
           if (!cmd.drawerId) errors.push(`${where}命令未选择抽屉。`)
           else if (!drawerIds.has(cmd.drawerId)) errors.push(`${where}命令引用的抽屉已被删除。`)
-          if (cmd.viewKey) checkView({ viewKey: cmd.viewKey, instanceKey: cmd.instanceKey }, `${where}命令`)
+          if (cmd.type === 'open-drawer' && cmd.viewKey) {
+            checkView({ viewKey: cmd.viewKey, instanceKey: cmd.instanceKey }, `${where}命令`)
+          }
+          return
+        }
+        // 运行态显隐（WIN-025）：G-89 起为内部命令，直接指向一个区域（叶子或容器整块）
+        if (cmd.type === 'toggle-area-visible') {
+          const target = cmd.nodeId ? findNode(this.draft.layout, cmd.nodeId) : null
+          if (!target) errors.push(`${where}命令未选择有效的区域。`)
           return
         }
         // 〔UILAYOUT-1 裁决 1〕发布 MQ 动作：只要求填写**既有主题**；载荷不限形

@@ -4,13 +4,13 @@
       class="node-row"
       :class="{ selected: edit.selectedNodeId === node.id, hidden: node.type !== 'split' && !visible }"
       :style="{ paddingLeft: `${depth * 14 + 6}px` }"
-      v-mq:[EventNames.layoutSelectNode].click.stop="{ nodeId: node.id }"
+      @click.stop="selectNode(node.id)"
       @contextmenu="onContext"
     >
       <template v-if="node.type === 'split'">
         <button
           class="caret"
-          v-mq:[EventNames.containerClick].click.stop="() => edit.toggleCollapse(node.id)"
+          @click.stop="edit.toggleCollapse(node.id)"
         >
           {{ collapsed ? '▸' : '▾' }}
         </button>
@@ -22,6 +22,8 @@
         <span class="caret-space" />
         <LfIcon class="ico" :name="nodeIcon" :size="12" />
         <span class="label">{{ nodeTitle }}</span>
+        <!-- 区域标题与视图名同时存在时补一个只读视图名，避免「看不出这块是哪个视图」 -->
+        <span v-if="showViewName" class="vname" :title="viewName">{{ viewName }}</span>
         <span v-if="instanceKey" class="key">{{ instanceKey }}</span>
       </template>
       <span class="grow" />
@@ -29,21 +31,21 @@
         v-if="node.type !== 'split'"
         class="mini"
         :title="visible ? '隐藏该区域' : '显示该区域'"
-        v-mq:[EventNames.areaSetVisible].click.stop="{ nodeId: node.id, visible: !visible }"
+        @click.stop="setAreaVisible(node.id, !visible)"
       >
         <LfIcon :name="visible ? 'eye' : 'eye-closed'" :size="11" />
       </button>
       <button
         class="mini"
         title="分割（左右）"
-        v-mq:[EventNames.layoutSplit].click.stop="{ nodeId: node.id, direction: 'row' }"
+        @click.stop="splitNode(node.id, 'row')"
       >
         <LfIcon name="split-square-horizontal" :size="11" />
       </button>
       <button
         class="mini"
         title="分割（上下）"
-        v-mq:[EventNames.layoutSplit].click.stop="{ nodeId: node.id, direction: 'column' }"
+        @click.stop="splitNode(node.id, 'column')"
       >
         <LfIcon name="split-square-vertical" :size="11" />
       </button>
@@ -60,7 +62,7 @@ import { computed } from 'vue'
 import { useEditStore } from '../../stores/edit'
 import { viewIcon, viewLabel } from '../../config/views'
 import { regionKind, regionKindMeta } from '../../utils/regions'
-import { EventNames } from '../../events/event-names'
+import { selectNode, splitNode, setAreaVisible } from '../../stores/actions'
 
 defineOptions({ name: 'LfLayoutTree' })
 
@@ -95,6 +97,16 @@ const nodeTitle = computed(() => {
 })
 
 const instanceKey = computed(() => (props.node.view?.instanceKey ?? '') || '')
+
+/** 单容器区域里的视图名（视图条目必须能看出是哪个视图，而不是只看到区域标题） */
+const viewName = computed(() => {
+  const n = props.node
+  if (n.type !== 'leaf' || regionKind(n) !== 'single' || !n.view?.viewKey) return ''
+  return viewLabel(n.view.viewKey)
+})
+
+/** 只有「区域标题」与视图名不同时才额外展示，避免同一个名字出现两遍 */
+const showViewName = computed(() => !!viewName.value && !!props.node.title && props.node.title !== viewName.value)
 
 function onContext(event) {
   event.preventDefault()
@@ -149,7 +161,7 @@ function onContext(event) {
 }
 
 .ico {
-  font-size: 12px;
+  font-size: 11px;
   flex: none;
 }
 
@@ -167,6 +179,20 @@ function onContext(event) {
   border-radius: 8px;
   padding: 0 5px;
   flex: none;
+}
+
+/* 只读视图名（与区域标题并存时展示） */
+.vname {
+  font-size: 10px;
+  color: var(--lf-text-weak);
+  background: #eef1f6;
+  border-radius: 8px;
+  padding: 0 6px;
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .badge {
@@ -189,7 +215,7 @@ function onContext(event) {
   border-radius: 4px;
   background: transparent;
   color: var(--lf-text-weak);
-  font-size: 11px;
+  font-size: 10px;
   line-height: 1;
   opacity: 0;
   flex: none;

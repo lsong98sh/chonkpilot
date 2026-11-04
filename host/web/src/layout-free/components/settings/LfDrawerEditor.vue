@@ -5,7 +5,7 @@
         <span class="ico"><LfIcon name="panel-right" :size="13" /></span>
         <b>具名抽屉</b>
         <span class="grow" />
-        <button class="lf-btn" v-mq:[EventNames.drawerAdd].click>＋ 添加抽屉</button>
+        <button class="lf-btn" @click="addDrawer">＋ 添加抽屉</button>
       </div>
 
       <div class="pane-body">
@@ -14,21 +14,21 @@
           :key="d.id"
           class="drawer-row"
           :class="{ selected: edit.selectedDrawerId === d.id }"
-          v-mq:[EventNames.drawerSelect].click="{ id: d.id }"
+          @click="selectDrawer(d.id)"
         >
           <span class="ico"><LfIcon name="panel-right" :size="13" /></span>
           <span class="lbl">{{ d.label }}</span>
           <span class="pos">{{ positionLabel(d.position) }}</span>
-          <button class="mini" title="上移" :disabled="i === 0" v-mq:[EventNames.drawerMove].click.stop="{ id: d.id, delta: -1 }">↑</button>
+          <button class="mini" title="上移" :disabled="i === 0" @click.stop="moveDrawer(d.id, -1)">↑</button>
           <button
             class="mini"
             title="下移"
             :disabled="i === config.drawers.length - 1"
-            v-mq:[EventNames.drawerMove].click.stop="{ id: d.id, delta: 1 }"
+            @click.stop="moveDrawer(d.id, 1)"
           >
             ↓
           </button>
-          <button class="mini danger" title="删除" v-mq:[EventNames.drawerRemove].click.stop="{ id: d.id }">✕</button>
+          <button class="mini danger" title="删除" @click.stop="removeDrawer(d.id)">✕</button>
         </div>
         <div v-if="!config.drawers.length" class="lf-empty">还没有抽屉，点击「添加抽屉」创建。</div>
       </div>
@@ -75,7 +75,7 @@
                 :key="p.value"
                 class="seg-btn"
                 :class="{ active: current.position === p.value }"
-                v-mq:[EventNames.containerClick].click="() => selectPosition(p.value)"
+                @click="selectPosition(p.value)"
               >
                 {{ p.label }}
               </button>
@@ -116,7 +116,7 @@
                 :key="p.value"
                 class="seg-btn"
                 :class="{ active: (current.toolbarPosition ?? 'top') === p.value }"
-                v-mq:[EventNames.drawerSetToolbar].click="{ drawerId: current.id, toolbarPosition: p.value }"
+                @click="setToolbar({ toolbarPosition: p.value })"
               >
                 <LfIcon :name="p.icon" :size="13" /> {{ p.label }}
               </button>
@@ -129,7 +129,6 @@
             :model="current.tabs ?? []"
             allowed-any
             host-node-id="drawer"
-            :owner="{ type: 'drawer', id: current.id }"
             :slot="{ prefix: `drawer:${current.id}`, label: `抽屉「${current.label}」` }"
             title="抽屉内容"
             empty-text="抽屉至少需要一个内容 view。"
@@ -148,7 +147,7 @@ import LfIconPicker from '../../components/icon/LfIconPicker.vue'
 import { useConfigStore } from '../../stores/config'
 import { useEditStore } from '../../stores/edit'
 import { TOOLBAR_POSITIONS } from '../../utils/regions'
-import { EventNames } from '../../events/event-names'
+import { addDrawer, selectDrawer, moveDrawer, removeDrawer } from '../../stores/actions'
 
 const config = useConfigStore()
 const edit = useEditStore()
@@ -167,7 +166,7 @@ const toolbars = computed(() => config.toolbars)
  * 抽屉列表变化后保证有选中项（新增/删除后不落到空面板）。
  * 原为 `watch(config.drawers, { immediate: true })` —— 拆成两处、均非侦听（§4.2 禁 watch）：
  *   ① 挂载时兜底一次（等价 immediate）；
- *   ② 删除抽屉的兜底选中收敛到订阅端 `stores/mqCommands`（`lf-drawer-remove`）。
+ *   ② 删除抽屉的兜底选中收敛到动作内 `stores/actions#removeDrawer`。
  */
 function ensureSelection() {
   if (!config.drawers.some((d) => d.id === edit.selectedDrawerId)) {
@@ -236,7 +235,7 @@ function setTabs(tabs) {
   padding: 0 8px;
   border-bottom: 1px solid var(--lf-border);
   background: #fbfcfe;
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .pane-head .grow {
@@ -311,7 +310,7 @@ function setTabs(tabs) {
 
 .group-title {
   font-weight: 600;
-  font-size: 12px;
+  font-size: 11px;
   margin: 12px 0 6px;
   display: flex;
   align-items: center;

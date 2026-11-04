@@ -1,6 +1,6 @@
 <template>
-  <div v-if="edit.open" class="editor-mask" v-mq:[EventNames.contextMenuClose].mousedown>
-    <div class="editor" v-mq:[EventNames.containerClick].mousedown.stop>
+  <div v-if="edit.open" class="editor-mask" @mousedown="closeContextMenu">
+    <div class="editor" @mousedown.stop>
       <header class="ed-head">
         <span class="ico"><LfIcon name="settings" :size="15" /></span>
         <span class="ttl">{{ tr('editor.title') }}</span>
@@ -10,26 +10,26 @@
             :key="t.key"
             class="tab"
             :class="{ active: edit.tab === t.key }"
-            v-mq:[EventNames.editorTabSelect].click="{ tab: t.key }"
+            @click="selectEditorTab(t.key)"
           >
             <LfIcon :name="t.icon" :size="14" />{{ t.label }}
           </button>
         </nav>
         <span class="grow" />
         <span v-if="config.dirty" class="dirty">● {{ tr('editor.dirty') }}</span>
-        <button class="lf-btn" v-mq:[EventNames.editorRevert].click>
+        <button class="lf-btn" @click="revertConfig">
           <LfIcon name="refresh-cw" :size="13" /> {{ tr('editor.revert') }}
         </button>
-        <button class="lf-btn" v-mq:[EventNames.editorReset].click>
+        <button class="lf-btn" @click="resetConfig">
           <LfIcon name="trash-2" :size="13" /> {{ tr('editor.reset') }}
         </button>
-        <button class="lf-btn" v-mq:[EventNames.editorJsonToggle].click="syncJsonText">
+        <button class="lf-btn" @click="onToggleJson">
           <LfIcon name="braces" :size="13" /> {{ tr('editor.json') }}
         </button>
-        <button class="lf-btn primary" v-mq:[EventNames.editorSave].click>
+        <button class="lf-btn primary" @click="onSave">
           <LfIcon name="save" :size="13" /> {{ tr('editor.save') }}
         </button>
-        <button class="lf-btn ghost close" :title="tr('editor.close')" v-mq:[EventNames.editorClose].click>
+        <button class="lf-btn ghost close" :title="tr('editor.close')" @click="closeEditor">
           <LfIcon name="x" :size="14" />
         </button>
       </header>
@@ -43,7 +43,7 @@
         </ul>
         <div class="msg-actions">
           <span class="msg-tip">{{ tr('editor.blockedTip') }}</span>
-          <button class="lf-btn ghost" v-mq:[EventNames.containerClick].click="() => clearMessages()">{{ tr('editor.dismiss') }}</button>
+          <button class="lf-btn ghost" @click="clearMessages">{{ tr('editor.dismiss') }}</button>
         </div>
       </div>
 
@@ -59,8 +59,8 @@
         <div class="json-head">
           <b>{{ tr('editor.jsonDraftTitle') }}</b>
           <span class="grow" />
-          <button class="lf-btn" v-mq:[EventNames.editorImportJson].click="() => importText()">{{ tr('editor.jsonImport') }}</button>
-          <button class="lf-btn ghost" v-mq:[EventNames.editorJsonToggle].click="syncJsonText">
+          <button class="lf-btn" @click="importText">{{ tr('editor.jsonImport') }}</button>
+          <button class="lf-btn ghost" @click="toggleEditorJson">
             <LfIcon name="x" :size="13" />
           </button>
         </div>
@@ -74,15 +74,24 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import LfLayoutEditor from './LfLayoutEditor.vue'
 import LfBarEditor from './LfBarEditor.vue'
 import LfToolbarEditor from './LfToolbarEditor.vue'
 import LfDrawerEditor from './LfDrawerEditor.vue'
-import { getMq, tr } from '../../deps.js'
+import { tr } from '../../deps.js'
 import { useEditStore } from '../../stores/edit'
 import { useConfigStore } from '../../stores/config'
-import { EventNames } from '../../events/event-names'
+import {
+  closeContextMenu,
+  closeEditor,
+  selectEditorTab,
+  revertConfig,
+  resetConfig,
+  toggleEditorJson,
+  saveEditor,
+  importJsonToDraft,
+} from '../../stores/actions'
 
 const edit = useEditStore()
 const config = useConfigStore()
@@ -102,11 +111,10 @@ const msgRef = ref(null)
 
 /**
  * 保存被拦下时把原因条「顶到眼前」：滚动可见 + 聚焦。
- * 原为 `watch(config.messages.length)` —— 改为订阅 `lf-editor-save`：
- * 装配端（`stores/mqCommands`）在保存失败时写入 `messages`，本订阅者按注册序在其后执行
- * → 消息驱动、不侦听 state（§4.2 禁 watch）。
+ * 原为 `watch(config.messages.length)` —— 改为保存动作返回后按结果触发（§4.2 禁 watch）。
  */
-const offSave = getMq().on(EventNames.editorSave, () => {
+async function onSave() {
+  await saveEditor()
   if (!config.messages.length) return
   nextTick(() => {
     const el = msgRef.value
@@ -114,12 +122,11 @@ const offSave = getMq().on(EventNames.editorSave, () => {
     el.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
     el.focus({ preventScroll: true })
   })
-})
-onBeforeUnmount(() => offSave())
+}
 
 /**
- * 打开 JSON 抽屉前把草稿文本同步为最新（替代原 `watch(edit.showJson)`）：
- * 由按钮的 mq 载荷回调完成，仍是「交互 → 发主题」一条链。
+ * 打开 / 收起 JSON 抽屉前把草稿文本同步为最新（替代原 `watch(edit.showJson)`）：
+ * 由按钮的点击回调完成，仍是「交互 → 动作」一条链。
  * 原 `watch(config.savedJson)` 同步已冗余（每次打开都会重新取 `exportJson()`），一并移除。
  */
 function syncJsonText() {
@@ -127,8 +134,14 @@ function syncJsonText() {
   importError.value = ''
 }
 
+/** JSON 抽屉按钮：先把草稿同步进文本框，再切换展开态 */
+function onToggleJson() {
+  syncJsonText()
+  toggleEditorJson()
+}
+
 function importText() {
-  const res = config.importJson(jsonText.value)
+  const res = importJsonToDraft(jsonText.value)
   importError.value = res.ok ? '' : res.error ?? '导入失败'
 }
 
@@ -152,6 +165,8 @@ function clearMessages() {
 .editor {
   width: min(1500px, 95vw);
   height: min(920px, 92vh);
+  /* 对话框整体字号比宿主正文小一号（12px）：按钮 / 输入框靠继承 */
+  font-size: 12px;
   background: var(--lf-panel);
   border-radius: 12px;
   box-shadow: 0 28px 70px rgba(10, 18, 32, 0.4);
@@ -179,7 +194,7 @@ function clearMessages() {
 
 .ed-head .ttl {
   font-weight: 700;
-  font-size: 14px;
+  font-size: 13px;
 }
 
 .ed-head .grow {
@@ -223,7 +238,7 @@ function clearMessages() {
 
 .dirty {
   color: #d98200;
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .close {
@@ -263,7 +278,7 @@ function clearMessages() {
 
 .msg-tip {
   flex: 1;
-  font-size: 11px;
+  font-size: 10px;
   color: #9a6a00;
 }
 
@@ -323,7 +338,7 @@ function clearMessages() {
   border-radius: 8px;
   padding: 8px;
   font-family: Consolas, 'Cascadia Mono', monospace;
-  font-size: 12px;
+  font-size: 11px;
   line-height: 1.5;
   background: #fcfdff;
 }
@@ -332,6 +347,6 @@ function clearMessages() {
   flex: none;
   color: #c62828;
   padding: 0 10px 8px;
-  font-size: 12px;
+  font-size: 11px;
 }
 </style>

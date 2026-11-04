@@ -40,6 +40,25 @@ type ownerRec struct {
 	turn     string
 }
 
+// OwnerStore 是运行态归属的**存储单源**（SANDBOX-WRITE-1 P5 / 41 G-101）。
+//
+// 依赖方向：framework **不得** import 主仓 `workspace`，故反转 —— 由 PM
+// （`workspace.Manager`）实现本接口并在装配期经 [Env.SetOwnerStore] 注入；
+// 注入后本包的归属读写全部委托它（不再自持副本）。nil = 回落内置 map（测试 / 无 PM 形态）。
+type OwnerStore interface {
+	OwnerOf(sessionID string) (instanceID, turn string, ok bool)
+	SetOwner(sessionID, instanceID, turn string)
+	ClearOwnerIf(sessionID, instanceID, turn string)
+	ForgetInstance(instanceID string)
+}
+
+// SetOwnerStore 注入归属存储（装配期一次；nil = 回落内置 map）。
+func (e *Env) SetOwnerStore(s OwnerStore) {
+	e.ownerMu.Lock()
+	e.ownerStore = s
+	e.ownerMu.Unlock()
+}
+
 // startOwnerTracking 订阅既有事件维护归属镜像（进程级一次；`e.bus` 为空 = 不启用）。
 // 不改动事件本身：只读 payload 的 instance_id / session / turn。
 func (e *hostEnv) startOwnerTracking() {
@@ -107,10 +126,22 @@ func (e *hostEnv) stopOwnerTracking() {
 	}
 }
 
+// ownerStoreOf 取注入的归属存储（nil = 未注入 → 用内置 map）。
+func (e *hostEnv) ownerStoreOf() OwnerStore {
+	e.ownerMu.Lock()
+	s := e.ownerStore
+	e.ownerMu.Unlock()
+	return s
+}
+
 // ownerOf 返回该 session 的归属镜像（无 → false）。
 func (e *hostEnv) ownerOf(sessionID string) (ownerRec, bool) {
 	if sessionID == "" {
 		return ownerRec{}, false
+	}
+	if s := e.ownerStoreOf(); s != nil {
+		inst, turn, ok := s.OwnerOf(sessionID)
+		return ownerRec{instance: inst, turn: turn}, ok
 	}
 	e.ownerMu.Lock()
 	defer e.ownerMu.Unlock()
@@ -132,6 +163,10 @@ func (e *hostEnv) setOwner(sessionID, instanceID, turnID string) {
 	if sessionID == "" || instanceID == "" {
 		return
 	}
+	if s := e.ownerStoreOf(); s != nil {
+		s.SetOwner(sessionID, instanceID, turnID)
+		return
+	}
 	e.ownerMu.Lock()
 	if e.owners == nil {
 		e.owners = map[string]ownerRec{}
@@ -142,6 +177,10 @@ func (e *hostEnv) setOwner(sessionID, instanceID, turnID string) {
 
 // clearOwnerIf 仅当镜像仍是「该实例 + 该轮」时清空（并发换代 / 已释放 → 无操作）。
 func (e *hostEnv) clearOwnerIf(sessionID, instanceID, turnID string) {
+	if s := e.ownerStoreOf(); s != nil {
+		s.ClearOwnerIf(sessionID, instanceID, turnID)
+		return
+	}
 	e.ownerMu.Lock()
 	rec, ok := e.owners[sessionID]
 	if ok && rec.instance == instanceID && rec.turn == turnID {
@@ -153,6 +192,10 @@ func (e *hostEnv) clearOwnerIf(sessionID, instanceID, turnID string) {
 // forgetOwnersOfInstance 整窗释放（窗口关闭 / instance-exit）：清空该实例名下全部归属。
 func (e *hostEnv) forgetOwnersOfInstance(instanceID string) {
 	if instanceID == "" {
+		return
+	}
+	if s := e.ownerStoreOf(); s != nil {
+		s.ForgetInstance(instanceID)
 		return
 	}
 	e.ownerMu.Lock()

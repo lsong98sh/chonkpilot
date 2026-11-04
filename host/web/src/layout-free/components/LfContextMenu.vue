@@ -1,22 +1,22 @@
 <template>
-  <div v-if="edit.contextMenu.visible" class="ctx-mask" v-mq:[EventNames.contextMenuClose].mousedown>
+  <div v-if="edit.contextMenu.visible" class="ctx-mask" @mousedown="closeContextMenu">
     <div
       class="ctx-menu"
       :style="{ left: `${edit.contextMenu.x}px`, top: `${edit.contextMenu.y}px` }"
-      v-mq:[EventNames.containerClick].mousedown.stop
+      @mousedown.stop
     >
       <div class="ctx-title">{{ title }}</div>
-      <button class="ctx-item" v-mq:[EventNames.contextMenuSelect].click="{ action: 'split-row', nodeId }">
+      <button class="ctx-item" @click="runContextMenuAction('split-row', nodeId)">
         <LfIcon class="ico" name="split-square-horizontal" :size="13" /> {{ tr('contextMenu.splitRow') }}
       </button>
-      <button class="ctx-item" v-mq:[EventNames.contextMenuSelect].click="{ action: 'split-column', nodeId }">
+      <button class="ctx-item" @click="runContextMenuAction('split-column', nodeId)">
         <LfIcon class="ico" name="split-square-vertical" :size="13" /> {{ tr('contextMenu.splitColumn') }}
       </button>
       <div class="ctx-sep" />
       <button
         class="ctx-item"
         :disabled="!isContainer"
-        v-mq:[EventNames.contextMenuSelect].click="{ action: 'add-area', nodeId }"
+        @click="runContextMenuAction('add-area', nodeId)"
       >
         <LfIcon class="ico" name="plus" :size="13" /> {{ tr('contextMenu.addArea') }}
       </button>
@@ -24,14 +24,14 @@
       <button
         class="ctx-item"
         :disabled="!sibling?.canPrev"
-        v-mq:[EventNames.contextMenuSelect].click="{ action: 'swap-prev', nodeId }"
+        @click="runContextMenuAction('swap-prev', nodeId)"
       >
         <LfIcon class="ico" :name="swapIcons.prev" :size="13" /> {{ swapLabels.prev }}
       </button>
       <button
         class="ctx-item"
         :disabled="!sibling?.canNext"
-        v-mq:[EventNames.contextMenuSelect].click="{ action: 'swap-next', nodeId }"
+        @click="runContextMenuAction('swap-next', nodeId)"
       >
         <LfIcon class="ico" :name="swapIcons.next" :size="13" /> {{ swapLabels.next }}
       </button>
@@ -39,7 +39,7 @@
       <button
         class="ctx-item"
         :disabled="!isArea"
-        v-mq:[EventNames.contextMenuSelect].click="{ action: 'toggle-visible', nodeId }"
+        @click="runContextMenuAction('toggle-visible', nodeId)"
       >
         <LfIcon class="ico" :name="nodeVisible ? 'eye-closed' : 'eye'" :size="13" />
         {{ nodeVisible ? '隐藏该区域' : '显示该区域' }}
@@ -48,12 +48,12 @@
       <button
         class="ctx-item danger"
         :disabled="leafCount <= 1"
-        v-mq:[EventNames.contextMenuSelect].click="{ action: 'remove-area', nodeId }"
+        @click="runContextMenuAction('remove-area', nodeId)"
       >
         <LfIcon class="ico" name="trash-2" :size="13" /> {{ tr('contextMenu.removeArea') }}
       </button>
       <div class="ctx-sep" />
-      <button class="ctx-item" v-mq:[EventNames.contextMenuSelect].click="{ action: 'open-settings', nodeId }">
+      <button class="ctx-item" @click="runContextMenuAction('open-settings', nodeId)">
         <LfIcon class="ico" name="settings" :size="13" /> {{ tr('contextMenu.openSettings') }}
       </button>
     </div>
@@ -65,7 +65,7 @@ import { computed } from 'vue'
 import { useEditStore } from '../stores/edit'
 import { useConfigStore } from '../stores/config'
 import { findNode, isLeaf, isSplit } from '../utils/layout'
-import { EventNames } from '../events/event-names'
+import { runContextMenuAction, closeContextMenu } from '../stores/actions'
 import { tr } from '../deps.js'
 
 const edit = useEditStore()

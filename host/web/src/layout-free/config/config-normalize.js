@@ -72,6 +72,19 @@ function normBg(v) {
   return typeof v === 'string' ? v : ''
 }
 
+/**
+ * 栏内 view 条目的尺寸：正数 = px；`数字%` = 百分比（相对所在区）；
+ * 其它非法值 → 默认值。与 `LfBarItem#viewStyle` / 编辑器单位下拉同一口径。
+ */
+function normBarSize(v, fallback) {
+  if (typeof v === 'string') {
+    const s = v.trim()
+    if (/^\d+(\.\d+)?%$/.test(s)) return s
+  }
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? n : fallback
+}
+
 /** 把「可能是数组（旧结构）」的栏统一成对象结构 */
 function asBar(raw) {
   if (Array.isArray(raw)) {
@@ -138,11 +151,9 @@ export function normalize(config) {
       } else if (kind === 'view') {
         out.children = undefined
         out.command = undefined
-        const w = Number(out.width)
-        const h = Number(out.height)
         const def = getView(out.viewKey)
-        out.width = Number.isFinite(w) && w > 0 ? w : (def?.defaultWidth ?? 260)
-        out.height = Number.isFinite(h) && h > 0 ? h : (def?.defaultHeight ?? 120)
+        out.width = normBarSize(out.width, def?.defaultWidth ?? 260)
+        out.height = normBarSize(out.height, def?.defaultHeight ?? 120)
         out.grow = out.grow === true
       } else {
         out.children = undefined

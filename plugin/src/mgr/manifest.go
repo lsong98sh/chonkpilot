@@ -9,12 +9,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
 )
 
-// Manifest 是 plugin.json 的宿主侧视图。
+// Manifest 是插件**上报**的完整 manifest（`plugin.hello` 的 `manifest` 字段）。
+//
+// 归属（PLUGIN-LOAD-1 D12）：完整 manifest 不再由宿主读目录里的 plugin.json 得到，
+// 而是插件进程自读（Go：SDK 读 `<插件目录>/manifest.json`；Python/Node：插件自读）后上报；
+// 宿主只校验 `id`（D13），其余字段一律信任。
 type Manifest struct {
 	Schema      string `json:"schema"`
 	ID          string `json:"id"`
@@ -25,13 +30,9 @@ type Manifest struct {
 	Publisher   string `json:"publisher"`
 	Product     bool   `json:"product"`
 
+	// Runtime 只保留宿主监管参数（D15：宿主默认 + 上报可选覆盖）。
 	Runtime struct {
-		Mode      string            `json:"mode"`
-		Exe       string            `json:"exe"`
-		Args      []string          `json:"args"`
-		Env       map[string]string `json:"env"`
-		Autostart *bool             `json:"autostart"`
-		Restart   struct {
+		Restart struct {
 			BackoffMS    int `json:"backoff_ms"`
 			MaxBackoffMS int `json:"max_backoff_ms"`
 			MaxFails     int `json:"max_fails"`
@@ -45,11 +46,6 @@ type Manifest struct {
 			GraceMS int `json:"grace_ms"`
 		} `json:"stop"`
 	} `json:"runtime"`
-
-	Channel struct {
-		Transport string `json:"transport"`
-		Addr      string `json:"addr"`
-	} `json:"channel"`
 
 	MCP struct {
 		Mode      string            `json:"mode"`
@@ -76,6 +72,9 @@ type Manifest struct {
 		// 前端路由已统一 `/plugins/<id>/…`（旧宿主直读磁盘前缀 `/plugin-ui/<id>/…` 已下线），
 		// 本字段保留用于遥测 / 兼容（前端不再据此分流）。
 		SelfServe bool `json:"selfServe"`
+		// Assets 声明 webui 资源的来源（PLUGIN-ASSET-1，28-plugins §3A.3）；
+		// 缺省 nil = bytes（旧插件零改动）。
+		Assets *UIAssets `json:"assets"`
 	} `json:"ui"`
 
 	Permissions struct {
@@ -86,6 +85,17 @@ type Manifest struct {
 		UI      map[string]any `json:"ui"`
 		Network []string       `json:"network"`
 	} `json:"permissions"`
+}
+
+// UIAssets 是 webui 资源来源声明（PLUGIN-ASSET-1）。
+//
+//	Mode = bytes（默认/缺省）| dir | resource
+//	Root = dir 模式下的相对子目录（必须是插件安装目录内的相对路径）
+type UIAssets struct {
+	Mode    string `json:"mode"`
+	Root    string `json:"root"`
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
 }
 
 // ConfigField 是配置字段声明。
@@ -152,47 +162,73 @@ type ButtonAction struct {
 
 var idPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
 
-// loadManifest 读取并校验一个插件目录。
-func loadManifest(root, dirID string) (*Manifest, error) {
+// PluginMeta 是 `plugin.json` 的最小视图（PLUGIN-LOAD-1 D12）：
+// 只承载**启动所需**信息，完整 manifest 由插件进程在 `plugin.hello` 上报。
+//
+//	{ "id"?: "remote", "cmd"?: ["chonkpilot-plugin-remote.exe"], "enabled"?: true, "name"?: "...", "icon"?: "..." }
+//
+// `cmd` 缺省 = 目录内 `chonkpilot-plugin-<id>.exe`；`enabled` 缺省 = true（仍以 enabled.json 为最终开关）。
+type PluginMeta struct {
+	ID      string          `json:"id"`
+	Cmd     json.RawMessage `json:"cmd"` // string | []string
+	Enabled *bool           `json:"enabled"`
+	Name    string          `json:"name"`
+	Icon    string          `json:"icon"`
+}
+
+// loadPluginMeta 读取一个插件目录的极简 plugin.json（D13：**只校验 ID**）。
+func loadPluginMeta(root, dirID string) (*PluginMeta, error) {
 	raw, err := os.ReadFile(filepath.Join(root, "plugin.json"))
 	if err != nil {
 		return nil, err
 	}
-	var m Manifest
-	if err := json.Unmarshal(raw, &m); err != nil {
+	var meta PluginMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
 		return nil, fmt.Errorf("plugin.json 解析失败: %w", err)
 	}
-	if m.Schema != "chonkpilot.plugin/v1" {
-		return nil, fmt.Errorf("schema 必须是 chonkpilot.plugin/v1")
-	}
-	if !idPattern.MatchString(m.ID) {
+	if !idPattern.MatchString(dirID) {
 		return nil, fmt.Errorf("id 非法（^[a-z][a-z0-9-]{1,31}$）")
 	}
-	if dirID != "" && m.ID != dirID {
-		return nil, fmt.Errorf("id(%s) 必须等于目录名(%s)", m.ID, dirID)
+	if meta.ID != "" && meta.ID != dirID {
+		return nil, fmt.Errorf("id(%s) 必须等于目录名(%s)", meta.ID, dirID)
 	}
-	if m.Runtime.Mode == "" {
-		m.Runtime.Mode = "managed"
-	}
-	if m.Runtime.Mode != "managed" && m.Runtime.Mode != "external" {
-		return nil, fmt.Errorf("runtime.mode 必须是 managed / external")
-	}
-	if m.Runtime.Mode == "managed" {
-		if strings.TrimSpace(m.Runtime.Exe) == "" {
-			return nil, fmt.Errorf("runtime.exe 必填")
+	meta.ID = dirID
+	return &meta, nil
+}
+
+// command 解析启动命令为 (exe, args)；`cmd` 支持字符串或字符串数组，缺省按目录约定。
+func (p *PluginMeta) command() (string, []string) {
+	var parts []string
+	if len(p.Cmd) > 0 {
+		var one string
+		var many []string
+		if json.Unmarshal(p.Cmd, &one) == nil {
+			if strings.TrimSpace(one) != "" {
+				parts = []string{strings.TrimSpace(one)}
+			}
+		} else if json.Unmarshal(p.Cmd, &many) == nil {
+			for _, s := range many {
+				if strings.TrimSpace(s) != "" {
+					parts = append(parts, s)
+				}
+			}
 		}
-		if filepath.IsAbs(m.Runtime.Exe) || strings.Contains(m.Runtime.Exe, "..") {
-			return nil, fmt.Errorf("runtime.exe 必须是插件目录内的相对路径")
-		}
-		// 不在此处 stat：exe 缺失由 Manager 拉起失败后置 status=error（UI 可见、可重试）。
+	}
+	if len(parts) == 0 {
+		parts = []string{"chonkpilot-plugin-" + p.ID + ".exe"}
+	}
+	return parts[0], parts[1:]
+}
+
+// normalizeManifest 给**上报的** manifest 补宿主侧默认值（D13：不校验、不拒绝，按上报内容使用）。
+//
+// 安全兜底（§5 资源侧防护）：`ui.assets.mode=dir` 的 root 越界 → 降级为 bytes（不拒绝启动）。
+func normalizeManifest(m *Manifest) {
+	if m == nil {
+		return
 	}
 	if m.MCP.Mode == "" {
 		m.MCP.Mode = "http"
-	}
-	switch m.MCP.Mode {
-	case "http", "tools", "none":
-	default:
-		return nil, fmt.Errorf("mcp.mode 只允许 http / tools / none（不支持 %s）", m.MCP.Mode)
 	}
 	if m.MCP.Namespace == "" {
 		m.MCP.Namespace = "-"
@@ -204,62 +240,48 @@ func loadManifest(root, dirID string) (*Manifest, error) {
 			m.MCP.Origin = "user"
 		}
 	}
-	if !m.Product && m.MCP.Origin == "builtin" {
-		return nil, fmt.Errorf("product=false 时 origin 不能是 builtin")
-	}
-	for i := range m.UI.Views {
-		v := &m.UI.Views[i]
-		if v.ID == "" || v.Entry == "" {
-			return nil, fmt.Errorf("ui.views[%d] 需要 id/entry", i)
-		}
-		if strings.Contains(v.Entry, "..") || !strings.HasPrefix(v.Entry, "webui/") {
-			return nil, fmt.Errorf("ui.views[%d].entry 必须是 webui/ 下的相对路径", i)
-		}
-	}
-	for _, f := range m.Config.Fields {
-		if f.Key == "" {
-			return nil, fmt.Errorf("config.fields 存在空 key")
+	if a := m.UI.Assets; a != nil {
+		switch a.Mode {
+		case "", "bytes":
+			a.Mode = "bytes"
+		case "dir":
+			if validateAssetsRoot(a.Root) != nil {
+				a.Mode = "bytes"
+			}
+		case "resource":
+		default:
+			a.Mode = "bytes"
 		}
 	}
-	// 动作按钮（插件维护卡片）：id 必填且唯一；view 模式必须引用已注册视图；容器取值受限。
-	// 两种模式二选一，都缺省 → 注册无效（前端无法执行）。
-	viewIDs := map[string]bool{}
-	for _, v := range m.UI.Views {
-		viewIDs[v.ID] = true
-	}
-	actIDs := map[string]bool{}
 	for i := range m.UI.Actions {
 		a := &m.UI.Actions[i]
-		if strings.TrimSpace(a.ID) == "" {
-			return nil, fmt.Errorf("ui.actions[%d] 需要 id", i)
-		}
-		if actIDs[a.ID] {
-			return nil, fmt.Errorf("ui.actions[%d].id 重复: %s", i, a.ID)
-		}
-		actIDs[a.ID] = true
 		if strings.TrimSpace(a.Label) == "" {
 			a.Label = a.ID
 		}
-		switch a.Style {
-		case "":
+		if a.Style == "" {
 			a.Style = "icon-text"
-		case "icon", "icon-text", "text":
-		default:
-			return nil, fmt.Errorf("ui.actions[%d].style 只允许 icon / icon-text / text", i)
-		}
-		if a.View != "" && !viewIDs[a.View] {
-			return nil, fmt.Errorf("ui.actions[%d].view(%s) 未在 ui.views 注册", i, a.View)
-		}
-		if a.View == "" && len(a.Command) == 0 {
-			return nil, fmt.Errorf("ui.actions[%d] 需要 view 或 command", i)
-		}
-		switch a.Container {
-		case "", "preview", "tab", "drawer", "dialog":
-		default:
-			return nil, fmt.Errorf("ui.actions[%d].container 只允许 preview / tab / drawer / dialog", i)
 		}
 	}
-	return &m, nil
+}
+
+
+// validateAssetsRoot 校验 dir 模式的 root：必须是插件安装目录内的相对子路径。
+func validateAssetsRoot(root string) error {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return fmt.Errorf("ui.assets.root 在 mode=dir 时必填")
+	}
+	if filepath.IsAbs(root) || filepath.VolumeName(root) != "" || path.IsAbs(root) || strings.HasPrefix(root, `\`) {
+		return fmt.Errorf("ui.assets.root 必须是相对路径")
+	}
+	if strings.ContainsAny(root, `\:`) {
+		return fmt.Errorf("ui.assets.root 不允许反斜杠 / 盘符")
+	}
+	clean := path.Clean(root)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Errorf("ui.assets.root 不允许 `..` 或指向插件目录之外")
+	}
+	return nil
 }
 
 // configViewID 返回插件的**配置视图** id（约定 ui.views 中 id=config 的那一项）。
@@ -272,18 +294,16 @@ func (m *Manifest) configViewID() string {
 	return ""
 }
 
-// launchCommand 是插件维护卡片上展示的「启动命令」（managed = exe + args；external = 连接地址）。
-func (m *Manifest) launchCommand() string {
-	if m.Runtime.Mode == "external" {
-		if addr := strings.TrimSpace(m.Channel.Addr); addr != "" {
-			return "external · " + addr
-		}
-		return "external"
+// launchCommand 是插件维护卡片上展示的「启动命令」（来自极简 plugin.json 的 `cmd`）。
+func (p *PluginMeta) launchCommand() string {
+	if p == nil {
+		return ""
 	}
-	if len(m.Runtime.Args) == 0 {
-		return m.Runtime.Exe
+	exe, args := p.command()
+	if len(args) == 0 {
+		return exe
 	}
-	return m.Runtime.Exe + " " + strings.Join(m.Runtime.Args, " ")
+	return exe + " " + strings.Join(args, " ")
 }
 
 // uiPayload 把 manifest 的 UI 段转成前端可直接消费的 JSON。
