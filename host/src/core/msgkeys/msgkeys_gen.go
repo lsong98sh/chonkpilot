@@ -13,6 +13,14 @@ const (
 	TopicGuiUiSave                        = "gui.ui.save"
 	TopicGuiWindowStatus                  = "gui.window.status"
 	TopicGuiWindowOpenChat                = "gui.window.open-chat"
+	TopicGuiWindowOpenAsk                 = "gui.window.open-ask"
+	TopicGuiAskList                       = "gui.ask.list"
+	TopicGuiAskRemove                     = "gui.ask.remove"
+	TopicAskCenterSubscribe               = "ask-center-subscribe"
+	TopicAskCenterUnsubscribe             = "ask-center-unsubscribe"
+	TopicGuiChatInsertText                = "gui.chat.insert-text"
+	TopicAskCenterAdd                     = "ask-center-add"
+	TopicAskCenterRemove                  = "ask-center-remove"
 	TopicGuiWindowList                    = "gui.window.list"
 	TopicGuiWindowClosed                  = "gui.window.closed"
 	TopicGuiWindowSetTitle                = "gui.window.set-title"
@@ -283,10 +291,66 @@ const (
 	GuiWindowOpenChatResultOk        = "ok"
 	GuiWindowOpenChatResultWindowId  = "window_id"
 
+	// gui.window.open-ask · payload
+	GuiWindowOpenAskPayloadAsk = "ask"
+
+	// gui.window.open-ask · result
+	GuiWindowOpenAskResultActivated = "activated"
+	GuiWindowOpenAskResultOk        = "ok"
+	GuiWindowOpenAskResultWindowId  = "window_id"
+
+	// gui.ask.list · result
+	GuiAskListResultAsks = "asks"
+	GuiAskListResultOk   = "ok"
+
+	// gui.ask.remove · payload
+	GuiAskRemovePayloadAskId = "ask_id"
+
+	// gui.ask.remove · result
+	GuiAskRemoveResultOk = "ok"
+
+	// ask-center-subscribe · payload
+	AskCenterSubscribePayloadInstanceId = "instance_id"
+	AskCenterSubscribePayloadScope      = "scope"
+	AskCenterSubscribePayloadWorkDir    = "work_dir"
+
+	// ask-center-subscribe · result
+	AskCenterSubscribeResultAsks = "asks"
+	AskCenterSubscribeResultOk   = "ok"
+
+	// ask-center-unsubscribe · payload
+	AskCenterUnsubscribePayloadInstanceId = "instance_id"
+
+	// ask-center-unsubscribe · result
+	AskCenterUnsubscribeResultOk = "ok"
+
+	// gui.chat.insert-text · payload
+	GuiChatInsertTextPayloadDialogId  = "dialog_id"
+	GuiChatInsertTextPayloadSessionId = "session_id"
+	GuiChatInsertTextPayloadText      = "text"
+	GuiChatInsertTextPayloadWorkDir   = "work_dir"
+
+	// gui.chat.insert-text · result
+	GuiChatInsertTextResultActivated = "activated"
+	GuiChatInsertTextResultOk        = "ok"
+	GuiChatInsertTextResultWindowId  = "window_id"
+
+	// ask-center-add · event
+	AskCenterAddEventAsk        = "ask"
+	AskCenterAddEventReceivedAt = "received_at"
+	AskCenterAddEventSeq        = "seq"
+	AskCenterAddEventWorkDir    = "work_dir"
+
+	// ask-center-remove · event
+	AskCenterRemoveEventAskId  = "ask_id"
+	AskCenterRemoveEventReason = "reason"
+
 	// gui.window.list · result
-	GuiWindowListResultWindows = "windows"
+	GuiWindowListResultAskWindowId = "ask_window_id"
+	GuiWindowListResultWindows     = "windows"
 
 	// gui.window.closed · event
+	GuiWindowClosedEventKind      = "kind"
 	GuiWindowClosedEventSessionId = "session_id"
 	GuiWindowClosedEventWindowId  = "window_id"
 
@@ -1338,10 +1402,11 @@ const (
 	LlmCancelResultTurn      = "turn"
 
 	// ask-user-reply · payload
-	AskUserReplyPayloadAnswer   = "answer"
-	AskUserReplyPayloadAskId    = "ask_id"
-	AskUserReplyPayloadCustom   = "custom"
-	AskUserReplyPayloadDialogId = "dialog_id"
+	AskUserReplyPayloadAnswer        = "answer"
+	AskUserReplyPayloadAskId         = "ask_id"
+	AskUserReplyPayloadCustom        = "custom"
+	AskUserReplyPayloadDialogId      = "dialog_id"
+	AskUserReplyPayloadOwnerInstance = "owner_instance"
 
 	// tool-retry · payload
 	ToolRetryPayloadInstanceId = "instance_id"
@@ -1492,19 +1557,22 @@ const (
 	SessionInterruptedEventTurn                = "turn"
 
 	// session-ask · event
-	SessionAskEventAnswer      = "answer"
-	SessionAskEventAnswered    = "answered"
-	SessionAskEventAskId       = "ask_id"
-	SessionAskEventCustom      = "custom"
-	SessionAskEventDialogId    = "dialog_id"
-	SessionAskEventExpiresAt   = "expires_at"
-	SessionAskEventInstanceId  = "instance_id"
-	SessionAskEventMulti       = "multi"
-	SessionAskEventOptions     = "options"
-	SessionAskEventQuestion    = "question"
-	SessionAskEventRecommended = "recommended"
-	SessionAskEventSession     = "session"
-	SessionAskEventTurn        = "turn"
+	SessionAskEventAnswer        = "answer"
+	SessionAskEventAnswered      = "answered"
+	SessionAskEventAskId         = "ask_id"
+	SessionAskEventContext       = "context"
+	SessionAskEventCustom        = "custom"
+	SessionAskEventDialogId      = "dialog_id"
+	SessionAskEventExpiresAt     = "expires_at"
+	SessionAskEventInstanceId    = "instance_id"
+	SessionAskEventMulti         = "multi"
+	SessionAskEventOptions       = "options"
+	SessionAskEventOwnerInstance = "owner_instance"
+	SessionAskEventQuestion      = "question"
+	SessionAskEventRecommended   = "recommended"
+	SessionAskEventSession       = "session"
+	SessionAskEventSessionTitle  = "session_title"
+	SessionAskEventTurn          = "turn"
 
 	// session-turn-start · event
 	SessionTurnStartEventInstanceId = "instance_id"
@@ -1909,7 +1977,10 @@ const (
 	FieldArgs                = "args"
 	FieldArgsDigest          = "args_digest"
 	FieldArguments           = "arguments"
+	FieldAsk                 = "ask"
 	FieldAskId               = "ask_id"
+	FieldAskWindowId         = "ask_window_id"
+	FieldAsks                = "asks"
 	FieldAssetKind           = "asset_kind"
 	FieldAsync               = "async"
 	FieldAsyncThreshold      = "async_threshold"
@@ -2039,6 +2110,7 @@ const (
 	FieldOrigin              = "origin"
 	FieldOverwrite           = "overwrite"
 	FieldOwner               = "owner"
+	FieldOwnerInstance       = "owner_instance"
 	FieldParent              = "parent"
 	FieldParentId            = "parent_id"
 	FieldParentInstance      = "parent_instance"
@@ -2063,6 +2135,7 @@ const (
 	FieldQuestion            = "question"
 	FieldQueued              = "queued"
 	FieldReason              = "reason"
+	FieldReceivedAt          = "received_at"
 	FieldRecommended         = "recommended"
 	FieldRecursive           = "recursive"
 	FieldRefreshed           = "refreshed"
@@ -2093,6 +2166,7 @@ const (
 	FieldServers             = "servers"
 	FieldSession             = "session"
 	FieldSessionId           = "session_id"
+	FieldSessionTitle        = "session_title"
 	FieldShadow              = "shadow"
 	FieldSnapshot            = "snapshot"
 	FieldSource              = "source"

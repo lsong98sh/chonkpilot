@@ -82,6 +82,9 @@ func NewEnv(cfg EnvConfig) *Env {
 	// `session-turn-start` / `session-complete` 维护 session → 实例，`gui.window.open-chat`
 	// 据此激活既有窗口（见 owner.go）。总线为空（--no-server）→ 不启用（无运行态可言）。
 	e.startOwnerTracking()
+	// 全局 Ask 中心缓存镜像（2026-11-05）：订阅 server 的 ask-center-add/remove，保持进程级
+	// 宿主缓存与后端权威一致（超时/轮次收尾等 server 侧摘除会即时反映到 gui.ask.list 兜底）。
+	e.startAskCenterBus()
 	return e
 }
 

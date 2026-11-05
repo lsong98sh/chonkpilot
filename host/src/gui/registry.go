@@ -17,7 +17,6 @@ import (
 	"log/slog"
 	"net/url"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"time"
 
@@ -46,6 +45,13 @@ type windowRegistry struct {
 	groupSessions map[string]bool
 	seq           int
 	main          *windowHost // 主窗口（广播 gui.window.closed / 定位新窗口用；不入 byID）
+	// askHost 是本项目唯一的 Ask 中心窗口（`#ask` 视图；不占对话窗口额度、不入 byID/bySession）。
+	// 由 `gui.window.open-ask` 打开/激活，项目主窗口关闭时随 registry 一并销毁。
+	askHost *windowHost
+	// askEntries/askOrder 是宿主侧待办表（Ask 中心左列数据源；按到达顺序，ask_id 去重）。
+	// 宿主是"哪些 ask 还在等"的运行时权威（内存；不落库）→ 关窗/重开/重载后由 gui.ask.list 回填。
+	askEntries map[string]askEntry
+	askOrder   []string
 }
 
 func newWindowRegistry() *windowRegistry {
@@ -53,6 +59,7 @@ func newWindowRegistry() *windowRegistry {
 		byID:          map[string]*windowHost{},
 		bySession:     map[string]string{},
 		groupSessions: map[string]bool{},
+		askEntries:    map[string]askEntry{},
 	}
 }
 
@@ -181,9 +188,13 @@ func (r *windowRegistry) destroyMain() {
 // 其 dialog 不进顶层会话列表、前端 session→dialog 反查会自举空库）。非空时**仅**影响建窗
 // URL（追加 `dialog-id` 查询串，前端据此直连该 dialog 读历史/标题，免反查）；激活、归属、
 // 额度、幂等等行为完全不变；空串时与既有行为逐字节一致（向后兼容）。
-func (r *windowRegistry) open(env *hostEnv, proj *projectCtx, br Bridge, sessionID, dialogID, parentInstance string) (string, bool, bool) {
+func (r *windowRegistry) open(env *hostEnv, proj *projectCtx, br Bridge, sessionID, dialogID, parentInstance string, draft ...string) (string, bool, bool) {
 	if sessionID == "" {
 		return "", false, false
+	}
+	draftText := ""
+	if len(draft) > 0 {
+		draftText = draft[0]
 	}
 	// 项目级字段（PRODSIM-1）：proj 优先；nil → 沿用 hostEnv 单项目字段（flash / --no-server）。
 	workDir := env.workDir
@@ -212,8 +223,7 @@ func (r *windowRegistry) open(env *hostEnv, proj *projectCtx, br Bridge, session
 		r.mu.Unlock()
 		return "", false, false
 	}
-	r.seq++
-	windowID := "w" + strconv.Itoa(r.seq)
+	windowID := env.nextWindowID()
 	r.bySession[sessionID] = windowID // **先占位**：并发 open 也不会越过上限
 	r.groupSessions[sessionID] = group
 	idx := len(r.bySession) - 1
@@ -230,7 +240,7 @@ func (r *windowRegistry) open(env *hostEnv, proj *projectCtx, br Bridge, session
 		parentInstance: parentInstance,
 		// URL 路由承载视图与绑定会话（24 §1.1 / §6.1）：宿主零视图判断，前端按 URL 分派。
 		// G-105：dialog_id 非空时追加 `dialog-id` 查询串（前端 chat 窗口据此直连该 dialog）。
-		url:       chatWindowURL(sessionID, dialogID),
+		url:       chatWindowURL(sessionID, dialogID, draftText),
 		frameless: false, // 对话窗口 = 原生标题栏（最大化/最小化/resize 由系统提供）
 		// --test-port 多窗口路由（24 §4.5）：本窗口登记为可选测试目标（window_id 定向）。
 		onWired: func(h *windowHost) error {
@@ -297,6 +307,7 @@ func (r *windowRegistry) remove(h *windowHost) {
 	r.broadcast(h.windowID, msgkeys.TopicGuiWindowClosed, map[string]any{
 		msgkeys.GuiWindowClosedEventWindowId:  h.windowID,
 		msgkeys.GuiWindowClosedEventSessionId: h.sessionID,
+		msgkeys.GuiWindowClosedEventKind:      "chat",
 	})
 }
 
@@ -336,11 +347,15 @@ func (r *windowRegistry) broadcast(exceptWindowID, typ string, payload map[strin
 // 其自行收尾（各自发 instance-exit + gui.window.closed），超时即放弃等待（进程随即退出）。
 func (r *windowRegistry) shutdown() {
 	r.mu.Lock()
-	hosts := make([]*windowHost, 0, len(r.byID))
+	hosts := make([]*windowHost, 0, len(r.byID)+1)
 	for _, h := range r.byID {
 		if h != nil {
 			hosts = append(hosts, h)
 		}
+	}
+	// Ask 中心不在 byID（不占对话窗口额度）→ 单独并入收尾。
+	if r.askHost != nil {
+		hosts = append(hosts, r.askHost)
 	}
 	r.mu.Unlock()
 	for _, h := range hosts {
@@ -370,10 +385,14 @@ func chatWindowTitle(workDir string) string {
 // chatWindowURL 返回对话窗口的加载 URL（24 §6.1）：`#chat` 视图 + `session-id` 绑定；
 // dialogID 非空时追加 `dialog-id` 查询串（G-105：前端 chat 窗口据此直连该 dialog，
 // 免 session→dialog 反查；空 = 不带该参数，行为与既有完全一致）。
-func chatWindowURL(sessionID, dialogID string) string {
+// draft 可选（Ask 中心「聊一聊」）：非空时追加 `draft` 查询串，前端挂载后注入输入框（不发送）。
+func chatWindowURL(sessionID, dialogID string, draft ...string) string {
 	u := appOrigin + "/?session-id=" + url.QueryEscape(sessionID)
 	if dialogID != "" {
 		u += "&dialog-id=" + url.QueryEscape(dialogID)
+	}
+	if len(draft) > 0 && draft[0] != "" {
+		u += "&draft=" + url.QueryEscape(draft[0])
 	}
 	return u + "#chat"
 }
@@ -393,7 +412,9 @@ func parseOpenChatPayload(payloadJSON string) (sessionID, dialogID string) {
 // 同族，见 61 §1 / 24 §4.2），不进入桥。
 func isWindowMessage(typ string) bool {
 	switch typ {
-	case msgkeys.TopicGuiWindowOpenChat, msgkeys.TopicGuiWindowList, msgkeys.TopicGuiWindowSetTitle:
+	case msgkeys.TopicGuiWindowOpenChat, msgkeys.TopicGuiWindowList, msgkeys.TopicGuiWindowSetTitle,
+		msgkeys.TopicGuiWindowOpenAsk, msgkeys.TopicGuiAskList, msgkeys.TopicGuiAskRemove,
+		msgkeys.TopicGuiChatInsertText:
 		return true
 	}
 	return false
@@ -415,7 +436,54 @@ func (h *appHandler) handleWindowMessage(typ, payloadJSON string) (any, []error)
 			msgkeys.GuiWindowOpenChatResultActivated: activated,
 		}, nil
 	case msgkeys.TopicGuiWindowList:
-		return map[string]any{msgkeys.GuiWindowListResultWindows: h.windows().list()}, nil
+		return map[string]any{
+			msgkeys.GuiWindowListResultWindows:     h.windows().list(),
+			msgkeys.GuiWindowListResultAskWindowId: h.env.windows.askWindowID(),
+		}, nil
+	case msgkeys.TopicGuiWindowOpenAsk:
+		// Ask 中心（2026-11-05 全局）：payload {ask} = session-ask 完整载荷；打开/激活**本进程唯一**窗口
+		// （跨项目），并入进程级待办缓存（已开窗 → 直推 ask-center-add）。ask 缺失 / 无 ask_id → ok=false。
+		var p struct {
+			Ask json.RawMessage `json:"ask"`
+		}
+		_ = json.Unmarshal([]byte(payloadJSON), &p)
+		if len(p.Ask) == 0 {
+			return map[string]any{
+				msgkeys.GuiWindowOpenAskResultOk: false,
+			}, nil
+		}
+		windowID, activated, ok := h.env.windows.openAsk(h.env, h.proj, h.br, p.Ask)
+		return map[string]any{
+			msgkeys.GuiWindowOpenAskResultOk:        ok,
+			msgkeys.GuiWindowOpenAskResultWindowId:  windowID,
+			msgkeys.GuiWindowOpenAskResultActivated: activated,
+		}, nil
+	case msgkeys.TopicGuiAskList:
+		return map[string]any{
+			msgkeys.GuiAskListResultOk:   true,
+			msgkeys.GuiAskListResultAsks: h.env.windows.listAsks(),
+		}, nil
+	case msgkeys.TopicGuiAskRemove:
+		var p struct {
+			AskID string `json:"ask_id"`
+		}
+		_ = json.Unmarshal([]byte(payloadJSON), &p)
+		h.env.windows.removeAsk(p.AskID) // 幂等（未命中不报错）；全局缓存
+		return map[string]any{msgkeys.GuiAskRemoveResultOk: true}, nil
+	case msgkeys.TopicGuiChatInsertText:
+		var p struct {
+			SessionID string `json:"session_id"`
+			DialogID  string `json:"dialog_id"`
+			WorkDir   string `json:"work_dir"`
+			Text      string `json:"text"`
+		}
+		_ = json.Unmarshal([]byte(payloadJSON), &p)
+		windowID, activated, ok := h.env.windows.insertText(h.env, h.proj, h.br, p.WorkDir, p.SessionID, p.DialogID, p.Text, h.br.InstanceID())
+		return map[string]any{
+			msgkeys.GuiChatInsertTextResultOk:        ok,
+			msgkeys.GuiChatInsertTextResultWindowId:  windowID,
+			msgkeys.GuiChatInsertTextResultActivated: activated,
+		}, nil
 	case msgkeys.TopicGuiWindowSetTitle:
 		// 仅独立对话窗口可改标题（主窗口 handler 未接线 setTitle → ok=false，标题不变，61 §1）。
 		if h.setTitle == nil {

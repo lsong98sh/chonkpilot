@@ -22,14 +22,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"unsafe"
 
-	"github.com/lsong98sh/chonkpilot-framework/host/fileserver"
-	"github.com/lsong98sh/chonkpilot-framework/host/core/mq"
 	webview2 "github.com/jchv/go-webview2"
 	"github.com/jchv/go-webview2/pkg/edge"
+	"github.com/lsong98sh/chonkpilot-framework/host/core/mq"
+	"github.com/lsong98sh/chonkpilot-framework/host/fileserver"
 	"golang.org/x/sys/windows"
 )
 
@@ -37,6 +38,9 @@ import (
 const (
 	roleMain = "main"
 	roleChat = "chat"
+	// roleAsk 是**Ask 中心窗口**（独立待办窗口，2026-11-04）：每项目唯一、绑定 `#ask` 视图，
+	// 承载 ask_user 的左列待办 + 右侧作答。不占对话窗口额度、不绑定会话。
+	roleAsk = "ask"
 	// roleLog 是**日志窗口**（PRODSIM-1）：进程级唯一、创建后默认隐藏，仅作为 server 进程的
 	// 窗口载体（单例判断 / 托盘唤出 / 关闭 = hide）。不绑定会话、不参与窗口额度。
 	roleLog = "log"
@@ -87,9 +91,9 @@ type hostEnv struct {
 	logDir         string
 	// pluginDataDir 是插件平台数据根（`<root>/plugins/<id>/logs/plugin.log`，G-83 ④）。
 	pluginDataDir string
-	form           string
-	srv            Server // nil = --no-server（UI 注入测试模式）/ 远程薄壳模式
-	windows        *windowRegistry
+	form          string
+	srv           Server // nil = --no-server（UI 注入测试模式）/ 远程薄壳模式
+	windows       *windowRegistry
 	// dataOffline = 「本地无数据服务」（--no-server UI 注入测试模式）；远程薄壳（flash）**非**此处
 	// （其 data-* 经 UDS 转发到常驻 server）→ 建窗时据此置桥 SetDataOffline。
 	dataOffline bool
@@ -116,6 +120,10 @@ type hostEnv struct {
 	// 主窗口关闭 → 该项目从这里移除（进程继续常驻）。
 	projMu   sync.Mutex
 	projects map[string]*projectCtx
+	// winSeq/winSeqMu = **进程级**窗口 id 序号（2026-11-05）：全局 Ask 中心与各项目对话窗口
+	// 共用一个命名空间，避免 "w1" 在项目表/全局表重复（--test-port 按 window_id 路由会串窗）。
+	winSeqMu sync.Mutex
+	winSeq   int
 	// lastActive = 最近一次被打开/激活（含托盘点选）的项目 work_dir；单实例二次启动时
 	// 据此选择要前置的窗口（与 projects 共用 projMu）。
 	lastActive string
@@ -153,6 +161,14 @@ func (e *hostEnv) lookupProject(workDir string) *projectCtx {
 	e.projMu.Lock()
 	defer e.projMu.Unlock()
 	return e.projects[projectKey(workDir)]
+}
+
+// nextWindowID 分配**进程级唯一**窗口 id（项目对话窗口与全局 Ask 中心共用命名空间）。
+func (e *hostEnv) nextWindowID() string {
+	e.winSeqMu.Lock()
+	defer e.winSeqMu.Unlock()
+	e.winSeq++
+	return "w" + strconv.Itoa(e.winSeq)
 }
 
 // addProject 登记项目上下文；已存在 → 返回既有 + false（调用方应激活其主窗口）。
@@ -305,6 +321,9 @@ type windowSpec struct {
 	title     string
 	url       string
 	frameless bool
+	// width/height = 建窗缺省尺寸（0 = 既有缺省 1280×800）。Ask 中心用更窄的 1100×760。
+	width  int
+	height int
 	// proj 是本窗口所属项目上下文（nil = 沿用 hostEnv 的项目级字段，flash / --no-server）。
 	proj *projectCtx
 	// parentInstance 是**开本窗口的那个窗口的实例 id**（"谁开的指谁"，逐层链；空 = 顶层）。
@@ -391,6 +410,13 @@ func createWindow(env *hostEnv, spec windowSpec) (*windowHost, error) {
 	// 活跃标记（含本进程 pid，D-34）：prune 据此跳过其它实例正在使用的 profile，
 	// 不因「profile 根目录 mtime 超期」而误删活跃目录；目录收尾（finish/cleanup）随 RemoveAll 一并清除。
 	markProfileActive(wvData)
+	winW, winH := spec.width, spec.height
+	if winW <= 0 {
+		winW = 1280
+	}
+	if winH <= 0 {
+		winH = 800
+	}
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug: true,
 		// 隐藏窗口（日志窗口）不得抢焦点。
@@ -416,8 +442,8 @@ func createWindow(env *hostEnv, spec windowSpec) (*windowHost, error) {
 			// 主窗口 Taskbar 标题 = 固定 `chonkpilot-<工程目录名>`（不随会话变化，见 MainWindowTitle）；
 			// 对话窗口 = 缺省会话标题（见 chatWindowTitle）。
 			Title:  spec.title,
-			Width:  1280,
-			Height: 800,
+			Width:  uint(winW),
+			Height: uint(winH),
 			IconId: 2,
 		},
 	})
@@ -561,8 +587,9 @@ func createWindow(env *hostEnv, spec windowSpec) (*windowHost, error) {
 		pluginAssets:  env.pluginAssets,
 		pluginActions: env.pluginActions,
 	}
-	if spec.role == roleChat {
-		// gui.window.set-title：**仅独立对话窗口**（主窗口标题不变，61 §1）。
+	if spec.role == roleChat || spec.role == roleAsk {
+		// gui.window.set-title：**仅独立窗口**（主窗口标题不变，61 §1）。Ask 中心同样可改标题
+		// （当前待办数等）；两者都走原生标题栏。
 		h.handler.setTitle = func(title string) { w.Dispatch(func() { w.SetTitle(title) }) }
 	}
 
@@ -648,9 +675,15 @@ func (h *windowHost) finish(env *hostEnv) {
 			s.UnregisterChat(h.windowID)
 		}
 	}
+	if h.role == roleAsk {
+		// Ask 中心关闭：解除**进程级**单例（待办缓存保留 → 下次 open-ask 重开时回填）。
+		env.windows.removeAskWindow(env, h)
+	}
 	// PRODSIM-1：主窗口关闭 = 关掉本项目所有小窗口（cancel 会话）+ 从项目表移除，
 	// **进程继续常驻**（托盘「退出」才结束）。
 	if h.role == roleMain && h.proj != nil {
+		// 项目关闭 → 该项目未办结待办从全局 Ask 中心缓存摘除（server 侧由 instance-exit 同步清登记）。
+		env.windows.removeAsksByWorkDir(h.proj.workDir)
 		h.proj.windows.shutdown()
 		h.proj.windows.setMain(nil)
 		env.removeProject(h.proj)
@@ -679,6 +712,15 @@ func (h *windowHost) cleanup() {
 func activateWindow(hwnd uintptr) {
 	showWindow(hwnd, SW_RESTORE)
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
+}
+
+// windowIsActive 判定窗口是否已是系统前景窗口（Ask 中心焦点策略：已激活 → 不抢焦点）。
+func windowIsActive(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	fg, _, _ := procGetForegroundWindow.Call()
+	return fg == hwnd
 }
 
 // placeChatWindow 把新开的对话窗口错开放到主窗口右下方向（24 §1.1：对话窗口不记录几何，
