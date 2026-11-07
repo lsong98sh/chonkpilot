@@ -4,18 +4,38 @@ package chat
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 )
 
 // ─── 测试桩 ─────────────────────────────────────────────────────────
 
-// fakeInbox 是预置队列的非阻塞 Inbox 桩（Poll 逐条弹出；空 → ok=false）。
+// fakeInbox 是预置队列的 Inbox 桩：Poll 非阻塞逐条弹出；Wait 在空队列时阻塞到 Push 唤醒
+// （事件驱动用例的同步点 = waiting channel）。
 type fakeInbox struct {
-	items []InboxItem
-	polls int
+	mu      sync.Mutex
+	items   []InboxItem
+	polls   int
+	notify  chan struct{}
+	waiting chan struct{} // 可选：进入空队列等待时发一次信号（测试用）
+}
+
+var _ InboxWaiter = (*fakeInbox)(nil)
+
+// Push 入队一条输入并广播唤醒等待者。
+func (f *fakeInbox) Push(item InboxItem) {
+	f.mu.Lock()
+	f.items = append(f.items, item)
+	if f.notify != nil {
+		close(f.notify)
+		f.notify = nil
+	}
+	f.mu.Unlock()
 }
 
 func (f *fakeInbox) Poll(context.Context) (InboxItem, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.polls++
 	if len(f.items) == 0 {
 		return InboxItem{}, false, nil
@@ -23,6 +43,36 @@ func (f *fakeInbox) Poll(context.Context) (InboxItem, bool, error) {
 	item := f.items[0]
 	f.items = f.items[1:]
 	return item, true, nil
+}
+
+// Wait 阻塞取件：有输入立即返回；空队列阻塞到 Push 或 ctx 结束。
+func (f *fakeInbox) Wait(ctx context.Context) (InboxItem, bool, error) {
+	for {
+		f.mu.Lock()
+		if len(f.items) > 0 {
+			item := f.items[0]
+			f.items = f.items[1:]
+			f.mu.Unlock()
+			return item, true, nil
+		}
+		if f.waiting != nil {
+			select {
+			case f.waiting <- struct{}{}:
+			default:
+			}
+		}
+		if f.notify == nil {
+			f.notify = make(chan struct{})
+		}
+		ch := f.notify
+		f.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return InboxItem{}, false, ctx.Err()
+		}
+	}
 }
 
 func insertItem(id, content string) InboxItem {
@@ -152,6 +202,37 @@ func TestEngineInsertDepthLimit(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("应存在一次请求携带全部 6 条插话消息（批量插入）")
+	}
+}
+
+// TestEngineInsertMaxDepthLimit：帧深上限固定为 5；达到上限后新的插入项**不消费**
+// （宿主侧仍 pending，由轮末降级为 next_turn），出栈一层后即可继续消费。
+func TestEngineInsertMaxDepthLimit(t *testing.T) {
+	if maxInsertDepth != 5 {
+		t.Fatalf("maxInsertDepth=%d want 5", maxInsertDepth)
+	}
+	store := &fakeTurnStore{}
+	rt := newEngine(t, &fakeLLM{}, &fakeTools{}, &fakeSink{}, store, RuntimeConfig{})
+	rt.deps.Inbox = &fakeInbox{}
+	// commitInsert 是 Runtime 内的单点判定（无并发）；这里直接构造同款依赖验证上限。
+	r := &Runtime{deps: rt.deps}
+	for i := 0; i < maxInsertDepth; i++ {
+		r.state.Frames = append(r.state.Frames, FrameState{FrameID: fmt.Sprintf("f%d", i+1)})
+	}
+	fr := &frameRun{}
+	if r.commitInsert(context.Background(), fr, insertItem("ib1", "超深插话")) {
+		t.Fatal("达到 maxInsertDepth 后不得消费插入项")
+	}
+	if len(store.inbox) != 0 {
+		t.Fatalf("超深插入不得落库：%+v", store.inbox)
+	}
+
+	r.state.Frames = r.state.Frames[:maxInsertDepth-1]
+	if !r.commitInsert(context.Background(), fr, insertItem("ib2", "允许插话")) {
+		t.Fatal("出栈一层后应允许消费插入项")
+	}
+	if len(store.inbox) != 1 || store.inbox[0] != "ib2" {
+		t.Fatalf("CommitInbox=%+v want [ib2]", store.inbox)
 	}
 }
 

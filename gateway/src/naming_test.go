@@ -44,8 +44,8 @@ func TestApplyPrefixOthersUnchanged(t *testing.T) {
 // 且 route.Original 同步（内部路由不错位）。
 func TestRegisterProviderSelfRouteNamesAreOriginal(t *testing.T) {
 	g := mustNewGateway(t)
-	addBuiltinProvider(t, g, newFakeProvider("self", OriginBuiltin), "ask_user", "tool_stop")
-	for _, n := range []string{"ask_user", "tool_stop"} {
+	addBuiltinProvider(t, g, newFakeProvider("self", OriginBuiltin), "ask_user", "tool_result")
+	for _, n := range []string{"ask_user", "tool_result"} {
 		rt, ok := g.reg.find(n)
 		if !ok {
 			t.Fatalf("暴露名 %q 未注册（P0a：应为原名）", n)

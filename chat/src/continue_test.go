@@ -6,14 +6,15 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 // ─── 测试桩 ─────────────────────────────────────────────────────────
 
-// continueClock 是续写宽限期用的确定性假时钟：按 duration 精确控制哪些等待立即就绪
-// （同一时钟会被宽限期与 Inbox 轮询间隔复用，故不能实现成「所有 After 都立即就绪」）。
+// continueClock 是续写宽限期用的确定性假时钟：按 duration 精确控制哪些等待立即就绪。
+// 事件驱动后宽限期只有一个 timer（不再有 Inbox 轮询间隔）。
 type continueClock struct {
 	now  time.Time
 	fire map[time.Duration]bool
@@ -38,6 +39,41 @@ func (c *continueClock) After(d time.Duration) <-chan time.Time {
 		ch <- c.now
 	}
 	return ch
+}
+
+// recordingClock 记录每次 After 的时长（断言宽限期只有**一个** timer、无轮询间隔）。
+type recordingClock struct {
+	mu    sync.Mutex
+	after []time.Duration
+	fire  map[time.Duration]bool
+}
+
+func newRecordingClock(fire ...time.Duration) *recordingClock {
+	c := &recordingClock{fire: map[time.Duration]bool{}}
+	for _, d := range fire {
+		c.fire[d] = true
+	}
+	return c
+}
+
+func (c *recordingClock) Now() time.Time { return time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC) }
+
+func (c *recordingClock) After(d time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	c.after = append(c.after, d)
+	fire := c.fire[d]
+	c.mu.Unlock()
+	ch := make(chan time.Time, 1)
+	if fire {
+		ch <- c.Now()
+	}
+	return ch
+}
+
+func (c *recordingClock) durations() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.after...)
 }
 
 // doneErr 是带流错误的 Done 事件（已连接后断流）。
@@ -232,8 +268,90 @@ func TestEngineAutoContinueDisabled(t *testing.T) {
 	}
 }
 
-// TestEngineInterruptedWithPartialText：已产生文本后断流（done.Err）→ 落库部分 assistant
-// + session_interrupted + 续写；关闭时保持 failed。
+// TestEngineAutoContinueEventDriven：不推进时间——引擎阻塞在 Inbox.Wait 后，Push 插话即唤醒
+// 并按既有语义执行插入帧、取消本次自动续写（不追加「继续」）。
+func TestEngineAutoContinueEventDriven(t *testing.T) {
+	llm := &fakeLLM{scripts: [][]StepEvent{
+		{{Type: StepEventDelta, Text: "part1"}, done("length")},
+		{{Type: StepEventDelta, Text: "插话回答"}, done("stop")},
+		{{Type: StepEventDelta, Text: "done"}, done("stop")},
+	}}
+	inbox := &fakeInbox{waiting: make(chan struct{}, 1)}
+	store := &fakeTurnStore{}
+	rt := newEngine(t, llm, &fakeTools{}, &fakeSink{}, store, RuntimeConfig{
+		AutoContinue: true, AutoContinueDelay: 10 * time.Millisecond, PollInterval: 50 * time.Millisecond,
+	})
+	rt.deps.Inbox = inbox
+	rt.deps.Clock = newContinueClock() // 宽限期永不到点：只能靠 Push 唤醒
+
+	type outcome struct {
+		res TurnResult
+		err error
+	}
+	doneCh := make(chan outcome, 1)
+	go func() {
+		res, err := rt.RunTurn(context.Background(), "t1")
+		doneCh <- outcome{res: res, err: err}
+	}()
+
+	select {
+	case <-inbox.waiting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("引擎未进入 Inbox.Wait（仍在轮询？）")
+	}
+	inbox.Push(insertItem("ib1", "插话"))
+
+	select {
+	case out := <-doneCh:
+		if out.err != nil {
+			t.Fatalf("RunTurn: %v", out.err)
+		}
+		if out.res.FinalText != "part1插话回答done" || rt.State().Status != TurnStatusCompleted {
+			t.Fatalf("res=%+v state=%+v", out.res, rt.State())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Push 未唤醒宽限期中的引擎")
+	}
+	if n := countKind(store.messages, continueMessageKind); n != 0 {
+		t.Fatalf("用户已介入，不应追加「继续」：%+v", store.messages)
+	}
+	if len(llm.reqs) != 3 {
+		t.Fatalf("StepRequest 次数=%d want 3（主帧 / 插入帧 / 主帧续跑）", len(llm.reqs))
+	}
+}
+
+// TestEngineAutoContinueSingleGraceTimer：无输入时宽限期到点只靠一个 timer（AutoContinueDelay），
+// 不再创建任何 PollInterval 间隔定时器。
+func TestEngineAutoContinueSingleGraceTimer(t *testing.T) {
+	const delay = 10 * time.Millisecond
+	const poll = 50 * time.Millisecond
+	llm := &fakeLLM{scripts: [][]StepEvent{
+		{{Type: StepEventDelta, Text: "part1"}, done("length")},
+		{{Type: StepEventDelta, Text: "done"}, done("stop")},
+	}}
+	store := &fakeTurnStore{}
+	rt := newEngine(t, llm, &fakeTools{}, &fakeSink{}, store, RuntimeConfig{
+		AutoContinue: true, AutoContinueDelay: delay, PollInterval: poll,
+	})
+	rt.deps.Inbox = &fakeInbox{}
+	clock := newRecordingClock(delay)
+	rt.deps.Clock = clock
+
+	res, err := rt.RunTurn(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.FinalText != "part1done" || rt.State().Status != TurnStatusCompleted {
+		t.Fatalf("res=%+v state=%+v", res, rt.State())
+	}
+	got := clock.durations()
+	if len(got) != 1 || got[0] != delay {
+		t.Fatalf("After 调用=%v want 仅 [%s]（无轮询间隔）", got, delay)
+	}
+	if n := countKind(store.messages, continueMessageKind); n != 1 {
+		t.Fatalf("宽限期到点应追加一次「继续」：%+v", store.messages)
+	}
+}
 func TestEngineInterruptedWithPartialText(t *testing.T) {
 	streamErr := errors.New("stream broken")
 

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,7 +60,8 @@ func TestPreHookZeroOverheadWhenUnregistered(t *testing.T) {
 	}
 }
 
-// TestPreHookSuccessAllowsCall：钩子成功（不写回 error）→ 工具正常执行。
+// TestPreHookSuccessAllowsCall：钩子成功（不写回 error）→ 工具正常执行；2026-11-06 起
+// doCall **立即返回 pending**（钩子 + 工具都在后台），终态经 mcp-tasks-report 交付。
 func TestPreHookSuccessAllowsCall(t *testing.T) {
 	bus, g := newTestGW(t, 2*time.Second)
 	p := newFakeProvider("ext", OriginUser)
@@ -75,23 +77,34 @@ func TestPreHookSuccessAllowsCall(t *testing.T) {
 		t.Fatalf("subscribe: %v", err)
 	}
 	t.Cleanup(func() { _ = sub() })
+	reportCh := make(chan map[string]any, 4)
+	bus.on(eventTaskReport, func(m map[string]any) { reportCh <- m })
 
-	out := gwCallAsync(bus, "tools/call", map[string]any{"name": "ext_slow", "arguments": map[string]any{}})
+	res := gwCall(t, bus, "tools/call", map[string]any{
+		"name": "ext_slow", "instance_id": "ins-ph", "tool_call_id": "call-ph",
+	})
+	taskID := gwPendingTaskID(t, res) // 钩子调用 = 后台任务（pending 立即返回）
 	select {
 	case <-p.started:
 	case <-time.After(3 * time.Second):
-		t.Fatal("工具未启动")
+		t.Fatal("钩子成功后工具未启动")
 	}
 	close(p.release)
-	if o := <-out; o.err != nil {
-		t.Fatalf("钩子成功后 tools/call 应成功: %v", o.err)
+	select {
+	case r := <-reportCh:
+		if r["task_id"] != taskID || r["state"] != "done" || r["result_summary"] != "done:slow" {
+			t.Fatalf("钩子成功后 report = %v", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("钩子成功后终态未回报")
 	}
 	if n := hookCalls.Load(); n != 1 {
 		t.Fatalf("钩子应被调用一次，got %d", n)
 	}
 }
 
-// TestPreHookFailureRejectsCall：钩子失败（返回 error）→ 工具调用被拒（工具不执行）。
+// TestPreHookFailureRejectsCall：钩子失败（返回 error）→ 工具不执行；doCall 立即返回 pending，
+// 失败经 mcp-tasks-report{state:error, result_summary} 交付（真实失败，正常上报）。
 func TestPreHookFailureRejectsCall(t *testing.T) {
 	bus, g := newTestGW(t, 2*time.Second)
 	p := newFakeProvider("ext", OriginUser)
@@ -105,9 +118,23 @@ func TestPreHookFailureRejectsCall(t *testing.T) {
 		t.Fatalf("subscribe: %v", err)
 	}
 	t.Cleanup(func() { _ = sub() })
+	reportCh := make(chan map[string]any, 4)
+	bus.on(eventTaskReport, func(m map[string]any) { reportCh <- m })
 
-	if err := gwCallErr(bus, "tools/call", map[string]any{"name": "ext_slow", "arguments": map[string]any{}}); err == nil {
-		t.Fatal("钩子失败时应拒绝工具调用")
+	res := gwCall(t, bus, "tools/call", map[string]any{
+		"name": "ext_slow", "instance_id": "ins-b", "tool_call_id": "call-b",
+	})
+	taskID := gwPendingTaskID(t, res)
+	select {
+	case r := <-reportCh:
+		if r["task_id"] != taskID || r["state"] != "error" {
+			t.Fatalf("钩子失败应回报 state=error: %v", r)
+		}
+		if s, _ := r["result_summary"].(string); !strings.Contains(s, "pre-hook") {
+			t.Fatalf("钩子失败 result_summary 应说明钩子拒绝: %v", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("钩子失败未回报终态")
 	}
 	if n := p.callCount("ext_slow"); n != 0 {
 		t.Fatalf("被拒的工具不得执行，calls=%d", n)
@@ -116,7 +143,7 @@ func TestPreHookFailureRejectsCall(t *testing.T) {
 
 // TestPreHookTimeoutIndependentOfCallTimeout：前置钩子使用独立的 `PreHookTimeout`，
 // **不受 `CallTimeout` 约束**（2026-10-31）：CallTimeout=100ms、PreHookTimeout=1s，
-// 钩子耗时 400ms（尊重 ctx）→ 工具照常执行。
+// 钩子耗时 400ms（尊重 ctx）→ 工具照常执行并回报 done。
 func TestPreHookTimeoutIndependentOfCallTimeout(t *testing.T) {
 	bus, g := newTestGW(t, 100*time.Millisecond)
 	g.params.PreHookTimeout = time.Second
@@ -136,21 +163,31 @@ func TestPreHookTimeoutIndependentOfCallTimeout(t *testing.T) {
 		t.Fatalf("subscribe: %v", err)
 	}
 	t.Cleanup(func() { _ = sub() })
+	reportCh := make(chan map[string]any, 4)
+	bus.on(eventTaskReport, func(m map[string]any) { reportCh <- m })
 
-	out := gwCallAsync(bus, "tools/call", map[string]any{"name": "ext_slow", "arguments": map[string]any{}})
+	res := gwCall(t, bus, "tools/call", map[string]any{
+		"name": "ext_slow", "instance_id": "ins-slow", "tool_call_id": "call-slow",
+	})
+	taskID := gwPendingTaskID(t, res)
 	select {
 	case <-p.started:
 	case <-time.After(5 * time.Second):
 		t.Fatal("钩子未受 CallTimeout 约束时应正常放行并启动工具")
 	}
 	close(p.release)
-	if o := <-out; o.err != nil {
-		t.Fatalf("钩子在 PreHookTimeout 内完成，tools/call 应成功: %v", o.err)
+	select {
+	case r := <-reportCh:
+		if r["task_id"] != taskID || r["state"] != "done" {
+			t.Fatalf("钩子在 PreHookTimeout 内完成 → report = %v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("钩子放行后终态未回报")
 	}
 }
 
-// TestPreHookTimeoutRejectsCall：超过 `PreHookTimeout` → 拒绝工具调用（fail-closed），
-// 且拒绝时点跟随 PreHookTimeout（不是 CallTimeout）。
+// TestPreHookTimeoutRejectsCall：超过 `PreHookTimeout` → 工具不执行，失败经 report 交付；
+// 拒绝时点跟随 PreHookTimeout（不是 CallTimeout）。
 func TestPreHookTimeoutRejectsCall(t *testing.T) {
 	bus, g := newTestGW(t, 3*time.Second)
 	g.params.PreHookTimeout = 150 * time.Millisecond
@@ -170,10 +207,24 @@ func TestPreHookTimeoutRejectsCall(t *testing.T) {
 		t.Fatalf("subscribe: %v", err)
 	}
 	t.Cleanup(func() { _ = sub() })
+	reportCh := make(chan map[string]any, 4)
+	bus.on(eventTaskReport, func(m map[string]any) { reportCh <- m })
 
 	start := time.Now()
-	if err := gwCallErr(bus, "tools/call", map[string]any{"name": "ext_slow", "arguments": map[string]any{}}); err == nil {
-		t.Fatal("超过 PreHookTimeout 时应拒绝工具调用")
+	res := gwCall(t, bus, "tools/call", map[string]any{
+		"name": "ext_slow", "instance_id": "ins-to", "tool_call_id": "call-to",
+	})
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("有 prehook 时 doCall 应立即返回 pending，实际耗时 %v", time.Since(start))
+	}
+	taskID := gwPendingTaskID(t, res)
+	select {
+	case r := <-reportCh:
+		if r["task_id"] != taskID || r["state"] != "error" {
+			t.Fatalf("超过 PreHookTimeout 应回报 error: %v", r)
+		}
+	case <-time.After(900 * time.Millisecond):
+		t.Fatal("超过 PreHookTimeout 未回报失败")
 	}
 	if d := time.Since(start); d > 900*time.Millisecond {
 		t.Fatalf("拒绝时点应跟随 PreHookTimeout（150ms），实际耗时 %v", d)
@@ -203,16 +254,26 @@ func TestPreHookPayloadCarriesTouchFiles(t *testing.T) {
 		t.Fatalf("subscribe: %v", err)
 	}
 	t.Cleanup(func() { _ = sub() })
+	reportCh := make(chan map[string]any, 4)
+	bus.on(eventTaskReport, func(m map[string]any) { reportCh <- m })
 
-	out := gwCallAsync(bus, "tools/call", map[string]any{"name": "ext_slow", "arguments": map[string]any{}})
+	res := gwCall(t, bus, "tools/call", map[string]any{
+		"name": "ext_slow", "instance_id": "ins-touch", "tool_call_id": "call-touch",
+	})
+	taskID := gwPendingTaskID(t, res)
 	select {
 	case <-p.started:
 	case <-time.After(3 * time.Second):
 		t.Fatal("工具未启动")
 	}
 	close(p.release)
-	if o := <-out; o.err != nil {
-		t.Fatalf("tools/call: %v", o.err)
+	select {
+	case r := <-reportCh:
+		if r["task_id"] != taskID || r["state"] != "done" {
+			t.Fatalf("钩子载荷用例终态 report = %v", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("终态未回报")
 	}
 	m, _ := got.Load().(map[string]any)
 	if m == nil {

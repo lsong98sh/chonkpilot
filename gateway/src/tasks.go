@@ -43,19 +43,20 @@ type ExecTask struct {
 	cancel      context.CancelFunc
 
 	// 任务化同步裁决内部状态（不序列化到任何消息）：
-	asyncReport bool          // 终态是否经 onDone 回报 mcp-tasks-report（always 恒 true；任务化解绑后 true）
+	asyncReport bool          // 终态是否经 onDone 回报 mcp-tasks-report（always / 转异步 / awaiting 恒 true）
+	reported    bool          // 终态是否已回报（cancel 与执行 goroutine 竞态时保证**恰好一次**）
 	detached    bool          // 是否已解绑转后台
 	allowDetach bool          // 是否允许 detach（manual/auto；never = false → options 无 detach）
 	allowWait   bool          // 是否允许 wait（never；manual = false → options 无 wait）
-	doneCh      chan struct{} // 终态信号（任务化同步等待据此醒来）
+	doneCh      chan struct{} // 终态信号（无上限同步等待据此醒来）
 	detachCh    chan struct{} // 解绑信号（tools/background 或 auto 阈值）
-	waitCh      chan struct{} // 等待完成信号（mcp-tools-wait：撤销超时、继续等）
 	doneOnce    sync.Once
-	waitOnce    sync.Once
 
 	// 「超时待用户裁决」态（manual/never 到超时点进入；I-57：供前端裁决条恢复；
 	// 2026-09-18 起控制面方法面已移除 → 状态查询以任务层为准）。
-	// 裁决（wait/detach/cancel）或任务终态后清空。
+	// 2026-11-06 起 doCall 到点**立即返回 awaiting**（不再阻塞等裁决），本标记仅作状态与
+	// 「tools/wait 仅可撤销待裁决态」的判定；裁决（wait/detach/cancel）或任务终态后清空。
+	awaiting         bool
 	awaitingTimeoutS float64
 	awaitingOptions  []string
 }
@@ -115,15 +116,13 @@ type ExecSink interface {
 	DetachExec(instanceID, idOrCall string) (taskID string, err error)
 }
 
-// markDone 关闭终态信号（幂等；任务化同步等待据此醒来）。
+// markDone 关闭终态信号（幂等；无上限同步等待据此醒来）。
 func (t *ExecTask) markDone() { t.doneOnce.Do(func() { close(t.doneCh) }) }
-
-// markWait 关闭“等待完成”信号（幂等；撤销超时继续等待）。
-func (t *ExecTask) markWait() { t.waitOnce.Do(func() { close(t.waitCh) }) }
 
 // clearAwaiting 清除「超时待裁决」标记（须在 ep.mu 内调用）：裁决（wait/detach/cancel）或
 // 任务终态后调用。
 func clearAwaiting(t *ExecTask) {
+	t.awaiting = false
 	t.awaitingTimeoutS = 0
 	t.awaitingOptions = nil
 }
@@ -279,7 +278,7 @@ func (ep *execPool) start(ctx context.Context, spec taskSpec, run func(ctx conte
 }
 
 // spawn 创建执行并后台运行 run；asyncReport 决定终态是否经 onDone 回报
-// （always 恒 true；manual/never/auto 初始 false，detach 后置 true）。
+// （always 恒 true；manual/never/auto 初始 false；detach / enterAwaiting 后置 true）。
 // 上限 `max` 为**每 instance 上限**（缺口 2）：只统计本 instance 桶内的活跃（pending/running）执行。
 func (ep *execPool) spawn(ctx context.Context, spec taskSpec, run func(ctx context.Context) (*mcp.CallToolResult, error)) (*ExecTask, error) {
 	ep.mu.Lock()
@@ -305,7 +304,6 @@ func (ep *execPool) spawn(ctx context.Context, spec taskSpec, run func(ctx conte
 		asyncReport: spec.asyncReport, allowDetach: spec.allowDetach, allowWait: spec.allowWait,
 		doneCh:   make(chan struct{}),
 		detachCh: make(chan struct{}),
-		waitCh:   make(chan struct{}),
 	}
 	if bucket == nil {
 		bucket = map[string]*ExecTask{}
@@ -346,7 +344,10 @@ func (ep *execPool) spawn(ctx context.Context, spec taskSpec, run func(ctx conte
 		if reportError {
 			execEv = execStateOf(t, ExecPhaseError, nil)
 		}
-		report := t.asyncReport
+		report := t.asyncReport && !t.reported
+		if report {
+			t.reported = true
+		}
 		done := ep.onDone
 		t.markDone()
 		ep.mu.Unlock()
@@ -426,8 +427,11 @@ func (ep *execPool) autoDetach(t *ExecTask) error {
 	return nil
 }
 
-// wait 撤销超时、继续等待原调用返回并交付结果（mcp-tools-wait {tool_call_id|task_id}）。
-// 仅 allowWait（never）执行可等待；非终态才可等待。instance 归属：只在本 instance 桶内定位。
+// wait 确认「继续等待」（mcp-tools-wait：撤销超时、继续等原调用返回）。
+// 2026-11-06：doCall 到超时点已**立即返回 awaiting**，本方法不再唤醒任何阻塞的 doCall——
+// 只清 awaiting 标记并确保 asyncReport=true，最终结果仍经 mcp-tasks-report 交付一次。
+// 仅 **awaiting 态**的 never 执行可等待（manual 无 wait 选项；非待裁决态 → error，61 §5.1）。
+// instance 归属：只在本 instance 桶内定位。
 func (ep *execPool) wait(instance, idOrCall string) (string, error) {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
@@ -442,28 +446,40 @@ func (ep *execPool) wait(instance, idOrCall string) (string, error) {
 	if !t.allowWait {
 		return "", fmt.Errorf("task %s does not allow wait", t.ID)
 	}
-	clearAwaiting(t) // 用户已裁决（wait）：清除待裁决标记
-	t.markWait()
+	if !t.awaiting {
+		return "", fmt.Errorf("task %s is not awaiting a decision", t.ID)
+	}
+	clearAwaiting(t)     // 用户已裁决（wait）：清除待裁决标记
+	t.asyncReport = true // 终态仍由执行 goroutine 经 onDone 回报（唯一交付通道）
 	return t.ID, nil
 }
 
-// enterAwaiting 标记执行进入「超时待用户裁决」态（manual/never 到超时点；I-57）：
-// 记录 options（与 mcp-tools-timeout 事件一致，供前端裁决条恢复）。
-// 仅非终态才置位（竞态下执行可能已在超时瞬间完成）；裁决（wait/detach）或终态清除。
-// instance 归属：只在本 instance 桶内定位。
-func (ep *execPool) enterAwaiting(instance, id string, timeoutSec float64, options []string) {
+// enterAwaitingDecision 在超时点做一次**原子复核**并进入待裁决态（2026-11-06）：
+// 顺序必须是「终态 > 已解绑 > awaiting」——同一时刻完成/解绑/到点竞态下：
+//   - 已终态 → "terminal"（调用方交付真实结果，成功优先；不覆盖终态）；
+//   - 已解绑 → "detached"（调用方返回 pending，不重复上报 detached）；
+//   - 否则置 awaiting + **asyncReport=true**（否则执行 goroutine 不回报，结果会丢）→ "awaiting"。
+//
+// 复核与置位在同一临界区内完成；doneCh 关闭前必先写入终态（markDone 在锁内终态之后），
+// 故按 State 判定不会漏掉已关闭的 doneCh。须在 ep.mu 内完成全部字段读写（调用后锁外发事件）。
+func (ep *execPool) enterAwaitingDecision(t *ExecTask, timeoutSec float64, options []string) string {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
-	t, ok := ep.taskOf(instance, id)
-	if !ok {
-		return
+	if t == nil {
+		return "terminal"
 	}
 	switch t.State {
 	case "done", "error", "cancelled":
-		return
+		return "terminal"
 	}
+	if t.detached {
+		return "detached"
+	}
+	t.awaiting = true
 	t.awaitingTimeoutS = timeoutSec
 	t.awaitingOptions = append([]string(nil), options...)
+	t.asyncReport = true
+	return "awaiting"
 }
 
 // manualResult 取执行终态结果快照（锁内构建）——任务化同步调用交付用；不持锁读会与执行
@@ -490,11 +506,12 @@ func (ep *execPool) statusMap(instance, id string) (map[string]any, bool) {
 // 置 cancelled 终态 + 取消执行 ctx；随后（锁外）触发 onCancel 钩子作废/重建归属 provider
 // （kill stdio 子进程 + respawn），使取消真实打断在飞调用。
 //
-// 终态回报（幂等分治）：detached 执行由执行 goroutine 终态经 onDone 回报（asyncReport=true）；
-// **非 detached 执行**（manual/never 在飞、asyncReport=false）的执行 goroutine 不回报——原
-// 同步调用方可能已离开（turn 结束/进程重启），故此处补发一次 mcp-tasks-report{state:cancelled}
-// （携带 tool_call_id 供 server 定位未登记 gwTaskID 的节点）。两路径互斥（以 asyncReport 分流），
-// 不会重复回报。
+// 终态回报（**恰好一次**）：取消路径在此立即回报 mcp-tasks-report{state:cancelled}
+// （携带 tool_call_id 供 server 定位未登记 gwTaskID 的节点）——包括已 detached / awaiting 的
+// 执行，避免执行体不响应取消时终态迟迟不到（2026-11-06：awaiting 置 asyncReport=true，
+// 若仍只等执行 goroutine，取消回报可能被不消费 ctx 的执行体拖到看门狗超时）。
+// 执行 goroutine 随后按 `reported` 标志跳过重复回报（先完成者胜：执行 goroutine 先拿到锁且
+// 已终态 → 本方法直接拒绝，真实结果优先）。
 // instance 归属：只在本 instance 桶内定位（跨实例不可见）。
 func (ep *execPool) cancel(instance, id string) error {
 	ep.mu.Lock()
@@ -513,14 +530,17 @@ func (ep *execPool) cancel(instance, id string) error {
 	}
 	t.State = "cancelled"
 	if t.Error == "" {
-		t.Error = "cancelled" // 终态摘要（未 detach 回报的 result_summary 取此值）
+		t.Error = "cancelled" // 终态摘要（result_summary 取此值）
 	}
 	t.DoneAt = time.Now()
 	clearAwaiting(t)           // 用户已裁决（cancel）：清除待裁决标记
 	ep.pruneTerminal(instance) // 取消终态回收：有界保留终态，桶满则删 instance 键
-	// 终态 cancelled **不经执行态上报通道**（取消路径的终态回报见上：detached 由执行 goroutine 经
-	// onDone 回报，非 detached 由此处补发 mcp-tasks-report）→ 层由既有回报推进为 cancelled。
-	report := !t.asyncReport
+	// 终态 cancelled **不经执行态上报通道**（层由 mcp-tasks-report 推进为 cancelled）。
+	// 取消由本路径立即回报；执行 goroutine 终态时按 reported 跳过（恰好一次）。
+	report := !t.reported
+	if report {
+		t.reported = true
+	}
 	done := ep.onDone
 	t.markDone()
 	onCancel := ep.onCancel

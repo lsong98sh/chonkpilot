@@ -33,9 +33,6 @@ const defaultMaxSteps = 32
 // maxInsertDepth 是插入帧深上限（与生产 turn.go 同值；与 MaxSteps 独立双保护）。
 const maxInsertDepth = 5
 
-// defaultPollInterval 是等待异步回执期间的 Inbox 轮询间隔缺省值（PollInterval<=0）。
-const defaultPollInterval = 50 * time.Millisecond
-
 // defaultAutoContinueDelay 是自动续写宽限期缺省值（AutoContinueDelay<=0；
 // 与生产 usr `autoContinueDelaySec` 默认 600s 同值）。
 const defaultAutoContinueDelay = 600 * time.Second
@@ -63,7 +60,8 @@ type RuntimeConfig struct {
 	// （生产同形：assistant.tool_calls 之后必须紧跟 tool 行，插话帧的请求才合法）。
 	// 空 = 不插占位（旧行为：消息列表在回执到达后直接追加一条 tool）。
 	PendingPlaceholder string
-	// PollInterval 是等待期间的 Inbox 轮询间隔（<=0 → 50ms；异步回执与续写宽限期共用）。
+	// PollInterval 仅为兼容保留：引擎的轮内等待已改为事件驱动（InboxWaiter.Wait），
+	// 主路径不再读取本字段，也不存在任何按间隔重试。
 	PollInterval time.Duration
 	// AutoContinue 是 RETRY-2 语义级续写开关：false（零值）= 关闭（旧行为）——
 	// 断流 → failed、length → completed，且不发 session_interrupted。
@@ -692,18 +690,16 @@ func (rt *Runtime) canAwaitPending() bool {
 //   - 宽限期到期且无输入 → 追加一条 user 续写消息（落库 + 内存 + `continue` 事件日志）；
 //   - ctx 取消 → 整轮 canceled（用未取消的 ctx 收尾，保证终态可落库）。
 //
+// 等待 = 单个宽限期 timer + `InboxWaiter.Wait`（事件驱动）；不再按 PollInterval 轮询。
+//
 // 返回 terminal=true 表示整轮已终结（res 有效）；否则调用方回到本帧循环跑下一次 step。
 func (rt *Runtime) awaitAutoContinue(ctx context.Context, o runOpts, depth int, fr *frameRun) (TurnResult, bool, error) {
-	interval := rt.deps.Config.PollInterval
-	if interval <= 0 {
-		interval = defaultPollInterval
-	}
 	timer := rt.deps.Clock.After(rt.deps.Config.AutoContinueDelay)
-	tick := rt.deps.Clock.After(interval)
 
 	for {
 		if item, ok := rt.pollInboxRaw(ctx, o); ok {
-			if item.Type == InboxTypeInsert {
+			switch item.Type {
+			case InboxTypeInsert:
 				if !rt.consumeInsertBatch(ctx, o, fr, item) {
 					continue // 空内容 / 帧深超限 / 落库失败 → 未消费，继续等宽限期
 				}
@@ -717,26 +713,66 @@ func (rt *Runtime) awaitAutoContinue(ctx context.Context, o runOpts, depth int, 
 				if terminal {
 					return res, true, nil
 				}
-			} else if item.Type == InboxTypeToolResult {
+			case InboxTypeToolResult:
 				rt.deps.Logger.Debug("chat: inbox input during auto-continue grace; no pending call",
 					slog.String("turn_id", o.turnID), slog.String("inbox_id", item.ID))
 			}
 			return TurnResult{}, false, nil // 用户 / 宿主已介入 → 取消自动续写
 		}
 
+		// 宽限期到点优先（不放宽为“恰好同时到达时随机”）。
 		select {
-		case <-ctx.Done():
-			res, err := rt.finish(context.WithoutCancel(ctx), o, TurnStatusCanceled, "canceled",
-				fr.final.String(), fr.messages, fr.records, fr.usage)
-			return res, true, err
 		case <-timer:
 			if err := rt.appendContinueMessage(ctx, o, fr); err != nil {
 				return TurnResult{}, false, err
 			}
 			return TurnResult{}, false, nil
-		case <-tick:
-			tick = rt.deps.Clock.After(interval)
+		default:
 		}
+
+		var item InboxItem
+		var ok, timedOut bool
+		if rt.canReadTurnInput(o) {
+			item, ok, timedOut = rt.waitInboxItem(ctx, o.turnID, timer)
+		} else {
+			// skipInbox / 非持久轮次：本帧不取中途输入，只等宽限期 / 取消。
+			select {
+			case <-timer:
+				timedOut = true
+			case <-ctx.Done():
+			}
+		}
+		if timedOut {
+			if err := rt.appendContinueMessage(ctx, o, fr); err != nil {
+				return TurnResult{}, false, err
+			}
+			return TurnResult{}, false, nil
+		}
+		if !ok {
+			res, err := rt.finish(context.WithoutCancel(ctx), o, TurnStatusCanceled, "canceled",
+				fr.final.String(), fr.messages, fr.records, fr.usage)
+			return res, true, err
+		}
+		// 等待期取到的输入按上面的既有语义处理（插入项可能因空内容/帧深未消费 → 继续等）。
+		switch item.Type {
+		case InboxTypeInsert:
+			if !rt.consumeInsertBatch(ctx, o, fr, item) {
+				continue
+			}
+			inner := o
+			inner.skipInbox = true
+			res, terminal, err := rt.runFrame(ctx, inner, depth+1, item.ID, fr)
+			if err != nil {
+				return TurnResult{}, false, err
+			}
+			if terminal {
+				return res, true, nil
+			}
+		case InboxTypeToolResult:
+			rt.deps.Logger.Debug("chat: inbox input during auto-continue grace; no pending call",
+				slog.String("turn_id", o.turnID), slog.String("inbox_id", item.ID))
+		}
+		return TurnResult{}, false, nil
 	}
 }
 
@@ -770,6 +806,7 @@ type pendingOutcome struct {
 //   - 超时 → 失败占位结果（不终结整轮）；
 //   - ctx 取消 → 整轮 canceled。
 //
+// 等待 = 单个 PendingWait timer + `InboxWaiter.Wait`（事件驱动）；不再按 PollInterval 轮询。
 // 等待期间**不重复 Dispatch** 同一调用（Dispatch 已在工具循环内完成一次）。
 func (rt *Runtime) awaitPendingResult(ctx context.Context, o runOpts, depth int, fr *frameRun, call ToolCall) (pendingOutcome, error) {
 	// 同一 step 的多个异步调用按顺序等待：后发先至的回执已在上一次等待里暂存 → 直接取用。
@@ -777,12 +814,7 @@ func (rt *Runtime) awaitPendingResult(ctx context.Context, o runOpts, depth int,
 		return pendingOutcome{Result: res}, nil
 	}
 	wait := rt.deps.Config.PendingWait
-	interval := rt.deps.Config.PollInterval
-	if interval <= 0 {
-		interval = defaultPollInterval
-	}
 	timeout := rt.deps.Clock.After(wait)
-	tick := rt.deps.Clock.After(interval)
 
 	timeoutOutcome := func() pendingOutcome {
 		rt.deps.Logger.Warn("chat: tool result timeout; resume with failed placeholder",
@@ -793,62 +825,168 @@ func (rt *Runtime) awaitPendingResult(ctx context.Context, o runOpts, depth int,
 			IsError: true,
 		}}
 	}
+	canceled := func() (pendingOutcome, error) {
+		// 取消语义：整轮收敛到 canceled（用未取消的 ctx 收尾，保证终态可落库）。
+		res, err := rt.finish(context.WithoutCancel(ctx), o, TurnStatusCanceled, "canceled",
+			fr.final.String(), fr.messages, fr.records, fr.usage)
+		return pendingOutcome{Terminal: true, Res: res}, err
+	}
 
 	for {
 		if item, ok := rt.pollForResult(ctx, o); ok {
-			switch item.Type {
-			case InboxTypeToolResult:
-				if item.Result == nil {
-					break // 无回执载荷 → 忽略
-				}
-				res := *item.Result
-				if res.CallID == "" {
-					res.CallID = call.ID
-				}
-				if res.CallID != call.ID {
-					// 只接受匹配当前待回填调用的回执；其余（同 step 的另一个异步调用）**暂存**
-					// 到 heldResults，等轮到它等待时取用（不丢弃、不重复 Dispatch）。
-					rt.deps.Logger.Debug("chat: hold mismatched tool_result",
-						slog.String("inbox_id", item.ID), slog.String("call_id", res.CallID))
-					rt.heldResults = append(rt.heldResults, res)
-					break
-				}
-				return pendingOutcome{Result: res}, nil
-			case InboxTypeInsert:
-				if rt.consumeInsertBatch(ctx, o, fr, item) {
-					// 插话不打断等待：先跑完插入帧再继续等原回执。该帧不再轮询 inbox
-					// （否则会抢走本循环待消费的回执）。
-					inner := o
-					inner.skipInbox = true
-					res, terminal, err := rt.runFrame(ctx, inner, depth+1, item.ID, fr)
-					if err != nil {
-						return pendingOutcome{}, err
-					}
-					if terminal {
-						return pendingOutcome{Terminal: true, Res: res}, nil
-					}
-				}
+			out, done, err := rt.handlePendingItem(ctx, o, depth, fr, call, item)
+			if err != nil {
+				return pendingOutcome{}, err
 			}
-			// 刚处理过一条输入 → 立即再取一次（不做间隔等待）。
+			if done {
+				return out, nil
+			}
 			continue
 		}
 
-		// 超时优先于间隔轮询（两个 channel 同时就绪时不随机选择）。
+		// 超时优先于阻塞等待（与既有语义一致：不随机选择）。
 		select {
 		case <-timeout:
 			return timeoutOutcome(), nil
 		default:
 		}
-		select {
-		case <-ctx.Done():
-			// 取消语义：整轮收敛到 canceled（用未取消的 ctx 收尾，保证终态可落库）。
-			res, err := rt.finish(context.WithoutCancel(ctx), o, TurnStatusCanceled, "canceled",
-				fr.final.String(), fr.messages, fr.records, fr.usage)
-			return pendingOutcome{Terminal: true, Res: res}, err
-		case <-timeout:
+
+		var item InboxItem
+		var ok, timedOut bool
+		if rt.canReadInbox(o) {
+			item, ok, timedOut = rt.waitInboxItem(ctx, o.turnID, timeout)
+		} else {
+			// 非持久轮次 / 无 Inbox：本帧不取中途输入，只等超时 / 取消。
+			select {
+			case <-timeout:
+				timedOut = true
+			case <-ctx.Done():
+			}
+		}
+		if timedOut {
 			return timeoutOutcome(), nil
-		case <-tick:
-			tick = rt.deps.Clock.After(interval)
+		}
+		if !ok {
+			return canceled()
+		}
+		// 嵌套帧（skipInbox）等待自身回执期间取到的插话 → 暂存交回外层消费，继续等本帧回执。
+		if o.skipInbox && item.Type == InboxTypeInsert {
+			rt.heldInserts = append(rt.heldInserts, item)
+			continue
+		}
+		out, done, err := rt.handlePendingItem(ctx, o, depth, fr, call, item)
+		if err != nil {
+			return pendingOutcome{}, err
+		}
+		if done {
+			return out, nil
+		}
+	}
+}
+
+// handlePendingItem 处理一条等待期输入；done=true 表示本次等待已有结局（返回 out）。
+func (rt *Runtime) handlePendingItem(ctx context.Context, o runOpts, depth int, fr *frameRun, call ToolCall, item InboxItem) (pendingOutcome, bool, error) {
+	switch item.Type {
+	case InboxTypeToolResult:
+		if item.Result == nil {
+			return pendingOutcome{}, false, nil
+		}
+		res := *item.Result
+		if res.CallID == "" {
+			res.CallID = call.ID
+		}
+		if res.CallID != call.ID {
+			// 只接受匹配当前待回填调用的回执；其余（同 step 的另一个异步调用）**暂存**
+			// 到 heldResults，等轮到它等待时取用（不丢弃、不重复 Dispatch）。
+			rt.deps.Logger.Debug("chat: hold mismatched tool_result",
+				slog.String("inbox_id", item.ID), slog.String("call_id", res.CallID))
+			rt.heldResults = append(rt.heldResults, res)
+			return pendingOutcome{}, false, nil
+		}
+		return pendingOutcome{Result: res}, true, nil
+	case InboxTypeInsert:
+		if rt.consumeInsertBatch(ctx, o, fr, item) {
+			// 插话不打断等待：先跑完插入帧再继续等原回执。该帧不再轮询 inbox
+			// （否则会抢走本循环待消费的回执）。
+			inner := o
+			inner.skipInbox = true
+			res, terminal, err := rt.runFrame(ctx, inner, depth+1, item.ID, fr)
+			if err != nil {
+				return pendingOutcome{}, false, err
+			}
+			if terminal {
+				return pendingOutcome{Terminal: true, Res: res}, true, nil
+			}
+		}
+	}
+	return pendingOutcome{}, false, nil
+}
+
+// canReadInbox 报告本帧是否可从 Inbox 取件（与 pollForResult 同判据）：
+// 嵌套帧（skipInbox）仍须取**自身工具回执**，只是把途中的插话暂存交回外层。
+func (rt *Runtime) canReadInbox(o runOpts) bool {
+	return o.persist && rt.deps.Inbox != nil
+}
+
+// canReadTurnInput 报告本帧是否可消费**中途插话**（与 pollInboxRaw 同判据）：
+// skipInbox 帧不消费插话（交回外层），也不为其阻塞等待。
+func (rt *Runtime) canReadTurnInput(o runOpts) bool {
+	return !o.skipInbox && rt.canReadInbox(o)
+}
+
+// inboxWaitResult 是 Wait 的一次返回值（缓冲 channel 转发，避免超时后 goroutine 泄漏）。
+type inboxWaitResult struct {
+	item InboxItem
+	ok   bool
+	err  error
+}
+
+// waitInboxItem 阻塞等待一条中途输入（事件驱动）：
+//   - timer 到点 → timedOut=true；
+//   - ctx 结束 → ok=false（调用方按取消收尾）；
+//   - 输入到达 → (item, true, false)。
+//
+// `InboxWaiter` 未实现时退回「只等 timer / ctx」：不轮询，也不丢已有队列项（调用方已先 Poll）。
+func (rt *Runtime) waitInboxItem(ctx context.Context, turnID string, timer <-chan time.Time) (InboxItem, bool, bool) {
+	w, hasWait := rt.deps.Inbox.(InboxWaiter)
+	if !hasWait {
+		select {
+		case <-timer:
+			return InboxItem{}, false, true
+		case <-ctx.Done():
+			return InboxItem{}, false, false
+		}
+	}
+	// 派生 ctx：timer / 取消先到时唤醒 Wait 并让其退出（结果写回缓冲 channel 后 goroutine 结束）。
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch := make(chan inboxWaitResult, 1)
+	go func() {
+		item, ok, err := w.Wait(waitCtx)
+		ch <- inboxWaitResult{item: item, ok: ok, err: err}
+	}()
+	select {
+	case <-timer:
+		return InboxItem{}, false, true
+	case <-ctx.Done():
+		return InboxItem{}, false, false
+	case r := <-ch:
+		if r.err == nil && r.ok {
+			return r.item, true, false
+		}
+		if ctx.Err() != nil {
+			return InboxItem{}, false, false
+		}
+		if r.err != nil {
+			rt.deps.Logger.Warn("chat: inbox wait failed; fall back to timeout",
+				slog.String("turn_id", turnID), slog.String("err", r.err.Error()))
+		}
+		// 非 ctx 的失败 / 空返回：不再重试（避免忙循环），只等 timer / 取消。
+		select {
+		case <-timer:
+			return InboxItem{}, false, true
+		case <-ctx.Done():
+			return InboxItem{}, false, false
 		}
 	}
 }

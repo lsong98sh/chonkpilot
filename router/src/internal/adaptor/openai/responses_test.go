@@ -378,3 +378,139 @@ func TestResponsesHTTPErrorClassification(t *testing.T) {
 		t.Fatalf("err=%+v want rate_limit/429/2s", err)
 	}
 }
+
+// TestResponsesHTTPStatusClassificationMatrix：非 2xx → 状态码分类矩阵（三协议同口径）：
+// 400/404 → protocol；403 → auth；429 → rate_limit（可重试，Retry-After 落地）；
+// 5xx → server（可重试）；非 JSON 错误体原样入信息串且分类不依赖 JSON。
+func TestResponsesHTTPStatusClassificationMatrix(t *testing.T) {
+	cases := []struct {
+		name           string
+		status         int
+		body           string
+		retryAfter     string
+		wantKind       canon.ErrorKind
+		wantRetryable  bool
+		wantRetryAfter time.Duration
+		wantMessage    string
+	}{
+		{"400 → protocol", 400, `{"error":{"message":"bad request"}}`, "", canon.ErrorProtocol, false, 0, "llm http 400: bad request"},
+		{"403 → auth", 403, `{"error":{"message":"forbidden"}}`, "", canon.ErrorAuth, false, 0, "llm http 403: forbidden"},
+		{"404 → protocol", 404, `{"error":{"message":"not found"}}`, "", canon.ErrorProtocol, false, 0, "llm http 404: not found"},
+		{"429 → rate_limit + Retry-After", 429, `{"error":{"message":"slow down"}}`, "7", canon.ErrorRateLimit, true, 7 * time.Second, "llm http 429: slow down"},
+		{"500 → server", 500, `{"error":{"message":"internal"}}`, "", canon.ErrorServer, true, 0, "llm http 500: internal"},
+		{"503 → server", 503, `{"error":{"message":"unavailable"}}`, "", canon.ErrorServer, true, 0, "llm http 503: unavailable"},
+		{"非 JSON 错误体 → server", 502, "<html>502 Bad Gateway</html>", "", canon.ErrorServer, true, 0, "llm http 502: <html>502 Bad Gateway</html>"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var got recordedRequest
+			srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+				if c.retryAfter != "" {
+					w.Header().Set("Retry-After", c.retryAfter)
+				}
+				w.WriteHeader(c.status)
+				_, _ = io.WriteString(w, c.body)
+			})
+			evs, err := runResponsesStream(t, NewResponsesAdapter(Options{}), baseResponsesSpec(srv), userReq("q"))
+			e, ok := err.(*canon.Error)
+			if !ok {
+				t.Fatalf("err=%v want *canon.Error", err)
+			}
+			if e.Kind != c.wantKind || e.Retryable != c.wantRetryable || e.Status != c.status || e.RetryAfter != c.wantRetryAfter {
+				t.Fatalf("status=%d → %+v want {kind:%s retryable:%v status:%d retryAfter:%v}",
+					c.status, e, c.wantKind, c.wantRetryable, c.status, c.wantRetryAfter)
+			}
+			if e.Message != c.wantMessage {
+				t.Fatalf("status=%d 信息串=%q want %q", c.status, e.Message, c.wantMessage)
+			}
+			if len(evs) != 0 {
+				t.Fatalf("非 2xx 不应投事件：%v", eventTypes(evs))
+			}
+		})
+	}
+}
+
+// TestResponsesFailedServerCodes：`response.failed`（HTTP 200 + 流内失败）的
+// `server_error` / `internal_error` → server（可重试；无 HTTP 状态码 → Status 0），
+// 且不投 done（失败即终态错误）。
+func TestResponsesFailedServerCodes(t *testing.T) {
+	cases := []struct {
+		code string
+		msg  string
+	}{
+		{"server_error", "upstream broke"},
+		{"internal_error", "internal failure"},
+	}
+	for _, c := range cases {
+		t.Run(c.code, func(t *testing.T) {
+			var got recordedRequest
+			srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+				playChunks(t, w, sse(`{"type":"response.failed","response":{"error":{"code":"`+c.code+`","message":"`+c.msg+`"}}}`))
+			})
+			evs, err := runResponsesStream(t, NewResponsesAdapter(Options{}), baseResponsesSpec(srv), userReq("q"))
+			e, ok := err.(*canon.Error)
+			if !ok {
+				t.Fatalf("err=%v want *canon.Error", err)
+			}
+			if e.Kind != canon.ErrorServer || !e.Retryable || e.Status != 0 {
+				t.Fatalf("code=%q → %+v want {kind:server retryable:true status:0}", c.code, e)
+			}
+			if want := "responses 流失败: " + c.msg; e.Message != want {
+				t.Fatalf("code=%q 信息串=%q want %q", c.code, e.Message, want)
+			}
+			if len(evs) != 0 {
+				t.Fatalf("失败终态不应投事件：%v", eventTypes(evs))
+			}
+		})
+	}
+}
+
+// TestResponsesParallelFunctionCallItems：多 `function_call` item 并行（按 item_id 聚合，
+// index 由首次出现顺序派生）：参数分片交叉到达按 item_id 拼接；`function_call_arguments.done`
+// 与 `output_item.done` 的完整值收口；终态按 index 升序投完整 tool_call，ID = call_id。
+func TestResponsesParallelFunctionCallItems(t *testing.T) {
+	var got recordedRequest
+	srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+		playChunks(t, w,
+			sse(`{"type":"response.created","response":{"model":"ds-x"}}`),
+			// 首现顺序 item_a → item_b → item_c，派生 Index 0/1/2。
+			sse(`{"type":"response.output_item.added","item":{"type":"function_call","id":"item_a","call_id":"call_a","name":"core_file_read","arguments":""}}`),
+			sse(`{"type":"response.output_item.added","item":{"type":"function_call","id":"item_b","call_id":"call_b","name":"core_file_write","arguments":""}}`),
+			sse(`{"type":"response.output_item.added","item":{"type":"function_call","id":"item_c","call_id":"call_c","name":"core_file_stat","arguments":""}}`),
+			// 参数分片交叉到达（item_b → item_c → item_a → …）。
+			sse(`{"type":"response.function_call_arguments.delta","item_id":"item_b","delta":"{\"path\":"}`),
+			sse(`{"type":"response.function_call_arguments.delta","item_id":"item_c","delta":"{\"path\":"}`),
+			sse(`{"type":"response.function_call_arguments.delta","item_id":"item_a","delta":"{\"path\":"}`),
+			sse(`{"type":"response.function_call_arguments.delta","item_id":"item_b","delta":"\"b.txt\"}"}`),
+			sse(`{"type":"response.function_call_arguments.delta","item_id":"item_c","delta":"\"c.txt\"}"}`),
+			sse(`{"type":"response.function_call_arguments.delta","item_id":"item_a","delta":"\"a.txt\"}"}`),
+			// 完整值收口：item_a 走 arguments.done；item_b 走 output_item.done；item_c 只靠分片。
+			sse(`{"type":"response.function_call_arguments.done","item_id":"item_a","arguments":"{\"path\":\"a.txt\"}"}`),
+			sse(`{"type":"response.output_item.done","item":{"type":"function_call","id":"item_b","call_id":"call_b","name":"core_file_write","arguments":"{\"path\":\"b.txt\"}"}}`),
+			sse(`{"type":"response.completed","response":{"status":"completed"}}`),
+		)
+	})
+
+	evs, err := runResponsesStream(t, NewResponsesAdapter(Options{}), baseResponsesSpec(srv), userReq("q"))
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	want := []canon.EventType{canon.EvToolCall, canon.EvToolCall, canon.EvToolCall, canon.EvDone}
+	if !equalTypes(eventTypes(evs), want) {
+		t.Fatalf("事件序列=%v want %v", eventTypes(evs), want)
+	}
+	wantCalls := []canon.ToolCall{
+		{ID: "call_a", Name: "core_file_read", Arguments: `{"path":"a.txt"}`, Index: 0},
+		{ID: "call_b", Name: "core_file_write", Arguments: `{"path":"b.txt"}`, Index: 1},
+		{ID: "call_c", Name: "core_file_stat", Arguments: `{"path":"c.txt"}`, Index: 2},
+	}
+	for i, wantCall := range wantCalls {
+		gotCall := evs[i].ToolCallFull
+		if gotCall == nil || *gotCall != wantCall {
+			t.Fatalf("tool_call[%d]=%+v want %+v", i, gotCall, wantCall)
+		}
+	}
+	if evs[3].FinishReason != "tool_calls" {
+		t.Fatalf("done.FinishReason=%q want tool_calls", evs[3].FinishReason)
+	}
+}

@@ -663,6 +663,104 @@ func TestDegradeToolsUnsupported(t *testing.T) {
 	}
 }
 
+// TestHTTPStatusClassificationMatrix：非 2xx → 状态码分类矩阵（三协议同口径，期望见
+// `adaptor/errors_test.go` / spec §4.5「错误七类」）：
+// 400/404 → protocol；403 → auth；429 → rate_limit（可重试，Retry-After 落地）；
+// 5xx → server（可重试）；非 JSON 错误体原样入信息串且分类不依赖 JSON。
+func TestHTTPStatusClassificationMatrix(t *testing.T) {
+	cases := []struct {
+		name           string
+		status         int
+		body           string
+		retryAfter     string
+		wantKind       canon.ErrorKind
+		wantRetryable  bool
+		wantRetryAfter time.Duration
+		wantMessage    string
+	}{
+		{"400 → protocol", 400, `{"error":{"message":"bad request"}}`, "", canon.ErrorProtocol, false, 0, "llm http 400: bad request"},
+		{"403 → auth", 403, `{"error":{"message":"forbidden"}}`, "", canon.ErrorAuth, false, 0, "llm http 403: forbidden"},
+		{"404 → protocol", 404, `{"error":{"message":"not found"}}`, "", canon.ErrorProtocol, false, 0, "llm http 404: not found"},
+		{"429 → rate_limit + Retry-After", 429, `{"error":{"message":"slow down"}}`, "7", canon.ErrorRateLimit, true, 7 * time.Second, "llm http 429: slow down"},
+		{"500 → server", 500, `{"error":{"message":"internal"}}`, "", canon.ErrorServer, true, 0, "llm http 500: internal"},
+		{"503 → server", 503, `{"error":{"message":"unavailable"}}`, "", canon.ErrorServer, true, 0, "llm http 503: unavailable"},
+		{"非 JSON 错误体 → server", 502, "<html>502 Bad Gateway</html>", "", canon.ErrorServer, true, 0, "llm http 502: <html>502 Bad Gateway</html>"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var got recordedRequest
+			srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+				if c.retryAfter != "" {
+					w.Header().Set("Retry-After", c.retryAfter)
+				}
+				w.WriteHeader(c.status)
+				_, _ = io.WriteString(w, c.body)
+			})
+			evs, err := runStream(t, New(Options{}), baseSpec(srv), userReq("q"))
+			e, ok := err.(*canon.Error)
+			if !ok {
+				t.Fatalf("err=%v want *canon.Error", err)
+			}
+			if e.Kind != c.wantKind || e.Retryable != c.wantRetryable || e.Status != c.status || e.RetryAfter != c.wantRetryAfter {
+				t.Fatalf("status=%d → %+v want {kind:%s retryable:%v status:%d retryAfter:%v}",
+					c.status, e, c.wantKind, c.wantRetryable, c.status, c.wantRetryAfter)
+			}
+			if e.Message != c.wantMessage {
+				t.Fatalf("status=%d 信息串=%q want %q", c.status, e.Message, c.wantMessage)
+			}
+			if len(evs) != 0 {
+				t.Fatalf("非 2xx 不应投事件：%v", eventTypes(evs))
+			}
+		})
+	}
+}
+
+// TestStreamParallelToolCallFragments：多 `tool_calls` 并行分片（每片可带多条，交叉到达）——
+// 按 `index` 聚合、`arguments` 分片顺序拼接为完整 JSON；后续分片缺 `id`/`name` 不得冲掉首片值；
+// 终态按 index 升序投完整 `tool_call`（D-32），done 归一为 tool_calls。
+func TestStreamParallelToolCallFragments(t *testing.T) {
+	var got recordedRequest
+	srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		write := func(payload string) {
+			_, _ = io.WriteString(w, "data: "+payload+"\n\n")
+			flusher.Flush()
+		}
+		// 首片：三枚并行调用同片到达（id/name 只在此出现，arguments 空）。
+		write(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"core_file_read","arguments":""}},{"index":1,"id":"call_b","function":{"name":"core_file_write","arguments":""}},{"index":2,"id":"call_c","function":{"name":"core_file_stat","arguments":""}}]}}]}`)
+		// 参数分片：index 2 → 0 → 1 交叉到达（每片只带 arguments，无 id/name）。
+		write(`{"choices":[{"delta":{"tool_calls":[{"index":2,"function":{"arguments":"{\"path\":"}},{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}`)
+		write(`{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"path\":"}},{"index":2,"function":{"arguments":"\"c.txt\"}"}}]}}]}`)
+		// 收尾分片：index 1 / 0 的最后一段 + finish_reason。
+		write(`{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"b.txt\"}"}},{"index":0,"function":{"arguments":"\"a.txt\"}"}}]},"finish_reason":"tool_calls"}]}`)
+		write(`[DONE]`)
+	})
+
+	evs, err := runStream(t, New(Options{}), baseSpec(srv), userReq("q"))
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	want := []canon.EventType{canon.EvToolCall, canon.EvToolCall, canon.EvToolCall, canon.EvDone}
+	if !equalTypes(eventTypes(evs), want) {
+		t.Fatalf("事件序列=%v want %v", eventTypes(evs), want)
+	}
+	wantCalls := []canon.ToolCall{
+		{ID: "call_a", Name: "core_file_read", Arguments: `{"path":"a.txt"}`, Index: 0},
+		{ID: "call_b", Name: "core_file_write", Arguments: `{"path":"b.txt"}`, Index: 1},
+		{ID: "call_c", Name: "core_file_stat", Arguments: `{"path":"c.txt"}`, Index: 2},
+	}
+	for i, wantCall := range wantCalls {
+		gotCall := evs[i].ToolCallFull
+		if gotCall == nil || *gotCall != wantCall {
+			t.Fatalf("tool_call[%d]=%+v want %+v", i, gotCall, wantCall)
+		}
+	}
+	if evs[3].FinishReason != "tool_calls" {
+		t.Fatalf("done.FinishReason=%q want tool_calls", evs[3].FinishReason)
+	}
+}
+
 // equalTypes 比较事件类型序列。
 func equalTypes(got, want []canon.EventType) bool {
 	if len(got) != len(want) {

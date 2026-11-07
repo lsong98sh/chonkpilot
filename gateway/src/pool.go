@@ -407,8 +407,10 @@ func (p *proxyProvider) watchInstance(k *keyPool, s *connSlot) {
 		p.cascadeSlot(s, "") // 同实例在飞调用收口（slot_killed）
 		p.destroyInstance(k, s)
 	}
-	if sc, ok := s.conn.(*sdkConn); ok && sc.ss != nil {
-		go func() { handle("session closed by peer", sc.ss.Wait()) }()
+	if sc, ok := s.conn.(*sdkConn); ok {
+		if ss := sc.session(); ss != nil {
+			go func() { handle("session closed by peer", ss.Wait()) }()
+		}
 	}
 	if s.proc != nil && s.proc.selfHeld && s.proc.done != nil {
 		go func() { handle("process exited", <-s.proc.done) }()

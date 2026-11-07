@@ -524,14 +524,17 @@ func TestTimeoutPositiveCallLevelOverridesToolMeta(t *testing.T) {
 	}
 }
 
-// TestNeverTimeoutAwaitsDecision：never 到超时点 → 发 mcp-tools-timeout（options=[wait,cancel]）；
-// wait → 撤销超时继续等并交付结果；上游仅调用一次。
+// TestNeverTimeoutAwaitsDecision：never 到超时点 → **立即返回 awaiting**（不阻塞等裁决）+
+// 发 mcp-tools-timeout（options=[wait,cancel]）；wait → 撤销 awaiting，终态经 report 交付；
+// 上游仅调用一次。
 func TestNeverTimeoutAwaitsDecision(t *testing.T) {
 	bus, g := newTestGW(t, 5*time.Second)
 	fk := newFakeProvider("fk", OriginBuiltin)
 	addFakeProvider(t, g, fk, "slow")
 	setToolMeta(t, g, "fk_slow", map[string]any{"async": "never", "timeout": 0.1})
 	evCh := subTimeout(t, bus)
+	reportCh := make(chan map[string]any, 4)
+	bus.on(eventTaskReport, func(m map[string]any) { reportCh <- m })
 
 	out := gwCallAsync(bus, "tools/call", map[string]any{
 		"name": "fk_slow", "instance_id": "ins-1", "tool_call_id": "call-1",
@@ -554,26 +557,38 @@ func TestNeverTimeoutAwaitsDecision(t *testing.T) {
 	if len(opts) != 2 || opts[0] != "wait" || opts[1] != "cancel" {
 		t.Fatalf("never options = %v, want [wait,cancel]", ev["options"])
 	}
+	// doCall 立即返回 awaiting（structuredContent.status=awaiting + task_id）。
+	var res map[string]any
+	select {
+	case o := <-out:
+		if o.err != nil {
+			t.Fatalf("call err: %v", o.err)
+		}
+		res = o.res
+	case <-time.After(2 * time.Second):
+		t.Fatal("never 到超时点未立即返回 awaiting")
+	}
+	resTask, sc := awaitingOf(t, res)
+	if resTask != taskID {
+		t.Fatalf("awaiting.task_id = %q, want %q", resTask, taskID)
+	}
+	if fs, _ := sc["timeout_s"].(float64); fs != 0.1 {
+		t.Fatalf("awaiting.timeout_s = %v, want 0.1", sc["timeout_s"])
+	}
 
-	// wait：撤销超时继续等
+	// wait：撤销 awaiting（doCall 已返回，不再被唤醒）；终态仍经 report 交付。
 	w := gwCall(t, bus, "tools/wait", map[string]any{"task_id": taskID, "instance_id": "ins-1"})
 	if w["waiting"] != true {
 		t.Fatalf("tools/wait 回执 = %v", w)
 	}
 	close(fk.release) // 放行上游调用
 	select {
-	case out := <-out:
-		if out.err != nil {
-			t.Fatalf("call err: %v", out.err)
+	case r := <-reportCh:
+		if r["task_id"] != taskID || r["state"] != "done" || r["result_summary"] != "done:slow" {
+			t.Fatalf("wait 后终态 report = %v", r)
 		}
-		if got := gwText(out.res); got != "done:slow" {
-			t.Fatalf("wait 后应交付结果, got %q (res=%v)", got, out.res)
-		}
-		if _, pending := out.res["structuredContent"]; pending {
-			t.Fatalf("wait 后不应 pending: %v", out.res)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("wait 后调用未返回")
+	case <-time.After(3 * time.Second):
+		t.Fatalf("wait 后终态未经 report 到达")
 	}
 	if n := fk.callCount("slow"); n != 1 {
 		t.Fatalf("上游调用次数 = %d, want 1", n)
@@ -696,8 +711,8 @@ func TestManualTimeoutDetach(t *testing.T) {
 	}
 }
 
-// TestNeverTimeoutCancel：never 到超时点 → cancel（进程内 CancelExec）→ 任务 cancelled 终态 +
-// 原调用返回 isError + provider 被作废/重建（Invalidate 调用一次）。
+// TestNeverTimeoutCancel：never 到超时点 → 立即返回 awaiting；cancel（进程内 CancelExec）→
+// 任务 cancelled 终态 + provider 被作废/重建（Invalidate 调用一次）。
 func TestNeverTimeoutCancel(t *testing.T) {
 	bus, g := newTestGW(t, 5*time.Second)
 	fk := newFakeProvider("fk", OriginBuiltin)
@@ -706,24 +721,23 @@ func TestNeverTimeoutCancel(t *testing.T) {
 	evCh := subTimeout(t, bus)
 
 	out := gwCallAsync(bus, "tools/call", map[string]any{"name": "fk_slow", "tool_call_id": "call-cancel"})
-	ev := waitTimeoutEvent(t, evCh)
-	taskID, _ := ev["task_id"].(string)
+	var res map[string]any
+	select {
+	case o := <-out:
+		if o.err != nil {
+			t.Fatalf("call err: %v", o.err)
+		}
+		res = o.res
+	case <-time.After(2 * time.Second):
+		t.Fatal("never 未立即返回 awaiting")
+	}
+	taskID, _ := awaitingOf(t, res)
+	_ = waitTimeoutEvent(t, evCh)
 
 	// 取消（2026-09-18：`tasks/cancel` 方法面移除 → 进程内 CancelExec）
 	ok, err := g.CancelExec("", taskID)
 	if err != nil || !ok {
 		t.Fatalf("CancelExec: ok=%v err=%v", ok, err)
-	}
-	select {
-	case out := <-out:
-		if out.err != nil {
-			t.Fatalf("call err: %v", out.err)
-		}
-		if out.res["isError"] != true {
-			t.Fatalf("cancel 后调用应 isError: %v", out.res)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("cancel 后调用未返回")
 	}
 	if st := awaitTerminal(t, g, taskID); st["state"] != "cancelled" {
 		t.Fatalf("task state = %v, want cancelled", st["state"])
@@ -733,10 +747,10 @@ func TestNeverTimeoutCancel(t *testing.T) {
 	}
 }
 
-// TestNeverTimeoutCancelReports：never 到超时点 → cancel（**非 detached** 在飞任务）→
-// ① 同步返回附结构化取消标记 structuredContent.status=cancelled（I-62：供 server 落 cancelled
-// 而非 done）；② 补发 mcp-tasks-report{state:cancelled, tool_call_id}（非 detached 未登记
-// gwTaskID，server 按 tool_call_id 兜底定位）；③ 仅回报一次（执行 goroutine 不重复回报）。
+// TestNeverTimeoutCancelReports：never 到超时点 → ① **同步返回 awaiting**（structuredContent
+// 含 status/task_id/options，非错误）；② 用户取消（非 detached 在飞任务）→ 补发
+// mcp-tasks-report{state:cancelled, tool_call_id}（asyncReport 已由 awaiting 置位 → 执行
+// goroutine 统一回报一次）；③ 仅回报一次。
 func TestNeverTimeoutCancelReports(t *testing.T) {
 	bus, g := newTestGW(t, 5*time.Second)
 	fk := newFakeProvider("fk", OriginBuiltin)
@@ -751,28 +765,23 @@ func TestNeverTimeoutCancelReports(t *testing.T) {
 		"name": "fk_slow", "instance_id": "ins-rc", "session": "s-rc", "turn": "t-rc",
 		"tool_call_id": "call-rc",
 	})
-	ev := waitTimeoutEvent(t, evCh)
-	taskID, _ := ev["task_id"].(string)
+	// ① 同步返回：awaiting（不置 isError）
+	var res map[string]any
+	select {
+	case o := <-out:
+		if o.err != nil {
+			t.Fatalf("call err: %v", o.err)
+		}
+		res = o.res
+	case <-time.After(2 * time.Second):
+		t.Fatal("never 未立即返回 awaiting")
+	}
+	taskID, _ := awaitingOf(t, res)
+	_ = waitTimeoutEvent(t, evCh)
 	if ok, err := g.CancelExec("ins-rc", taskID); err != nil || !ok {
 		t.Fatalf("CancelExec: ok=%v err=%v", ok, err)
 	}
-	// ① 同步返回：isError + structuredContent.status=cancelled
-	select {
-	case out := <-out:
-		if out.err != nil {
-			t.Fatalf("call err: %v", out.err)
-		}
-		if out.res["isError"] != true {
-			t.Fatalf("取消同步返回应 isError: %v", out.res)
-		}
-		sc, _ := out.res["structuredContent"].(map[string]any)
-		if sc == nil || sc["status"] != "cancelled" {
-			t.Fatalf("同步返回缺 structuredContent.status=cancelled: %v", out.res)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("cancel 后调用未返回")
-	}
-	// ② 补发回报：state=cancelled + tool_call_id
+	// ② 回报：state=cancelled + tool_call_id
 	select {
 	case r := <-reportCh:
 		if r["state"] != "cancelled" {
@@ -1026,6 +1035,8 @@ func TestCancelOnTimeoutDefaultOff(t *testing.T) {
 		"fk_slow": {Threshold: 3, ThresholdSet: true},
 	})
 	evCh := subTimeout(t, bus)
+	reportCh := make(chan map[string]any, 4)
+	bus.on(eventTaskReport, func(m map[string]any) { reportCh <- m })
 
 	out := gwCallAsync(bus, "tools/call", map[string]any{
 		"name": "fk_slow", "tool_call_id": "call-off",
@@ -1035,15 +1046,29 @@ func TestCancelOnTimeoutDefaultOff(t *testing.T) {
 		t.Fatalf("默认 0 = 不取消 → 应仍发裁决，got reason=%v", ev["reason"])
 	}
 	taskID, _ := ev["task_id"].(string)
+	// doCall **立即返回 awaiting**（不等待用户裁决）。
+	var res map[string]any
+	select {
+	case o := <-out:
+		if o.err != nil {
+			t.Fatalf("call err: %v", o.err)
+		}
+		res = o.res
+	case <-time.After(2 * time.Second):
+		t.Fatal("默认 0 时应立即返回 awaiting")
+	}
+	if got, _ := awaitingOf(t, res); got != taskID {
+		t.Fatalf("awaiting.task_id = %q, want %q", got, taskID)
+	}
 	_ = gwCall(t, bus, "tools/wait", map[string]any{"task_id": taskID})
 	close(fk.release)
 	select {
-	case o := <-out:
-		if got := gwText(o.res); got != "done:slow" {
-			t.Fatalf("默认 0 应不取消并交付结果, got %q", got)
+	case r := <-reportCh:
+		if r["state"] != "done" || r["result_summary"] != "done:slow" {
+			t.Fatalf("默认 0 应不取消并交付结果, report=%v", r)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatalf("call 未返回")
+		t.Fatalf("call 未回报终态")
 	}
 	if n := fk.invalidateCount(); n != 0 {
 		t.Fatalf("默认 0 不应触发终止动作，got %d", n)

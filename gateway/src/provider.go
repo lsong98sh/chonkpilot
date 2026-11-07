@@ -70,33 +70,66 @@ type sandboxOnFunc func(entry *ServerEntry) bool
 // sdkConn 官方 SDK client 会话（stdio CommandTransport / http StreamableClientTransport /
 // sse 旧式 SSEClientTransport）。
 type sdkConn struct {
-	cli *mcp.Client
-	tr  mcp.Transport
-	ss  *mcp.ClientSession
+	mu     sync.Mutex // 保护 ss/closed：Connect 与 Close 可并发（关停与热接入交错）
+	dialMu sync.Mutex // 串行化握手：同一连接不重复建会话
+	cli    *mcp.Client
+	tr     mcp.Transport
+	ss     *mcp.ClientSession
+	closed bool
+}
+
+// errSDKConnClosed 表示握手期间连接已被关闭（不再挂载新会话）。
+var errSDKConnClosed = errors.New("connection closed")
+
+// session 返回当前会话（nil = 未连接/已关闭）。
+func (c *sdkConn) session() *mcp.ClientSession {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ss
 }
 
 func (c *sdkConn) connect(ctx context.Context) error {
+	c.dialMu.Lock()
+	defer c.dialMu.Unlock()
 	// 预连接会话（entry.Session，L5 装配方注入）：已握手 → 无需再连。
-	if c.ss != nil {
+	if c.session() != nil {
 		return nil
+	}
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return errSDKConnClosed
 	}
 	ss, err := c.cli.Connect(ctx, c.tr, nil)
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	if c.closed || c.ss != nil {
+		closed = c.closed
+		c.mu.Unlock()
+		_ = ss.Close() // 关停/并发握手胜出：本次会话不再挂载
+		if closed {
+			return errSDKConnClosed
+		}
+		return nil
+	}
 	c.ss = ss
+	c.mu.Unlock()
 	return nil
 }
 
 func (c *sdkConn) ListTools(ctx context.Context) ([]*mcp.Tool, error) {
-	if c.ss == nil {
+	ss := c.session()
+	if ss == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 	// 官方 server 分页（默认 1000/页）：聚合器语义 = 全量，跟随 cursor 收齐
 	var out []*mcp.Tool
 	cursor := ""
 	for {
-		res, err := c.ss.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
+		res, err := ss.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
 		if err != nil {
 			return nil, err
 		}
@@ -109,7 +142,8 @@ func (c *sdkConn) ListTools(ctx context.Context) ([]*mcp.Tool, error) {
 }
 
 func (c *sdkConn) Call(ctx context.Context, tool string, args map[string]any, meta mcp.Meta, progressToken string) (*mcp.CallToolResult, error) {
-	if c.ss == nil {
+	ss := c.session()
+	if ss == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 	params := &mcp.CallToolParams{Name: tool, Arguments: args, Meta: meta}
@@ -117,12 +151,21 @@ func (c *sdkConn) Call(ctx context.Context, tool string, args map[string]any, me
 		// L8：progressToken = call_id → 下游 notifications/progress 按 token 精确路由回该调用。
 		params.SetProgressToken(progressToken)
 	}
-	return c.ss.CallTool(ctx, params)
+	return ss.CallTool(ctx, params)
 }
 
 func (c *sdkConn) Close() error {
-	if c.ss != nil {
-		return c.ss.Close()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	ss := c.ss
+	c.ss = nil
+	c.mu.Unlock()
+	if ss != nil {
+		return ss.Close()
 	}
 	return nil
 }
@@ -131,13 +174,14 @@ func (c *sdkConn) Close() error {
 
 // ListPrompts 列出下游 prompts（含 skill，_meta.type 区分；跟随 cursor 收齐）。
 func (c *sdkConn) ListPrompts(ctx context.Context) ([]*mcp.Prompt, error) {
-	if c.ss == nil {
+	ss := c.session()
+	if ss == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 	var out []*mcp.Prompt
 	cursor := ""
 	for {
-		res, err := c.ss.ListPrompts(ctx, &mcp.ListPromptsParams{Cursor: cursor})
+		res, err := ss.ListPrompts(ctx, &mcp.ListPromptsParams{Cursor: cursor})
 		if err != nil {
 			return nil, err
 		}
@@ -151,21 +195,23 @@ func (c *sdkConn) ListPrompts(ctx context.Context) ([]*mcp.Prompt, error) {
 
 // GetPrompt 取单个 prompt 渲染结果。
 func (c *sdkConn) GetPrompt(ctx context.Context, name string) (*mcp.GetPromptResult, error) {
-	if c.ss == nil {
+	ss := c.session()
+	if ss == nil {
 		return nil, fmt.Errorf("not connected")
 	}
-	return c.ss.GetPrompt(ctx, &mcp.GetPromptParams{Name: name})
+	return ss.GetPrompt(ctx, &mcp.GetPromptParams{Name: name})
 }
 
 // ListResources 列出下游 resources（跟随 cursor 收齐）。
 func (c *sdkConn) ListResources(ctx context.Context) ([]*mcp.Resource, error) {
-	if c.ss == nil {
+	ss := c.session()
+	if ss == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 	var out []*mcp.Resource
 	cursor := ""
 	for {
-		res, err := c.ss.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
+		res, err := ss.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
 		if err != nil {
 			return nil, err
 		}
@@ -179,10 +225,11 @@ func (c *sdkConn) ListResources(ctx context.Context) ([]*mcp.Resource, error) {
 
 // ReadResource 读取单个 resource。
 func (c *sdkConn) ReadResource(ctx context.Context, uri string) (*mcp.ReadResourceResult, error) {
-	if c.ss == nil {
+	ss := c.session()
+	if ss == nil {
 		return nil, fmt.Errorf("not connected")
 	}
-	return c.ss.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+	return ss.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
 }
 
 // ─── proxyProvider（spawned / proxied：标准 MCP client 转发） ─────────────
@@ -787,8 +834,13 @@ func processEnv(e *ServerEntry) []string {
 	return append(os.Environ(), env...)
 }
 
-// waitEndpointReady 轮询 url 的 TCP 端点直到可连（transport-safe：http/sse 均可），
+// waitEndpointReady 等待 url 的 TCP 端点可连（transport-safe：http/sse 均可），
 // 或 ctx 超时 / 子进程提前退出（exited 原子标志，替代无同步读 cmd.ProcessState，C-42）。
+//
+// 2026-11-06（统一异步执行专题稿 §10.1）：探测改在**后台 goroutine** 内做指数退避
+// （20ms→500ms→1s 上限），只用 time.Timer/select（**不再 time.Sleep / <-time.After 忙等**）；
+// 调用方只阻塞在 select{ready, ctx.Done()}，属于「发起 + 结果信号」形态。探测 goroutine
+// 只投 ready 信号，不直接改调用方状态。保留「子进程退出即失败」判据。
 func waitEndpointReady(ctx context.Context, rawURL string, exited *atomic.Bool) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -803,21 +855,39 @@ func waitEndpointReady(ctx context.Context, rawURL string, exited *atomic.Bool) 
 		}
 	}
 	addr := net.JoinHostPort(u.Hostname(), port)
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+	ready := make(chan error, 1) // 带缓冲：探测 goroutine 永不因调用方离开而阻塞
+	go func() {
+		delay := 20 * time.Millisecond
+		for {
+			if exited != nil && exited.Load() {
+				ready <- fmt.Errorf("spawned process exited before ready")
+				return
+			}
+			conn, derr := net.DialTimeout("tcp", addr, 300*time.Millisecond)
+			if derr == nil {
+				_ = conn.Close()
+				ready <- nil
+				return
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				ready <- ctx.Err()
+				return
+			}
+			delay *= 2
+			if delay > time.Second {
+				delay = time.Second
+			}
 		}
-		if exited != nil && exited.Load() {
-			return fmt.Errorf("spawned process exited before ready")
-		}
-		conn, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			return nil
-		}
-		time.Sleep(200 * time.Millisecond)
+	}()
+	select {
+	case err := <-ready:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -1446,7 +1516,12 @@ func (p *proxyProvider) rebuildShared() {
 		return
 	}
 	p.closing.Store(true)
-	defer p.closing.Store(false)
+	// 重建窗口结束（含失败留空槽）→ 复位并广播（monitorSpawned 的 waitSpawnedRebuild 据此唤醒；
+	// 与 Invalidate 同口径）。storeShared 已广播换代，此处补一次「closing 已复位」唤醒。
+	defer func() {
+		p.closing.Store(false)
+		p.broadcastShared()
+	}()
 	_ = p.shared.Load().Close()
 	conn, cmd, done, exited, err := buildConn(p.entry, p.sandboxOn, p.logf, p.clientHooks)
 	if err != nil {
@@ -1582,6 +1657,7 @@ func (p *proxyProvider) Invalidate(ctx context.Context) (bool, error) {
 		// 误判、多一次假重建。
 		p.storeShared(&connSlot{gen: p.genSeq.Add(1)})
 		p.closing.Store(false)
+		p.broadcastShared() // 重建窗口结束广播（monitorSpawned 的 waitSpawnedRebuild 据此立即唤醒）
 		return false, err
 	}
 	conn, cmd, done, exited, err := buildConn(p.entry, p.sandboxOn, p.logf, p.clientHooks)
@@ -1595,6 +1671,7 @@ func (p *proxyProvider) Invalidate(ctx context.Context) (bool, error) {
 		return fail(fmt.Errorf("reconnect %q: %w", p.name, err))
 	}
 	p.closing.Store(false)
+	p.broadcastShared() // 重建窗口结束广播（共享槽已换代；等待者重查）
 	return true, nil
 }
 

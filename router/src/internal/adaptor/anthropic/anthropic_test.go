@@ -578,3 +578,126 @@ func TestStreamNoApiKeyOmitsKey(t *testing.T) {
 		t.Fatalf("x-api-key=%q anthtopic-version=%q", got.apiKey, got.version)
 	}
 }
+
+// TestHTTPStatusClassificationMatrix：非 2xx → 状态码分类矩阵（三协议同口径，期望见
+// `adaptor/errors_test.go` / spec §4.5「错误七类」）：
+// 400/404 → protocol；403 → auth；429 → rate_limit（可重试，Retry-After 落地）；
+// 5xx → server（可重试）；非 JSON 错误体原样入信息串且分类不依赖 JSON。
+func TestHTTPStatusClassificationMatrix(t *testing.T) {
+	cases := []struct {
+		name           string
+		status         int
+		body           string
+		retryAfter     string
+		wantKind       canon.ErrorKind
+		wantRetryable  bool
+		wantRetryAfter time.Duration
+		wantMessage    string
+	}{
+		{"400 → protocol", 400, `{"error":{"message":"bad request"}}`, "", canon.ErrorProtocol, false, 0, "llm http 400: bad request"},
+		{"403 → auth", 403, `{"error":{"message":"forbidden"}}`, "", canon.ErrorAuth, false, 0, "llm http 403: forbidden"},
+		{"404 → protocol", 404, `{"error":{"message":"not found"}}`, "", canon.ErrorProtocol, false, 0, "llm http 404: not found"},
+		{"429 → rate_limit + Retry-After", 429, `{"error":{"message":"slow down"}}`, "7", canon.ErrorRateLimit, true, 7 * time.Second, "llm http 429: slow down"},
+		{"500 → server", 500, `{"error":{"message":"internal"}}`, "", canon.ErrorServer, true, 0, "llm http 500: internal"},
+		{"503 → server", 503, `{"error":{"message":"unavailable"}}`, "", canon.ErrorServer, true, 0, "llm http 503: unavailable"},
+		{"非 JSON 错误体 → server", 502, "<html>502 Bad Gateway</html>", "", canon.ErrorServer, true, 0, "llm http 502: <html>502 Bad Gateway</html>"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var got recordedRequest
+			srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+				if c.retryAfter != "" {
+					w.Header().Set("Retry-After", c.retryAfter)
+				}
+				w.WriteHeader(c.status)
+				_, _ = io.WriteString(w, c.body)
+			})
+			evs, err := runStream(t, New(Options{}), baseSpec(srv), userReq("q"))
+			e, ok := err.(*canon.Error)
+			if !ok {
+				t.Fatalf("err=%v want *canon.Error", err)
+			}
+			if e.Kind != c.wantKind || e.Retryable != c.wantRetryable || e.Status != c.status || e.RetryAfter != c.wantRetryAfter {
+				t.Fatalf("status=%d → %+v want {kind:%s retryable:%v status:%d retryAfter:%v}",
+					c.status, e, c.wantKind, c.wantRetryable, c.status, c.wantRetryAfter)
+			}
+			if e.Message != c.wantMessage {
+				t.Fatalf("status=%d 信息串=%q want %q", c.status, e.Message, c.wantMessage)
+			}
+			if len(evs) != 0 {
+				t.Fatalf("非 2xx 不应投事件：%v", eventTypes(evs))
+			}
+		})
+	}
+}
+
+// TestFinishReasonNormalization：`stop_reason` → canonical `finish_reason` 表驱动（规格 §4.5）：
+// end_turn / stop_sequence → stop；max_tokens → length；tool_use → tool_calls；
+// 空 + 有 tool → tool_calls；空 + 无 tool → 空；未知值原样透传。
+func TestFinishReasonNormalization(t *testing.T) {
+	cases := []struct {
+		name       string
+		stopReason string
+		withTool   bool
+		wantFinish string
+	}{
+		{"end_turn → stop", "end_turn", false, "stop"},
+		{"stop_sequence → stop", "stop_sequence", false, "stop"},
+		{"max_tokens → length", "max_tokens", false, "length"},
+		{"tool_use → tool_calls", "tool_use", true, "tool_calls"},
+		{"空 + 有 tool → tool_calls", "", true, "tool_calls"},
+		{"空 + 无 tool → 空", "", false, ""},
+		{"未知值原样透传", "pause_turn", false, "pause_turn"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var got recordedRequest
+			srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher := w.(http.Flusher)
+				write := func(payload string) {
+					_, _ = io.WriteString(w, "data: "+payload+"\n\n")
+					flusher.Flush()
+				}
+				write(`{"type":"message_start","message":{"model":"claude-x"}}`)
+				if c.withTool {
+					write(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"core_file_read"}}`)
+					write(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\"}"}}`)
+				}
+				if c.stopReason == "" {
+					write(`{"type":"message_delta","delta":{}}`)
+				} else {
+					write(`{"type":"message_delta","delta":{"stop_reason":"` + c.stopReason + `"}}`)
+				}
+				write(`{"type":"message_stop"}`)
+			})
+
+			evs, err := runStream(t, New(Options{}), baseSpec(srv), userReq("q"))
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			if len(evs) == 0 || evs[len(evs)-1].Type != canon.EvDone {
+				t.Fatalf("事件=%v want 以 done 收尾", eventTypes(evs))
+			}
+			if gotFinish := evs[len(evs)-1].FinishReason; gotFinish != c.wantFinish {
+				t.Fatalf("stop_reason=%q（withTool=%v）→ FinishReason=%q want %q",
+					c.stopReason, c.withTool, gotFinish, c.wantFinish)
+			}
+			toolCalls := 0
+			for _, ev := range evs {
+				if ev.Type == canon.EvToolCall {
+					toolCalls++
+					if ev.ToolCallFull == nil || ev.ToolCallFull.ID != "toolu_1" || ev.ToolCallFull.Name != "core_file_read" || ev.ToolCallFull.Arguments != `{"path":"a.txt"}` {
+						t.Fatalf("tool_call 事件=%+v", ev.ToolCallFull)
+					}
+				}
+			}
+			if c.withTool && toolCalls != 1 {
+				t.Fatalf("tool_call 事件数=%d want 1", toolCalls)
+			}
+			if !c.withTool && toolCalls != 0 {
+				t.Fatalf("tool_call 事件数=%d want 0", toolCalls)
+			}
+		})
+	}
+}

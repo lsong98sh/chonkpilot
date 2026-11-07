@@ -557,23 +557,6 @@ func TestTaskNodeResultText(t *testing.T) {
 
 // ─── task_* 工具入参校验 / 结果文案 ─────────────────
 
-func TestParseToolStopArgs(t *testing.T) {
-	// process_id 一律拒绝（先于 task_id 校验）
-	if _, text, isErr := ParseToolStopArgs(map[string]any{"process_id": float64(42), "task_id": "tk-1"}); !isErr ||
-		text != "错误: 不支持按 process_id(42) 终止进程（本服务不登记子进程 PID，无法校验归属）；请改用 task_id 级联取消" {
-		t.Fatalf("process_id 拒绝文案不符: %q (isErr=%v)", text, isErr)
-	}
-	// task_id 必填
-	if _, text, isErr := ParseToolStopArgs(map[string]any{}); !isErr || text != "错误: task_id 必填（process_id 已不支持）" {
-		t.Fatalf("task_id 必填文案不符: %q (isErr=%v)", text, isErr)
-	}
-	// 合法
-	req, text, isErr := ParseToolStopArgs(map[string]any{"task_id": "tk-1"})
-	if isErr || text != "" || req.TaskID != "tk-1" {
-		t.Fatalf("合法入参解析不符: %+v %q %v", req, text, isErr)
-	}
-}
-
 func TestParseToolResultArgs(t *testing.T) {
 	if _, text, isErr := ParseToolResultArgs(map[string]any{}); !isErr || text != "错误: id 必填" {
 		t.Fatalf("id 必填文案不符: %q (isErr=%v)", text, isErr)
@@ -593,18 +576,6 @@ func TestParseToolResultArgs(t *testing.T) {
 }
 
 func TestTaskToolTexts(t *testing.T) {
-	if got := ToolStopAlreadyDoneText("tk-1", TaskStateDone); got != "任务 tk-1 已结束（done），无需停止" {
-		t.Fatalf("already done 文案: %q", got)
-	}
-	if got := ToolStopExecUnavailableText("tk-1"); got != "错误: 执行池不可用（未注入 sink），无法打断任务 tk-1" {
-		t.Fatalf("exec unavailable 文案: %q", got)
-	}
-	if got := ToolStopNotFoundText("tk-1"); got != "任务 tk-1 不存在或已结束" {
-		t.Fatalf("not found 文案: %q", got)
-	}
-	if got := ToolStopOKText("tk-1", 3); got != "🛑 任务 tk-1 已级联停止（取消 3 个节点）" {
-		t.Fatalf("ok 文案: %q", got)
-	}
 	if got := ToolResultCancelledText("x"); got != "已取消: 任务 x 查询中止（gateway 执行侧取消；被查询任务本身未受影响，可重新调用 tool_result）" {
 		t.Fatalf("cancelled 文案: %q", got)
 	}

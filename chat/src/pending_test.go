@@ -18,9 +18,8 @@ func toolResultItem(id, callID, content string) InboxItem {
 	}
 }
 
-// pendingClock 是等待回执用的确定性假时钟：
-//   - 间隔轮询（d < 1s）→ 永不就绪（回执 / 插话在首轮 poll 即命中，无需真实等待）；
-//   - 超时（d >= 1s）→ timeoutFires=true 时立即就绪。
+// pendingClock 是等待回执用的确定性假时钟：超时（d >= 1s）在 timeoutFires=true 时就绪；
+// 其余时长（历史轮询间隔）永不就绪。事件驱动后引擎只会建**一个**超时 timer。
 type pendingClock struct{ timeoutFires bool }
 
 func (pendingClock) Now() time.Time { return time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC) }
@@ -286,6 +285,55 @@ func TestEnginePendingPlaceholderAndHeldResult(t *testing.T) {
 	}
 	if c1Msgs != 1 || c2Msgs != 1 {
 		t.Fatalf("tool 消息数 c1=%d c2=%d want 各 1：%+v", c1Msgs, c2Msgs, last)
+	}
+}
+
+// TestEnginePendingWaitEventDriven：不推进时间 / 不轮询——引擎阻塞在 Inbox.Wait 后，
+// Push 回执即唤醒并续轮。
+func TestEnginePendingWaitEventDriven(t *testing.T) {
+	call := ToolCall{ID: "c1", Name: "f"}
+	llm := &fakeLLM{scripts: [][]StepEvent{
+		{{Type: StepEventToolCall, ToolCall: &call}, done("tool_calls", call)},
+		{{Type: StepEventDelta, Text: "after"}, done("stop")},
+	}}
+	inbox := &fakeInbox{waiting: make(chan struct{}, 1)}
+	store := &fakeTurnStore{}
+	rt := newEngine(t, llm, &fakeTools{pending: true}, &fakeSink{}, store, RuntimeConfig{
+		PendingWait: 5 * time.Second, PollInterval: 50 * time.Millisecond,
+	})
+	rt.deps.Inbox = inbox
+	rt.deps.Clock = pendingClock{} // 超时永不到点：只能靠 Push 唤醒
+
+	type outcome struct {
+		res TurnResult
+		err error
+	}
+	doneCh := make(chan outcome, 1)
+	go func() {
+		res, err := rt.RunTurn(context.Background(), "t1")
+		doneCh <- outcome{res: res, err: err}
+	}()
+
+	select {
+	case <-inbox.waiting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("引擎未进入 Inbox.Wait（仍在轮询？）")
+	}
+	inbox.Push(toolResultItem("ib1", "c1", "ok"))
+
+	select {
+	case out := <-doneCh:
+		if out.err != nil {
+			t.Fatalf("RunTurn: %v", out.err)
+		}
+		if out.res.FinalText != "after" || rt.State().Status != TurnStatusCompleted {
+			t.Fatalf("res=%+v state=%+v", out.res, rt.State())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Push 未唤醒等待中的引擎")
+	}
+	if len(store.messages) != 3 || store.messages[1].Content != "ok" {
+		t.Fatalf("回执应落库：%+v", store.messages)
 	}
 }
 

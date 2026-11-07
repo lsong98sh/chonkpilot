@@ -35,7 +35,7 @@ type TurnStore interface {
 }
 
 // Inbox 是 turn 中途输入端口（插话 / 后续的 ask 回执、异步结果）。宿主实现队列与落库顺序。
-// Poll 非阻塞：ok=false = 当前无输入。
+// Poll 非阻塞：ok=false = 当前无输入（step 边界的取件仍用它）。
 //
 // 引擎侧判定（M6f-1 / M6f-2）：
 //   - `Type == InboxTypeInsert`：内容去空白为空 → 丢弃；帧深（`len(Frames)`）已达 maxInsertDepth →
@@ -44,8 +44,18 @@ type TurnStore interface {
 //   - `Type == InboxTypeToolResult` 且 `Result != nil`：仅在 `RuntimeConfig.PendingWait > 0` 的
 //     轮内等待中消费；CallID 为空时补为当前待回填调用，不匹配当前调用 → 忽略并继续等待。
 //   - 其余类型（含 `next_turn` / ask 回执）→ 引擎原样忽略（由宿主保留或丢弃）。
+//
+// 轮内阻塞等待（异步回执 / 续写宽限期）只在实现 InboxWaiter 时事件驱动；未实现的旧宿主
+// 退化为「只等超时/取消」，引擎主路径不再按 PollInterval 轮询。
 type Inbox interface {
 	Poll(ctx context.Context) (InboxItem, bool, error)
+}
+
+// InboxWaiter 是 Inbox 的可选阻塞取件能力：有输入立即返回（FIFO），无输入阻塞到输入到达
+// 或 ctx 结束。实现方须并发安全，并与 Poll 共用同一队列（不得因两种取件方式丢项 / 乱序）。
+// ok=false 且 err 为 nil 表示无输入且不可继续等待（调用方按取消/超时收尾）。
+type InboxWaiter interface {
+	Wait(ctx context.Context) (InboxItem, bool, error)
 }
 
 // LLMClient 是单次 LLM step 端口（chat 与 router 的唯一接触面）。

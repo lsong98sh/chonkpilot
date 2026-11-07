@@ -26,6 +26,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	taskx "github.com/lsong98sh/chonkpilot-util/taskx"
+
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -700,8 +702,10 @@ func (g *Gateway) CancelExec(instanceID, idOrCall string) (bool, error) {
 }
 
 // handleToolsWait 处理「等待完成」裁决（mcp-tools-wait，统一异步模型 2026-09-13）：
-// 撤销超时、继续等原调用返回并交付结果。载荷 {instance_id, tool_call_id|task_id}；
-// 仅 never（options 含 wait）的非终态任务可等待。回执 {waiting: true, task_id}。
+// **确认继续等待**——撤销 awaiting 标记，终态仍经 mcp-tasks-report 交付。载荷
+// {instance_id, tool_call_id|task_id}；仅 never（options 含 wait）的待裁决任务可等待。
+// 2026-11-06：doCall 到超时点已立即返回 awaiting，本方法不再负责唤醒原调用（waitCh 已删除）。
+// 回执 {waiting: true, task_id}（形状不变）。
 func (g *Gateway) handleToolsWait(v *call) error {
 	var req struct {
 		InstanceID string `json:"instance_id,omitempty"`
@@ -733,8 +737,12 @@ func (g *Gateway) handleToolsWait(v *call) error {
 // work_dir；touch_files = 该工具是否「涉及文件变动」，用户口径 2026-09-28，见 resolveTouchFiles）；
 // 失败 → 返回 (错误码, 消息) → 调用方拒绝该工具调用。
 //
-// **零开销**：无任何注册方声明钩子时 HasPreHooks() 为 false，本方法立即返回（不发消息）。
-func (g *Gateway) runPreHooks(req CallReq, route *toolRoute, entry *ServerEntry) (int, string) {
+// 2026-11-06（统一异步执行专题稿 §10.3）：本方法改在**执行池后台 goroutine** 内调用
+// （doCall 调用方立即返回 pending），不再占用总线同步派发线程等待最长 PreHookTimeout；
+// ctx 由执行池下发（用户取消可打断钩子），并仍以 Params.PreHookTimeout 为单次上限。
+//
+// **零开销**：无任何注册方声明钩子时 HasPreHooks() 为 false，调用方不进入本方法（不发消息）。
+func (g *Gateway) runPreHooks(ctx context.Context, req CallReq, route *toolRoute, entry *ServerEntry) (int, string) {
 	if !g.regProv.HasPreHooks() {
 		return 0, ""
 	}
@@ -773,10 +781,10 @@ func (g *Gateway) runPreHooks(req CallReq, route *toolRoute, entry *ServerEntry)
 		"context":     c,
 		"touch_files": g.resolveTouchFiles(req.Name, original, entry),
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), g.params.PreHookTimeout)
+	hctx, cancel := context.WithTimeout(ctx, g.params.PreHookTimeout)
 	defer cancel()
 	for _, subj := range subjects {
-		if _, err := g.transport.Call(ctx, Op(subj), marshal(payload)); err != nil {
+		if _, err := g.transport.Call(hctx, Op(subj), marshal(payload)); err != nil {
 			g.logf("[gateway] tool %s rejected by pre-hook %s: %v", req.Name, subj, err)
 			return -32000, fmt.Sprintf("pre-hook %s rejected call: %v", subj, err)
 		}
@@ -790,17 +798,21 @@ func (g *Gateway) runPreHooks(req CallReq, route *toolRoute, entry *ServerEntry)
 const cancelDeliverWait = 5 * time.Second
 
 // doCall 执行工具调用：路由 → 熔断 → async 判定（auto/always/never/manual）→ 统一任务化执行。
-// 统一异步模型（2026-09-13，超时后交用户裁决）：
+// 统一异步模型（2026-09-13，超时后交用户裁决；2026-11-06 超时点**立即返回 awaiting**）：
 //   - always：立即后台（返回 pending），终态经 mcp-tasks-report 回报
 //   - auto：**任务化启动（一次调用）**，到 async-threshold 时自动把在飞任务转后台（**不重跑**，
 //     修 I-54）；提前完成则就地交付结果
-//   - manual：任务化运行，到 timeout 发 mcp-tools-timeout{options:[detach,cancel]} 待裁决；
-//     detach = 转后台（任务层 → 进程内 `DetachExec`），cancel = 取消（任务层 → `CancelExec`）
-//   - never（第三方缺省）：任务化运行，到 timeout 发 mcp-tools-timeout{options:[wait,cancel]} 待裁决；
-//     wait = 撤销超时继续等并交付，cancel = 取消；**不自动失败、不自动转后台**
+//   - manual：任务化运行，到 timeout 发 mcp-tools-timeout{options:[detach,cancel]} 并**立即返回
+//     awaiting**（不再阻塞等裁决）；detach = 转后台（任务层 → 进程内 `DetachExec`），
+//     cancel = 取消（任务层 → `CancelExec`），wait 不适用
+//   - never（第三方缺省）：任务化运行，到 timeout 发 mcp-tools-timeout{options:[wait,cancel]} 并
+//     立即返回 awaiting；wait = 撤销 awaiting（tools/wait，终态仍经 report），cancel = 取消；
+//     **不自动失败、不自动转后台**
 //   - 配置⑤ 超时自动取消（usr `tool_async.<暴露名>.cancel_on_timeout` > 0）：manual/never 到超时点
 //     时**直接取消**（不发 mcp-tools-timeout、不等用户裁决）→ 走既有取消链按执行线终止（onTaskCancel）；
 //     **默认 0 = 不取消**（不配置时行为逐字节不变）；auto 语义不变（阈值命中仍转后台，不自动取消）。
+//   - 声明了 pre_hook_subject 的工具：钩子 + 工具执行全在后台，doCall 立即返回 pending；
+//     钩子失败 → 终态 error 经 mcp-tasks-report 交付（工具不执行）。
 //
 // 裁决前任务保持 running，默认无操作保持安全（不重跑/不重复调用）；超时不计熔断失败（慢 ≠ 坏）。
 // 保留键 _async/_timeout 已并入同名 async/timeout（兼容别名：仍接受 _async/_timeout 透传覆盖）。
@@ -866,12 +878,12 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 	}()
 
 	// 前置打点钩子（2026-09-27）：注册方（如 history 插件）经 tools/register 的可选字段
-	// pre_hook_subject 声明 → 在执行**任意**工具前先向该相对主题发一次**同步**请求；
-	// 钩子失败（返回 error）→ 拒绝该工具调用（工具不执行），LLM 可见工具失败并可重试。
-	// **无钩子声明时零开销**：只做一次原子计数判定，不发任何消息。
-	if code, msg := g.runPreHooks(req, route, ps.entry); code != 0 {
-		return nil, code, msg
-	}
+	// pre_hook_subject 声明 → 在执行**任意**工具前先向该相对主题发一次请求；钩子失败（返回
+	// error）→ 拒绝该工具调用（工具不执行），LLM 可见工具失败并可重试。
+	// 2026-11-06（统一异步执行专题稿 §10.3）：钩子改在**执行池后台 goroutine** 内串行执行，
+	// doCall 立即返回 pending（不再同步等 PreHookTimeout）——结果/失败经 mcp-tasks-report 交付。
+	// **无钩子声明时零开销**：只做一次原子计数判定，不进入任何异步分支、不发消息。
+	hasPreHooks := g.regProv.HasPreHooks()
 
 	// 契约默认 async 族（工具 _meta；调用级覆盖 + Params.AsyncMode 全局覆盖）
 	def := toolAsyncMeta(route)
@@ -956,6 +968,15 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 	}
 	execCtx = withCallID(execCtx, callID)
 	run := func(ctx2 context.Context) (*mcp.CallToolResult, error) {
+		// 前置钩子（若声明）：在后台执行 goroutine 内串行调用；失败 = 工具不执行（真实失败，
+		// 经 mcp-tasks-report state=error 交付）。钩子失败不计熔断失败，但须复位试探标志
+		//（allow() 已放行 → 本调用仍须以 cancel/failure/success 之一收尾）。
+		if hasPreHooks {
+			if _, msg := g.runPreHooks(ctx2, req, route, ps.entry); msg != "" {
+				ps.cb.cancel(isProbe)
+				return nil, fmt.Errorf("%s", msg)
+			}
+		}
 		res, err := ps.prov.Call(ctx2, route.Original, args)
 		if ctx2.Err() == context.Canceled {
 			// 用户取消：不计熔断失败；仅试探调用复位 half-open 单飞标志（C-18），
@@ -986,6 +1007,21 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 	limit := timeoutSec
 	if mode == "auto" {
 		limit = thresholdSec
+	}
+
+	// 前置钩子（声明了 pre_hook_subject）：**先建任务、立即返回 pending**，钩子与工具执行
+	// 全在后台（2026-11-06，统一异步执行专题稿 §10.3）。此处不进入超时裁决分支：调用方已按
+	// 「已转异步」处理，用户可随时经 CancelExec 取消；钩子失败 → 终态 error 经 report 交付。
+	// 无钩子声明 → 不进本分支（行为与引入前逐字节等价）。
+	if hasPreHooks {
+		spec.allowDetach = true                  // 已在后台：DetachExec 幂等无害
+		t, err := g.tm.start(execCtx, spec, run) // start = asyncReport 恒 true
+		if err != nil {
+			return nil, -32000, err.Error()
+		}
+		settled = true
+		g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseStarted, map[string]any{"mode": mode, "threshold_s": limit, "pre_hook": true})
+		return pendingResult(t.ID), 0, ""
 	}
 
 	switch mode {
@@ -1021,82 +1057,106 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 				return pendingResult(t.ID), 0, ""
 			}
 		}
-		timer := time.NewTimer(time.Duration(limit * float64(time.Second)))
-		defer timer.Stop()
-		select {
-		case <-t.doneCh: // 提前完成（或已被取消）→ 就地交付
-			return g.tm.manualResult(t), 0, ""
-		case <-t.detachCh: // DetachExec（manual）/ auto 自动转后台 → pending
-			g.logf("[gateway] tool %s detached to background (exec %s)", req.Name, t.ID)
-			g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseDetached, map[string]any{"trigger": "manual"})
-			return pendingResult(t.ID), 0, ""
-		case <-timer.C: // 到达超时点
-			if mode == "auto" {
-				// auto：把在飞任务转后台（**不重跑**），结果经 mcp-tasks-report 回报
-				if derr := g.tm.autoDetach(t); derr == nil {
-					g.logf("[gateway] tool %s reached threshold %v, exec %s moved to background", req.Name, limit, t.ID)
-					// 执行态上报（P3-① 上报点 ②）：阈值命中自动转后台 → detached{trigger:auto, threshold_s}
-					g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseDetached, map[string]any{"trigger": "auto", "threshold_s": limit})
-					return pendingResult(t.ID), 0, ""
-				}
-				// 竞态：恰在阈值处已终态/已解绑 → 走对应等待分支（避免无锁读状态）
+		// 单次调用的超时裁决外壳（统一异步专题稿 §4 / §10.4）：taskx 负责「到点」，
+		// 域层只裁决到点后的动作；成功优先由外壳保证（结果先到 → 直接交付真实结果）。
+		waitDur := time.Duration(limit * float64(time.Second))
+		decisions, stopArbiter := runTimeoutArbiter(execCtx, taskx.SystemTimer(),
+			func(ctx context.Context, job *taskx.Job[callDelivery]) (callDelivery, error) {
+				job.Arm(waitDur)
 				select {
-				case <-t.doneCh:
-					return g.tm.manualResult(t), 0, ""
-				case <-t.detachCh:
-					// 与主 detach 分支保持一致：补执行态上报（detached）+ 日志，避免该竞态路径静默
-					//（缺上报会让任务层漏记 detached，前端/exec_json 与其它 detach 路径不一致）。
+				case <-t.doneCh: // 提前完成（或已被取消）→ 就地交付
+					return callDelivery{result: g.tm.manualResult(t)}, nil
+				case <-t.detachCh: // DetachExec（manual）/ auto 自动转后台 → pending
 					g.logf("[gateway] tool %s detached to background (exec %s)", req.Name, t.ID)
 					g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseDetached, map[string]any{"trigger": "manual"})
-					return pendingResult(t.ID), 0, ""
+					return callDelivery{result: pendingResult(t.ID)}, nil
+				case <-ctx.Done():
+					return callDelivery{}, ctx.Err()
 				}
-			}
-			// manual / never：配置⑤「超时自动取消」（cancel_on_timeout > 0）→ **不等用户裁决**，
-			// 直接取消该任务（定义即「无人工介入」）——走既有取消链（tm.cancelRef → t.cancel 送 ctx
-			// → onTaskCancel 按执行线终止）。auto 语义不变（阈值命中仍转后台，不自动取消）。
-			if cancelOnTimeout > 0 {
-				if cerr := g.tm.cancelRef(spec.instanceID, t.ID); cerr != nil {
-					g.logf("[gateway] tool %s cancel_on_timeout: cancel %s failed: %v", req.Name, t.ID, cerr)
-				} else {
-					g.logf("[gateway] tool %s reached timeout %v → auto-cancelled (exec %s)", req.Name, limit, t.ID)
-				}
-				// 取消已置终态（cancel 内 markDone → doneCh 立即关闭）→ 正常零等待；兜底超时防
-				// 执行体不响应取消时永久占用 mq 同步派发线程，超时按 cancelled 交付。
-				// 用 time.NewTimer + defer Stop（而非 time.After）避免兜底计时器在提前交付时不被回收。
-				ctimer := time.NewTimer(cancelDeliverWait)
-				defer ctimer.Stop()
-				select {
-				case <-t.doneCh:
-				case <-ctimer.C:
-					g.logf("[gateway] tool %s cancel wait timed out, deliver as cancelled (exec %s)", req.Name, t.ID)
-				}
-				return g.tm.manualResult(t), 0, ""
-			}
-			// manual / never：进入「待用户裁决」——置 awaiting 态 + 发 mcp-tools-timeout，
-			// 按 options 阻塞等待（I-57：awaiting 供前端切会话/刷新后恢复裁决条）。
-			options := []string{"wait", "cancel"}
-			if mode == "manual" {
-				options = []string{"detach", "cancel"}
-			}
-			g.tm.enterAwaiting(spec.instanceID, t.ID, limit, options)
-			// 执行态上报（P3-① 上报点 ④）：超时待用户裁决 → awaiting（层落 awaiting + exec_json 明细）
-			g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseAwaiting, map[string]any{
-				"mode": mode, "timeout_s": limit, "options": options,
-			})
-			g.emitToolsTimeout(t, limit, options)
-			select {
-			case <-t.doneCh: // 裁决前完成 → 就地交付
-				return g.tm.manualResult(t), 0, ""
-			case <-t.detachCh: // 用户选 detach → 转后台
-				g.logf("[gateway] tool %s user chose detach (exec %s)", req.Name, t.ID)
-				return pendingResult(t.ID), 0, ""
-			case <-t.waitCh: // 用户选 wait → 撤销超时，继续等原调用返回
-				g.logf("[gateway] tool %s user chose wait (exec %s)", req.Name, t.ID)
-				<-t.doneCh
-				return g.tm.manualResult(t), 0, ""
-			}
+			},
+			func() timeoutDecision { return g.timeoutVerdict(t, mode, limit, cancelOnTimeout) })
+		defer stopArbiter()
+		d := <-decisions
+		return d.result, d.code, d.errMsg
+	}
+}
+
+// timeoutVerdict 是超时点的域层裁决（原 doCall 的 timer.C 分支；语义逐条不变）：
+//   - auto：在飞任务转后台（不重跑）→ pending；
+//   - manual/never + cancel_on_timeout>0：直接取消（不等用户裁决）→ 终态结果；
+//   - manual/never：原子进入 awaiting（终态 > 解绑 > awaiting）→ 立即返回 awaiting。
+func (g *Gateway) timeoutVerdict(t *ExecTask, mode string, limit float64, cancelOnTimeout int) timeoutDecision {
+	detach := func() timeoutDecision {
+		return timeoutDecision{verdict: taskx.Detach, delivery: callDelivery{result: pendingResult(t.ID)}}
+	}
+	terminal := func() timeoutDecision {
+		return timeoutDecision{verdict: taskx.Detach, delivery: callDelivery{result: g.tm.manualResult(t)}}
+	}
+	if mode == "auto" {
+		// auto：把在飞任务转后台（**不重跑**），结果经 mcp-tasks-report 回报
+		if derr := g.tm.autoDetach(t); derr == nil {
+			g.logf("[gateway] tool %s reached threshold %v, exec %s moved to background", t.Tool, limit, t.ID)
+			// 执行态上报（P3-① 上报点 ②）：阈值命中自动转后台 → detached{trigger:auto, threshold_s}
+			g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseDetached, map[string]any{"trigger": "auto", "threshold_s": limit})
+			return detach()
+		}
+		// 竞态：恰在阈值处已终态/已解绑 → 走对应交付（避免无锁读状态；两通道必有一个已关闭）。
+		select {
+		case <-t.doneCh:
+			return terminal()
+		case <-t.detachCh:
+			// 与主 detach 分支保持一致：补执行态上报（detached）+ 日志，避免该竞态路径静默
+			//（缺上报会让任务层漏记 detached，前端/exec_json 与其它 detach 路径不一致）。
+			g.logf("[gateway] tool %s detached to background (exec %s)", t.Tool, t.ID)
+			g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseDetached, map[string]any{"trigger": "manual"})
+			return detach()
+		default:
+			// 不可达（autoDetach 仅在终态/已解绑时失败）；保守交付终态快照，避免调用方悬挂。
+			return terminal()
 		}
 	}
+	// manual / never：配置⑤「超时自动取消」（cancel_on_timeout > 0）→ **不等用户裁决**，
+	// 直接取消该任务（定义即「无人工介入」）——走既有取消链（tm.cancelRef → t.cancel 送 ctx
+	// → onTaskCancel 按执行线终止）。auto 语义不变（阈值命中仍转后台，不自动取消）。
+	if cancelOnTimeout > 0 {
+		if cerr := g.tm.cancelRef(t.OwnerInstance, t.ID); cerr != nil {
+			g.logf("[gateway] tool %s cancel_on_timeout: cancel %s failed: %v", t.Tool, t.ID, cerr)
+		} else {
+			g.logf("[gateway] tool %s reached timeout %v → auto-cancelled (exec %s)", t.Tool, limit, t.ID)
+		}
+		// 取消已置终态（cancel 内 markDone → doneCh 立即关闭）→ 正常零等待；兜底超时防
+		// 执行体不响应取消时永久占用调用方，超时按 cancelled 交付。
+		ctimer := time.NewTimer(cancelDeliverWait)
+		defer ctimer.Stop()
+		select {
+		case <-t.doneCh:
+		case <-ctimer.C:
+			g.logf("[gateway] tool %s cancel wait timed out, deliver as cancelled (exec %s)", t.Tool, t.ID)
+		}
+		return terminal()
+	}
+	// manual / never：进入「待用户裁决」——**立即返回 awaiting**（2026-11-06，统一异步
+	// 执行专题稿 §10.4：不再阻塞等用户裁决；execCtx = Background，调用方 ctx 也无法打断）。
+	// 复核顺序「终态 > 已解绑 > awaiting」在 ep.mu 内原子完成：
+	//   已终态 → 就地交付真实结果（成功优先）；已解绑 → pending（DetachExec 已上报）；
+	//   否则置 awaiting（asyncReport=true）+ 发 mcp-tools-timeout 后返回 awaiting。
+	options := []string{"wait", "cancel"}
+	if mode == "manual" {
+		options = []string{"detach", "cancel"}
+	}
+	switch g.tm.enterAwaitingDecision(t, limit, options) {
+	case "terminal": // 到点同刻已完成/已取消 → 交付真实终态（不覆盖）
+		return terminal()
+	case "detached": // 到点同刻已转后台 → pending（detached 执行态已由 DetachExec 上报）
+		g.logf("[gateway] tool %s already detached at timeout (exec %s)", t.Tool, t.ID)
+		return detach()
+	}
+	// 执行态上报（P3-① 上报点 ④）：超时待用户裁决 → awaiting（层落 awaiting + exec_json 明细）
+	g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseAwaiting, map[string]any{
+		"mode": mode, "timeout_s": limit, "options": options,
+	})
+	g.emitToolsTimeout(t, limit, options)
+	return timeoutDecision{verdict: taskx.Detach, delivery: callDelivery{result: awaitingResult(t.ID, limit, options)}}
 }
 
 // emitToolsTimeout 发「到达超时、待用户裁决」下行事件（mcp-tools-timeout，fire-and-forget）：
@@ -1259,6 +1319,23 @@ func pendingResult(taskID string) map[string]any {
 	}
 }
 
+// awaitingResult 构造 manual/never 到达超时点后的**立即返回**（2026-11-06，统一异步执行
+// 专题稿 §10.4：不再阻塞等用户裁决）。structuredContent 字段只增不改（61 §5.2 形状冻结）：
+// {status:"awaiting", task_id, reason:"timeout", timeout_s, options}；不置 isError（非失败）。
+// 后续裁决（wait/detach/cancel）与终态结果均作为独立事件 / mcp-tasks-report 交付。
+func awaitingResult(taskID string, timeoutSec float64, options []string) map[string]any {
+	return map[string]any{
+		"content": []mcp.Content{&mcp.TextContent{Text: "任务等待用户裁决"}},
+		"structuredContent": map[string]any{
+			"status":    "awaiting",
+			"task_id":   taskID,
+			"reason":    "timeout",
+			"timeout_s": timeoutSec,
+			"options":   options,
+		},
+	}
+}
+
 // callResultMap 把下游 CallToolResult 转为方法结果 map（写回 v.Result）。
 func callResultMap(res *mcp.CallToolResult) map[string]any {
 	m := map[string]any{"resultType": "complete"}
@@ -1322,9 +1399,9 @@ func taskStatusMap(t *ExecTask) map[string]any {
 	if t.Error != "" {
 		m["error"] = t.Error
 	}
-	// 「超时待用户裁决」态（I-57）：仅非空时输出 awaiting，供前端切会话/刷新后恢复裁决条；
+	// 「超时待用户裁决」态（I-57）：仅 awaiting 时输出，供前端切会话/刷新后恢复裁决条；
 	// 裁决（wait/detach/cancel）或终态后已清除 → 不输出。options 与 mcp-tools-timeout 事件一致。
-	if t.awaitingOptions != nil {
+	if t.awaiting {
 		m["awaiting"] = map[string]any{
 			"reason":    "timeout",
 			"timeout_s": t.awaitingTimeoutS,
@@ -1851,27 +1928,33 @@ func (g *Gateway) monitorSpawned(name, key string, prov *proxyProvider) {
 
 // waitSpawnedRebuild 等待 Invalidate 重建窗口结束（closing 复位），报告是否应继续观测 spawned 进程。
 // 返回 true = 重建已完成且 provider 仍在注册中（调用方继续观测新进程）；false = 观测应终止
-// （网关 Stop / provider 已 Close（stopCh 关闭）/ 等待兜底超时）。带退避轮询避免瞬时忙等；
-// Invalidate 在成功/失败路径均复位 closing，故等待有界（90s 兜底防挂死）（C-37）。
+// （网关 Stop / provider 已 Close（stopCh 关闭）/ 等待兜底超时）。
+//
+// 2026-11-06（统一异步执行专题稿 §10.1）：**删除 20ms→500ms 轮询**——改为等待共享槽状态
+// 广播（sharedChanged：Invalidate/rebuildShared 复位 closing 后 broadcastShared）、provider
+// stopCh 与单个 90s 兜底 timer。醒来后重查 closing，仍为 true → 重新取通道（防「取通道」与
+// 「广播」之间的漏唤醒）。无 time.Sleep / 无 ticker。
 func (g *Gateway) waitSpawnedRebuild(prov *proxyProvider) bool {
-	delay := 20 * time.Millisecond
-	for waited := time.Duration(0); waited < 90*time.Second; waited += delay {
-		g.mu.Lock()
-		stopped := g.stopped
-		g.mu.Unlock()
-		if stopped || prov.closed() {
+	deadline := time.NewTimer(90 * time.Second)
+	defer deadline.Stop()
+	for {
+		if g.isStopped() || prov.closed() {
 			return false
 		}
 		if !prov.closing.Load() {
 			return true
 		}
-		time.Sleep(delay)
-		if delay < 500*time.Millisecond {
-			delay *= 2
-			if delay > 500*time.Millisecond {
-				delay = 500 * time.Millisecond
-			}
+		ch := prov.sharedChanged()
+		// 取到通道后重查：避免「取通道」与「closing 复位 + 广播」之间的漏唤醒。
+		if !prov.closing.Load() {
+			return true
+		}
+		select {
+		case <-ch: // closing 已复位 / 共享槽已换代 → 回到循环重查
+		case <-prov.stopCh: // provider Close（Stop/unregister）→ 停止观测
+			return false
+		case <-deadline.C: // 90s 兜底防挂死（正常情况下复位必广播）
+			return false
 		}
 	}
-	return false
 }

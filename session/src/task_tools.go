@@ -1,56 +1,13 @@
-// task 型域工具（tool_stop / tool_result）的**纯语义映射**：入参校验 + 结果文案构造。
+// task 型域工具（tool_result）的**纯语义映射**：入参校验 + 结果文案构造。
 //
 // 边界：只做「LLM 工具入参 → 内部请求」与「内部状态/计数 → 结果文本」的映射，**不含**任何
 // 副作用——任务层读（State / ExecOf）、执行侧取消、message 表读仍由宿主完成。
 // 文案 / 错误位必须与搬出前 `src/lib/llm/server/tool_task.go` 逐字节等价。
+//
+// 2026-11-04：`tool_stop` 已删除（`task_stop` 为唯一停止入口）；本文件仅保留 tool_result。
 package session
 
 import "fmt"
-
-// ToolStopRequest 是 tool_stop 的入参（校验后）。
-type ToolStopRequest struct {
-	TaskID    string
-	ProcessID int
-}
-
-// ParseToolStopArgs 校验 tool_stop 入参（**顺序即契约：process_id 先于 task_id**）。
-//
-// process_id 参数（B-01 安全）：**一律拒绝**——宿主不持有任何子进程 PID 登记面，无法校验
-// PID 归属，直接拒绝，杜绝 LLM 经任意 PID 击杀本机无关进程。终止任务请改用 task_id
-// （级联取消，含转后台执行体）。
-//
-// 返回 (请求, 错误文案, isErr)；isErr=true 时错误文案即工具返回文本。
-func ParseToolStopArgs(args map[string]any) (ToolStopRequest, string, bool) {
-	processID, _ := args["process_id"].(float64)
-	if processID > 0 {
-		return ToolStopRequest{}, fmt.Sprintf("错误: 不支持按 process_id(%d) 终止进程（本服务不登记子进程 PID，无法校验归属）；请改用 task_id 级联取消", int(processID)), true
-	}
-	taskID, _ := args["task_id"].(string)
-	if taskID == "" {
-		return ToolStopRequest{}, "错误: task_id 必填（process_id 已不支持）", true
-	}
-	return ToolStopRequest{TaskID: taskID, ProcessID: int(processID)}, "", false
-}
-
-// ToolStopAlreadyDoneText 已是不可逆终态时的返回文本（isErr=false）。
-func ToolStopAlreadyDoneText(taskID, state string) string {
-	return fmt.Sprintf("任务 %s 已结束（%s），无需停止", taskID, state)
-}
-
-// ToolStopExecUnavailableText 层持执行句柄但执行池未注入时的返回文本（isErr=true）。
-func ToolStopExecUnavailableText(taskID string) string {
-	return fmt.Sprintf("错误: 执行池不可用（未注入 sink），无法打断任务 %s", taskID)
-}
-
-// ToolStopNotFoundText 任务不存在或层/内存均判无事可取消时的返回文本（isErr=false）。
-func ToolStopNotFoundText(taskID string) string {
-	return fmt.Sprintf("任务 %s 不存在或已结束", taskID)
-}
-
-// ToolStopOKText 级联取消成功时的返回文本（isErr=false）。
-func ToolStopOKText(taskID string, cancelled int) string {
-	return fmt.Sprintf("🛑 任务 %s 已级联停止（取消 %d 个节点）", taskID, cancelled)
-}
 
 // ToolResultRequest 是 tool_result 的入参（校验后）。
 type ToolResultRequest struct {
@@ -82,8 +39,14 @@ func ToolResultCancelledText(id string) string {
 }
 
 // ToolResultRunningText 等待超时仍在运行时的返回文本（isErr=false；不取消任务）。
-func ToolResultRunningText(id string, timeoutSec float64) string {
-	return fmt.Sprintf("任务尚未结束：%s 仍在运行（已等待 %.0fs）。可再次调用 tool_result(id=%q, timeout=更长秒数) 继续等待", id, timeoutSec, id)
+// partial 可选（首个非空项 = 已产出的部分输出）：任务仍在运行时把已产出的内容一并发回，
+// 使模型不必再猜进度（2026-11-04 task_status / tool_result 统一口径）。
+func ToolResultRunningText(id string, timeoutSec float64, partial ...string) string {
+	text := fmt.Sprintf("任务尚未结束：%s 仍在运行（已等待 %.0fs）。可再次调用 tool_result(id=%q, timeout=更长秒数) 继续等待", id, timeoutSec, id)
+	if len(partial) > 0 && partial[0] != "" {
+		text += "\n\n已产出（部分）：\n" + partial[0]
+	}
+	return text
 }
 
 // ToolResultNotFoundText 未找到任务时的返回文本（isErr=true）。

@@ -209,3 +209,67 @@ func TestAutoSwitchSkipsUnknownCandidates(t *testing.T) {
 		t.Fatalf("调用次数 p1=%d p2=%d want 1/1", f.count("p1"), f.count("p2"))
 	}
 }
+
+// TestNoSwitchOrResendAfterEmitted：已向上层输出过任何事件后**绝不切换 / 重发**
+// （retry.go `emitted > 0` 分支）：p1 先投 text_delta 再返回 5xx，AutoCandidates=[p2] →
+// p2 调用 0 次、仅一条 error、无重复 text（p1 也只调用 1 次）。
+func TestNoSwitchOrResendAfterEmitted(t *testing.T) {
+	var mu sync.Mutex
+	calls := map[string]int{}
+	fa := &fakeAdapter{proto: ProtocolOpenAI}
+	fa.streamFn = func(_ context.Context, spec Spec, req Request, out chan<- Event) error {
+		mu.Lock()
+		calls[spec.Name]++
+		mu.Unlock()
+		if spec.Name == "p1" {
+			out <- Event{Type: EvTextDelta, Text: "p1-可见", Model: req.Options.Model}
+			return &Error{Kind: ErrorServer, Message: "500", Retryable: true, Status: 500}
+		}
+		out <- Event{Type: EvDone, FinishReason: "stop", Model: req.Options.Model}
+		return nil
+	}
+	r := New(Config{})
+	if err := r.registerAdapter(fa); err != nil {
+		t.Fatalf("registerAdapter: %v", err)
+	}
+	for _, s := range []Spec{
+		{Name: "p1", Protocol: ProtocolOpenAI, DefaultModel: "m1"},
+		{Name: "p2", Protocol: ProtocolOpenAI, DefaultModel: "m2"},
+	} {
+		if err := r.Register(s); err != nil {
+			t.Fatalf("Register(%q): %v", s.Name, err)
+		}
+	}
+
+	ch, err := r.Call(context.Background(), Request{Provider: "p1", Options: CallOptions{
+		MaxRetries: intp(3), Budget: 20 * time.Millisecond, AutoCandidates: []string{"p2"},
+	}})
+	if err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	evs := drain(t, ch)
+	if len(evs) != 2 || evs[0].Type != EvTextDelta || evs[1].Type != EvError {
+		t.Fatalf("事件=%+v want [text_delta, error]（已输出 → 不重发、不切换）", evs)
+	}
+	if evs[0].Text != "p1-可见" {
+		t.Fatalf("text_delta.Text=%q want p1-可见", evs[0].Text)
+	}
+	texts := 0
+	for _, ev := range evs {
+		if ev.Type == EvTextDelta {
+			texts++
+		}
+	}
+	if texts != 1 {
+		t.Fatalf("text_delta 条数=%d want 1（已可见内容不得重复）", texts)
+	}
+	if evs[1].Err == nil || evs[1].Err.Kind != ErrorServer || evs[1].Err.Status != 500 {
+		t.Fatalf("error 事件=%+v want server/500", evs[1].Err)
+	}
+	mu.Lock()
+	p1, p2 := calls["p1"], calls["p2"]
+	mu.Unlock()
+	if p1 != 1 || p2 != 0 {
+		t.Fatalf("调用次数 p1=%d p2=%d want 1/0（已输出后不切换候选）", p1, p2)
+	}
+}
