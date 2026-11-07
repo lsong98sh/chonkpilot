@@ -10,7 +10,7 @@
   `-webkit-app-region: drag` 提供窗口拖拽区；交互子元素一律 `no-drag`。
 -->
 <template>
-  <div class="toolbar ck-topbar" v-mq:[EventNames.windowToggle].dblclick @mousedown="onDragStart">
+  <div class="toolbar ck-topbar" @dblclick="onTopBarDblClick" @mousedown="onDragStart">
     <div class="ck-brand">
       <img class="ck-brand-logo" src="/chonkpilot.png" alt="ChonkPilot" draggable="false" />
     </div>
@@ -65,6 +65,12 @@ function onDragStart(e) {
   dragState = { x: e.screenX, y: e.screenY }
   window.addEventListener('mousemove', onDragMove, true)
   window.addEventListener('mouseup', onDragEnd, { capture: true, once: true })
+}
+// 双击非交互区 = 最大化/还原（复用宿主 `applyWindowCommand` 的切换语义，不自行判断
+// isMaximized）；落在按钮 / 栏条目等交互元素上时让给控件自身处理。
+function onTopBarDblClick(e) {
+  if (e.target && e.target.closest && e.target.closest(NO_DRAG)) return
+  mq.emit(EventNames.guiWindowStatus, { command: 'maximize' })
 }
 function onDragMove(e) {
   if (!dragState) return

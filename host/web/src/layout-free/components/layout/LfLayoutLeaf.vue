@@ -177,7 +177,9 @@ function onContextMenu(event) {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #fff;
+  /* 叶子 = 区块容器底：必须跟 `--lf-panel`（→ `--ck-surface`）走三主题。
+     写死 #fff 会让暗色主题下所有透明面板（对话 / 任务树 / 任务详情）露出白底。 */
+  background: var(--lf-panel);
   border: 1px solid var(--lf-border);
   overflow: hidden;
   transition: box-shadow 0.12s, border-color 0.12s, background 0.12s;
@@ -185,7 +187,7 @@ function onContextMenu(event) {
 
 .layout-leaf.selected {
   border-color: var(--lf-select-border);
-  background: #fffdf4;
+  background: var(--lf-select);
   box-shadow: inset 0 0 0 1px var(--lf-select-border), 0 0 0 2px rgba(240, 160, 0, 0.18);
   z-index: 1;
 }
@@ -194,7 +196,8 @@ function onContextMenu(event) {
    简写会把内联的 background-color（用户配置的背景色）一并重置，
    于是给「空白区域」设背景色会被这条斜纹规则整条覆盖掉 —— 只设 image 就两者共存。 */
 .layout-leaf.empty {
-  background-image: repeating-linear-gradient(45deg, #fbfcfe 0 8px, #f4f6fa 8px 16px);
+  background-image: repeating-linear-gradient(45deg,
+    var(--lf-bg) 0 8px, var(--lf-panel) 8px 16px);
 }
 
 /* 设了背景色时不要斜纹（半透明底色叠斜纹会发脏） */
@@ -213,7 +216,7 @@ function onContextMenu(event) {
   font-size: 11px;
   color: var(--lf-text-weak);
   border-bottom: 1px solid var(--lf-border);
-  background: #f7f9fc;
+  background: var(--lf-bar);
   pointer-events: none;
 }
 

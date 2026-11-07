@@ -184,7 +184,7 @@ function clearMessages() {
   height: 46px;
   padding: 0 10px;
   border-bottom: 1px solid var(--lf-border);
-  background: #fbfcfe;
+  background: var(--lf-bar);
 }
 
 .ed-head .ico {
@@ -205,7 +205,7 @@ function clearMessages() {
   display: flex;
   gap: 2px;
   margin-left: 10px;
-  background: #eef1f6;
+  background: var(--lf-bg);
   padding: 3px;
   border-radius: 8px;
 }
@@ -224,7 +224,7 @@ function clearMessages() {
 }
 
 .tab.active {
-  background: #fff;
+  background: var(--lf-panel);
   color: var(--lf-accent);
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(20, 30, 50, 0.12);
@@ -317,7 +317,7 @@ function clearMessages() {
   gap: 8px;
   padding: 8px;
   border-bottom: 1px solid var(--lf-border);
-  background: #fbfcfe;
+  background: var(--lf-bar);
 }
 
 .json-head .grow {

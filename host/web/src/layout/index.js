@@ -18,6 +18,7 @@ import { createLayoutEngine } from '../layout-free/engine.js'
 import { createLayoutTranslator, setLayoutTranslator } from './i18n.js'
 import { createLayoutPersist } from './persist.js'
 import { profileEditorSave, useProfileStore } from './profiles.js'
+import { openTabs, toggleAreaVisible } from '../layout-free/stores/actions.js'
 import { setLayoutDeps } from '../layout-free/deps.js'
 import { getHostDeps } from '../host-deps.js'
 import mq from '../utils/mq.js'
@@ -67,8 +68,15 @@ export function setupLayoutEngine(app) {
   setLayoutDeps({ editorSaveHook: profileEditorSave })
 
   // 诊断/联调入口（非业务 API；不参与任何逻辑）
+  // actions：G-89 起内部命令不再经 `lf-*` MQ 主题 → 回归用例（GUI 黑盒）需可直调域动作；
+  // 与 `profiles.apply` 同口径，仅暴露「运行态」动作（不含设计态编辑）。
   if (typeof window !== 'undefined') {
-    window.__ckLayout = { engine, persist, profiles: useProfileStore() }
+    window.__ckLayout = {
+      engine,
+      persist,
+      profiles: useProfileStore(),
+      actions: { openTabs, toggleAreaVisible },
+    }
   }
   return engine
 }

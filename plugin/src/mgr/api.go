@@ -239,6 +239,11 @@ func (m *Manager) call(ctx context.Context, id, method string, params map[string
 			return nil, errors.New("宿主未启用插件 RPC")
 		}
 		methodName, _ := params["method"].(string)
+		// 白名单 = manifest `ui.rpc` 声明（2C §4 / D13 收紧，2026-11-05）：未声明的方法一律拒绝，
+		// 避免 iframe 借通用 RPC 面调用插件任意 OnRequest 方法。
+		if !m.rpcDeclared(id, methodName) {
+			return nil, fmt.Errorf("rpc 方法未在 ui.rpc 声明: %s", methodName)
+		}
 		rpcParams, _ := params["params"].(map[string]any)
 		cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
@@ -257,6 +262,27 @@ func (m *Manager) call(ctx context.Context, id, method string, params map[string
 	default:
 		return nil, fmt.Errorf("未知 iframe 方法: %s", method)
 	}
+}
+
+// rpcDeclared 判定插件是否在 manifest `ui.rpc` 中声明了该 RPC 方法（空 = 未声明 → 拒绝）。
+func (m *Manager) rpcDeclared(id, method string) bool {
+	if method == "" {
+		return false
+	}
+	p := m.plugin(id)
+	if p == nil {
+		return false
+	}
+	mf := p.manifest()
+	if mf == nil {
+		return false
+	}
+	for _, name := range mf.UI.RPC {
+		if name == method {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) dataCall(ctx context.Context, pluginID, resource, op, instanceID string, params map[string]any, write bool) (any, error) {
@@ -372,11 +398,10 @@ func (m *Manager) registerManifest(pluginID string, raw json.RawMessage) error {
 	if err := json.Unmarshal(raw, &mf); err != nil {
 		return fmt.Errorf("manifest 解析失败: %w", err)
 	}
-	if mf.ID != "" && mf.ID != pluginID {
+	if mf.ID != pluginID {
 		m.setStatus(p, StatusError, fmt.Sprintf("manifest.id(%s) 与插件 id(%s) 不一致", mf.ID, pluginID))
 		return fmt.Errorf("manifest.id(%s) 必须等于插件 id(%s)", mf.ID, pluginID)
 	}
-	mf.ID = pluginID
 	if mf.Name == "" {
 		mf.Name = p.Meta.Name
 	}

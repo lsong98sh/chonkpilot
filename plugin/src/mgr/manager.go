@@ -114,6 +114,10 @@ type Plugin struct {
 	// `plugin-refresh` 等本批新增插件全部上报后返回（PLUGIN-LOAD-1 D6）。
 	helloSig  chan struct{}
 	helloOnce sync.Once
+	// exitSig 是**本代进程**退出的信号（每进程实例一个；`runOnce` 的 `cmd.Wait()` 返回后 close）。
+	// `stopPlugin` 据此事件驱动等待优雅退出（不再 100ms 轮询）：select exitSig / 宽限 timer / ctx。
+	// 代际保护：close 前核对 `p.exitSig == sig`，旧实例的 Wait 不会误关新实例的信号。
+	exitSig chan struct{}
 	// slotHeld：当前是否占用启动并发槽（spawn → hello 段，D9）。
 	slotHeld bool
 }
@@ -646,6 +650,9 @@ func (m *Manager) runOnce(p *Plugin) error {
 	p.pid = cmd.Process.Pid
 	p.startedAt = time.Now()
 	p.gen++
+	// 本代进程退出信号（stopPlugin 事件驱动等待；代际由 p.exitSig 指针 + gen 校验）。
+	sig := make(chan struct{})
+	p.exitSig = sig
 	p.mu.Unlock()
 
 	// 健康检查（manifest runtime.health）：连续 fail_threshold 次 ping 失败 → kill，
@@ -658,6 +665,11 @@ func (m *Manager) runOnce(p *Plugin) error {
 	close(stopHealth)
 	_ = logFile.Close()
 	p.mu.Lock()
+	// 只有**仍属本代**才 close（快速重启时新进程已换 exitSig → 旧 Wait 不得关闭新信号）。
+	if p.exitSig == sig {
+		close(sig)
+		p.exitSig = nil
+	}
 	p.cmd = nil
 	p.pid = 0
 	p.mu.Unlock()
@@ -711,6 +723,32 @@ func (m *Manager) healthLoop(p *Plugin, cmd *exec.Cmd, stop <-chan struct{}) {
 	}
 }
 
+// waitProcessExit 等**本代**进程退出信号至多 grace（事件驱动，替代原 100ms 轮询）。
+// 返回 true = 宽限期到 / manager ctx 结束 → 调用方应 Kill。
+func (m *Manager) waitProcessExit(sig <-chan struct{}, grace time.Duration) bool {
+	timer := time.NewTimer(grace)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	var ctxDone <-chan struct{}
+	if m.ctx != nil {
+		ctxDone = m.ctx.Done()
+	}
+	select {
+	case <-sig:
+		return false // 进程已退出（cmd.Wait 返回 → close exitSig）
+	case <-timer.C:
+		return true // 宽限期到 → Kill
+	case <-ctxDone:
+		return true // manager 收尾：不再等，Kill 兜底
+	}
+}
+
 func (m *Manager) stopPlugin(p *Plugin, disabled bool) {
 	p.mu.Lock()
 	if p.stopping {
@@ -729,18 +767,16 @@ func (m *Manager) stopPlugin(p *Plugin, disabled bool) {
 	if grace <= 0 {
 		grace = 5 * time.Second
 	}
-	deadline := time.Now().Add(grace)
-	for time.Now().Before(deadline) {
-		p.mu.Lock()
-		cmd := p.cmd
-		p.mu.Unlock()
-		if cmd == nil || cmd.Process == nil {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
 	p.mu.Lock()
 	cmd := p.cmd
+	sig := p.exitSig
+	p.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		// 事件驱动：等 cmd.Wait() 收尾后 close 的 exitSig；超时才 Kill（不再 Sleep 轮询）。
+		_ = m.waitProcessExit(sig, grace)
+	}
+	p.mu.Lock()
+	cmd = p.cmd
 	p.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()

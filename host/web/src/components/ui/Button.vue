@@ -53,7 +53,9 @@ defineEmits(['click'])
 .b-btn--medium { padding: 8px 16px; min-height: 32px; }
 
 .b-btn--default { background: var(--bg-secondary, #f5f5f5); border-color: var(--border, #d9d9d9); color: var(--text-primary); }
-.b-btn--primary { background: var(--accent, #409eff); color: #fff; }
+/* 主按钮前景走「强调底上的前景」语义 token（light=白 / dark·nord=深面）；
+   写死 #fff 在暗色主题的浅强调底上只有 ~2:1 对比度（THEME-1 CSS 专项）。 */
+.b-btn--primary { background: var(--accent, #409eff); color: var(--ck-accent-fg, #fff); }
 .b-btn--info { background: var(--bg-hover, #e6e6e6); color: var(--text-primary); }
 /* 危险实心填充：文字用主题最底层色（light = 纯白，与历史 #fff 完全一致；dark/nord = 深色）。
    深色主题下 --danger 本身很亮，若继续用白字对比度仅 ~2.3:1（见 20-gui §12.8）。 */

@@ -171,6 +171,7 @@ const (
 	TopicLlmInboxRevert                   = "llm-inbox-revert"
 	TopicLlmCancel                        = "llm-cancel"
 	TopicAskUserReply                     = "ask-user-reply"
+	TopicAskResolve                       = "ask-resolve"
 	TopicToolRetry                        = "tool-retry"
 	TopicTaskStop                         = "task-stop"
 	TopicTaskBackground                   = "task-background"
@@ -226,8 +227,18 @@ const (
 	TopicMcpToolsProgress                 = "mcp-tools-progress"
 	TopicMcpGatewayChanged                = "mcp-gateway-changed"
 	TopicHistoryPreToolHook               = "history-pre-tool-hook"
-	TopicCodegraphToolCall                = "codegraph-tool-call"
-	TopicVftsToolCall                     = "vfts-tool-call"
+	TopicPluginList                       = "plugin-list"
+	TopicPluginRefresh                    = "plugin-refresh"
+	TopicPluginSetEnabled                 = "plugin-set-enabled"
+	TopicPluginConfigGet                  = "plugin-config-get"
+	TopicPluginConfigSet                  = "plugin-config-set"
+	TopicPluginCommand                    = "plugin-command"
+	TopicPluginCall                       = "plugin-call"
+	TopicPluginRegistered                 = "plugin-registered"
+	TopicPluginUnregistered               = "plugin-unregistered"
+	TopicPluginStatus                     = "plugin-status"
+	TopicPluginConfigChanged              = "plugin-config-changed"
+	TopicPluginEvent                      = "plugin-event"
 	TopicVftsDictGet                      = "vfts.dict.get"
 	TopicVftsDictSet                      = "vfts.dict.set"
 	TopicVftsReindex                      = "vfts.reindex"
@@ -1013,6 +1024,7 @@ const (
 
 	// data-inbox-append · payload
 	DataInboxAppendPayloadContent        = "content"
+	DataInboxAppendPayloadDialogId       = "dialog_id"
 	DataInboxAppendPayloadEffort         = "effort"
 	DataInboxAppendPayloadIdempotencyKey = "idempotency_key"
 	DataInboxAppendPayloadInstanceId     = "instance_id"
@@ -1029,6 +1041,7 @@ const (
 	DataInboxAppendResultOk = "ok"
 
 	// data-inbox-list · payload
+	DataInboxListPayloadDialogId   = "dialog_id"
 	DataInboxListPayloadInstanceId = "instance_id"
 	DataInboxListPayloadSession    = "session"
 	DataInboxListPayloadStatus     = "status"
@@ -1039,6 +1052,7 @@ const (
 
 	// data-inbox-update · payload
 	DataInboxUpdatePayloadContent    = "content"
+	DataInboxUpdatePayloadDialogId   = "dialog_id"
 	DataInboxUpdatePayloadId         = "id"
 	DataInboxUpdatePayloadInstanceId = "instance_id"
 	DataInboxUpdatePayloadStatus     = "status"
@@ -1050,6 +1064,7 @@ const (
 
 	// data-inbox-commit · payload
 	DataInboxCommitPayloadBrief          = "brief"
+	DataInboxCommitPayloadDialogId       = "dialog_id"
 	DataInboxCommitPayloadInboxId        = "inbox_id"
 	DataInboxCommitPayloadInstanceId     = "instance_id"
 	DataInboxCommitPayloadMsg            = "msg"
@@ -1138,12 +1153,14 @@ const (
 	DataSessionGroupRoundTargetsSaveResultOk = "ok"
 
 	// data-snapshot-get · payload
+	DataSnapshotGetPayloadDialogId  = "dialog_id"
 	DataSnapshotGetPayloadSessionId = "session_id"
 
 	// data-snapshot-get · result
 	DataSnapshotGetResultSnapshot = "snapshot"
 
 	// data-snapshot-set · payload
+	DataSnapshotSetPayloadDialogId  = "dialog_id"
 	DataSnapshotSetPayloadSessionId = "session_id"
 	DataSnapshotSetPayloadSnapshot  = "snapshot"
 
@@ -1232,6 +1249,7 @@ const (
 	DataKnowledgeImportResultPaths  = "paths"
 
 	// data-tasktree-list · payload
+	DataTasktreeListPayloadDialogId      = "dialog_id"
 	DataTasktreeListPayloadIncludeClosed = "include_closed"
 	DataTasktreeListPayloadMode          = "mode"
 	DataTasktreeListPayloadTopSession    = "top_session"
@@ -1240,6 +1258,7 @@ const (
 	DataTasktreeListResultNodes = "nodes"
 
 	// data-tasktree-tasks · payload
+	DataTasktreeTasksPayloadDialogId      = "dialog_id"
 	DataTasktreeTasksPayloadIncludeClosed = "include_closed"
 	DataTasktreeTasksPayloadSessionId     = "session_id"
 	DataTasktreeTasksPayloadTopSession    = "top_session"
@@ -1248,7 +1267,8 @@ const (
 	DataTasktreeTasksResultList = "list"
 
 	// data-tasktree-delete · payload
-	DataTasktreeDeletePayloadNodeId = "node_id"
+	DataTasktreeDeletePayloadDialogId = "dialog_id"
+	DataTasktreeDeletePayloadNodeId   = "node_id"
 
 	// data-tasktree-delete · result
 	DataTasktreeDeleteResultOk = "ok"
@@ -1259,6 +1279,7 @@ const (
 	DataTasktreeUpsertPayloadContent      = "content"
 	DataTasktreeUpsertPayloadCreatedAt    = "created_at"
 	DataTasktreeUpsertPayloadDeletedAt    = "deleted_at"
+	DataTasktreeUpsertPayloadDialogId     = "dialog_id"
 	DataTasktreeUpsertPayloadDoneAt       = "done_at"
 	DataTasktreeUpsertPayloadExecJson     = "exec_json"
 	DataTasktreeUpsertPayloadFinishedAt   = "finished_at"
@@ -1407,6 +1428,13 @@ const (
 	AskUserReplyPayloadCustom        = "custom"
 	AskUserReplyPayloadDialogId      = "dialog_id"
 	AskUserReplyPayloadOwnerInstance = "owner_instance"
+
+	// ask-resolve · payload
+	AskResolvePayloadAskId  = "ask_id"
+	AskResolvePayloadReason = "reason"
+
+	// ask-resolve · result
+	AskResolveResultOk = "ok"
 
 	// tool-retry · payload
 	ToolRetryPayloadInstanceId = "instance_id"
@@ -1888,25 +1916,70 @@ const (
 	HistoryPreToolHookPayloadTool       = "tool"
 	HistoryPreToolHookPayloadTouchFiles = "touch_files"
 
-	// codegraph-tool-call · payload
-	CodegraphToolCallPayloadArgs    = "args"
-	CodegraphToolCallPayloadContext = "context"
-	CodegraphToolCallPayloadTool    = "tool"
+	// plugin-list · result
+	PluginListResultPlugins = "plugins"
 
-	// codegraph-tool-call · result
-	CodegraphToolCallResultContent    = "content"
-	CodegraphToolCallResultIsError    = "isError"
-	CodegraphToolCallResultResultType = "resultType"
+	// plugin-refresh · result
+	PluginRefreshResultPlugins = "plugins"
 
-	// vfts-tool-call · payload
-	VftsToolCallPayloadArgs    = "args"
-	VftsToolCallPayloadContext = "context"
-	VftsToolCallPayloadTool    = "tool"
+	// plugin-set-enabled · payload
+	PluginSetEnabledPayloadEnabled = "enabled"
+	PluginSetEnabledPayloadId      = "id"
 
-	// vfts-tool-call · result
-	VftsToolCallResultContent    = "content"
-	VftsToolCallResultIsError    = "isError"
-	VftsToolCallResultResultType = "resultType"
+	// plugin-set-enabled · result
+	PluginSetEnabledResultEnabled = "enabled"
+	PluginSetEnabledResultId      = "id"
+	PluginSetEnabledResultOk      = "ok"
+
+	// plugin-config-get · payload
+	PluginConfigGetPayloadId = "id"
+
+	// plugin-config-get · result
+	PluginConfigGetResultFields = "fields"
+	PluginConfigGetResultValues = "values"
+
+	// plugin-config-set · payload
+	PluginConfigSetPayloadId     = "id"
+	PluginConfigSetPayloadValues = "values"
+
+	// plugin-config-set · result
+	PluginConfigSetResultId = "id"
+	PluginConfigSetResultOk = "ok"
+
+	// plugin-command · payload
+	PluginCommandPayloadId     = "id"
+	PluginCommandPayloadName   = "name"
+	PluginCommandPayloadParams = "params"
+
+	// plugin-command · result
+	PluginCommandResultOk     = "ok"
+	PluginCommandResultResult = "result"
+
+	// plugin-call · payload
+	PluginCallPayloadId     = "id"
+	PluginCallPayloadMethod = "method"
+	PluginCallPayloadParams = "params"
+
+	// plugin-registered · event
+	PluginRegisteredEventPlugin = "plugin"
+
+	// plugin-unregistered · event
+	PluginUnregisteredEventId = "id"
+
+	// plugin-status · event
+	PluginStatusEventDetail = "detail"
+	PluginStatusEventId     = "id"
+	PluginStatusEventStatus = "status"
+
+	// plugin-config-changed · event
+	PluginConfigChangedEventId   = "id"
+	PluginConfigChangedEventKeys = "keys"
+
+	// plugin-event · event
+	PluginEventEventId         = "id"
+	PluginEventEventInstanceId = "instance_id"
+	PluginEventEventPayload    = "payload"
+	PluginEventEventTopic      = "topic"
 
 	// vfts.dict.get · payload
 	VftsDictGetPayloadInstanceId = "instance_id"
@@ -2021,6 +2094,7 @@ const (
 	FieldDeletedAt           = "deleted_at"
 	FieldDescription         = "description"
 	FieldDestDir             = "dest_dir"
+	FieldDetail              = "detail"
 	FieldDialogId            = "dialog_id"
 	FieldDictDir             = "dict_dir"
 	FieldDiffs               = "diffs"
@@ -2029,6 +2103,7 @@ const (
 	FieldDoc                 = "doc"
 	FieldDoneAt              = "done_at"
 	FieldEffort              = "effort"
+	FieldEnabled             = "enabled"
 	FieldError               = "error"
 	FieldErrors              = "errors"
 	FieldExcludeTurn         = "exclude_turn"
@@ -2083,6 +2158,7 @@ const (
 	FieldMessage             = "message"
 	FieldMessageId           = "message_id"
 	FieldMessages            = "messages"
+	FieldMethod              = "method"
 	FieldMimetype            = "mimetype"
 	FieldMinimized           = "minimized"
 	FieldMode                = "mode"
@@ -2111,6 +2187,7 @@ const (
 	FieldOverwrite           = "overwrite"
 	FieldOwner               = "owner"
 	FieldOwnerInstance       = "owner_instance"
+	FieldParams              = "params"
 	FieldParent              = "parent"
 	FieldParentId            = "parent_id"
 	FieldParentInstance      = "parent_instance"
@@ -2123,6 +2200,7 @@ const (
 	FieldPendingOnly         = "pending_only"
 	FieldPlaybook            = "playbook"
 	FieldPlugin              = "plugin"
+	FieldPlugins             = "plugins"
 	FieldPreHookSubject      = "pre_hook_subject"
 	FieldProbe               = "probe"
 	FieldProgress            = "progress"
@@ -2144,6 +2222,7 @@ const (
 	FieldRemovedTools        = "removed_tools"
 	FieldResource            = "resource"
 	FieldResources           = "resources"
+	FieldResult              = "result"
 	FieldResultDigest        = "result_digest"
 	FieldResultSummary       = "result_summary"
 	FieldResultType          = "resultType"
@@ -2195,6 +2274,7 @@ const (
 	FieldToolCallStatus      = "tool_call_status"
 	FieldTools               = "tools"
 	FieldTopSession          = "top_session"
+	FieldTopic               = "topic"
 	FieldTotal               = "total"
 	FieldTouchFiles          = "touch_files"
 	FieldTransport           = "transport"
@@ -2213,6 +2293,7 @@ const (
 	FieldUser                = "user"
 	FieldUserDict            = "user_dict"
 	FieldUserDictPath        = "user_dict_path"
+	FieldValues              = "values"
 	FieldWaiting             = "waiting"
 	FieldWidgetId            = "widget_id"
 	FieldWindow              = "window"

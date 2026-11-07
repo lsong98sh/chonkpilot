@@ -99,6 +99,10 @@ func TestRegisterManifestMergesReported(t *testing.T) {
 	if err := m.registerManifest("demo", json.RawMessage(`{"id":"other"}`)); err == nil {
 		t.Fatalf("manifest.id 与插件 id 不一致应报错")
 	}
+	// id 缺失同样拒绝（D13：上报 id 必须等于插件 id，空值不得默认放行）。
+	if err := m.registerManifest("demo", json.RawMessage(`{"name":"演示"}`)); err == nil {
+		t.Fatalf("manifest.id 缺失应报错")
+	}
 }
 
 // writePluginMeta 写一个极简 plugin.json（D12：id + cmd）。

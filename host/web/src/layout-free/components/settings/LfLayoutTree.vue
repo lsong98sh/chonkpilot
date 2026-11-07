@@ -198,7 +198,7 @@ function onContext(event) {
 .badge {
   font-size: 10px;
   color: var(--lf-text-weak);
-  background: #eef1f6;
+  background: var(--lf-bg);
   border-radius: 8px;
   padding: 0 5px;
   flex: none;

@@ -94,7 +94,7 @@ function onRootContext(event) {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: #fff;
+  background: var(--lf-panel);
   border-right: 1px solid var(--lf-border);
 }
 
@@ -113,7 +113,7 @@ function onRootContext(event) {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #fff;
+  background: var(--lf-panel);
   border: 1px solid var(--lf-border);
   border-radius: 8px;
   overflow: hidden;
@@ -122,7 +122,7 @@ function onRootContext(event) {
 .le-settings {
   flex: 1;
   min-height: 0;
-  background: #fff;
+  background: var(--lf-panel);
   border: 1px solid var(--lf-border);
   border-radius: 8px;
   overflow: hidden;
@@ -136,7 +136,7 @@ function onRootContext(event) {
   height: 30px;
   padding: 0 8px;
   border-bottom: 1px solid var(--lf-border);
-  background: #fbfcfe;
+  background: var(--lf-bar);
   font-size: 11px;
 }
 
@@ -163,14 +163,14 @@ function onRootContext(event) {
   gap: 6px;
   padding: 6px;
   border-top: 1px solid var(--lf-border);
-  background: #fbfcfe;
+  background: var(--lf-bar);
 }
 
 .preview-body {
   flex: 1;
   min-height: 0;
   padding: 8px;
-  background: #eef1f6;
+  background: var(--lf-bg);
   display: flex;
 }
 

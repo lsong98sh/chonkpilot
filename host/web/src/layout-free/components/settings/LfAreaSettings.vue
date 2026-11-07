@@ -583,7 +583,7 @@ function onTabs(next) {
   height: 32px;
   padding: 0 10px;
   border-bottom: 1px solid var(--lf-border);
-  background: #fbfcfe;
+  background: var(--lf-bar);
 }
 
 .as-head .grow {
@@ -599,7 +599,7 @@ function onTabs(next) {
   display: inline-flex;
   gap: 2px;
   margin-left: 10px;
-  background: #eef1f6;
+  background: var(--lf-bg);
   padding: 2px;
   border-radius: 7px;
 }
@@ -619,7 +619,7 @@ function onTabs(next) {
 }
 
 .as-tab.active {
-  background: #fff;
+  background: var(--lf-panel);
   color: var(--lf-accent);
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(20, 30, 50, 0.12);

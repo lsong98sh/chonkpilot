@@ -122,7 +122,7 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: var(--lf-text-weak);
   border-bottom: 1px solid var(--lf-border);
-  background: #f7f9fc;
+  background: var(--lf-bar);
 }
 
 .v-title {

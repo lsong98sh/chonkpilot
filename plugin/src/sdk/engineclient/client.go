@@ -49,7 +49,20 @@ type Options struct {
 type Client struct {
 	opts Options
 	seq  int64
-	mu   sync.Mutex // 保护 spawn（避免并发重复拉起）
+	mu   sync.Mutex // 保护 spawn / starting（避免并发重复拉起）
+	// starting = 当前在飞的「拉起 + 就绪探测」（nil = 无）。并发 Ensure 复用同一 startup，
+	// 不再各自 spawn（保留原先「锁内二次 ping」的语义，并消除重复 spawn 窗口）。
+	starting *startupState
+
+	// pingFn / spawnFn 是测试注入点（nil = 真实 UDS ping / exec spawn）。
+	pingFn  func(ctx context.Context) error
+	spawnFn func() error
+}
+
+// startupState 是一次「拉起 + 等待引擎就绪」的共享结果。
+type startupState struct {
+	ready chan struct{} // 探测结束（成功 / 失败 / 超时）时 close
+	err   error         // 探测结果；nil = 就绪
 }
 
 // New 构造引擎客户端。
@@ -78,30 +91,128 @@ func DefaultSocket(name string) string {
 	return filepath.Join(base, "chonkpilot", "plugins", name)
 }
 
-// Ensure 保证引擎在监听：先 ping，失败则拉起同目录 exe 并轮询。
+// ping 探测引擎是否在监听（测试可替换 pingFn）。
+func (c *Client) ping(ctx context.Context) error {
+	if c.pingFn != nil {
+		return c.pingFn(ctx)
+	}
+	_, err := c.Call(ctx, "ping", nil)
+	return err
+}
+
+// spawnProcess 拉起引擎进程（测试可替换 spawnFn）。
+func (c *Client) spawnProcess() error {
+	if c.spawnFn != nil {
+		return c.spawnFn()
+	}
+	return c.spawn()
+}
+
+// Ensure 保证引擎在监听（事件驱动，异步改造 §10.1）：
+//
+//	① 先 ping 一次（已就绪直接返回）；
+//	② 未就绪 → 由一个共享 startup 在**后台 goroutine** 里 spawn + 退避探测就绪
+//	  （100ms → 200ms → … → 1s），探测结果写回 ready 通道；
+//	③ 本调用只 select(ready / ctx / StartTimeout 单个 timer)，**不再固定 Sleep 300ms**。
+//
+// 并发 Ensure 复用同一 startup（锁内二次 ping + starting 检查），不会重复 spawn。
 func (c *Client) Ensure(ctx context.Context) error {
-	if _, err := c.Call(ctx, "ping", nil); err == nil {
+	if c.ping(ctx) == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	c.mu.Lock()
 	// 二次检查：并发调用时可能已被另一个 goroutine 拉起。
-	if _, err := c.Call(ctx, "ping", nil); err == nil {
+	if c.ping(ctx) == nil {
 		c.mu.Unlock()
 		return nil
 	}
-	serr := c.spawn()
-	c.mu.Unlock()
-	if serr != nil {
-		return serr
+	st := c.starting
+	launch := st == nil
+	if launch {
+		st = &startupState{ready: make(chan struct{})}
+		c.starting = st
 	}
-	deadline := time.Now().Add(c.opts.StartTimeout)
-	for time.Now().Before(deadline) {
-		time.Sleep(300 * time.Millisecond)
-		if _, err := c.Call(ctx, "ping", nil); err == nil {
-			return nil
+	c.mu.Unlock()
+
+	if launch {
+		go c.startup(st)
+	}
+
+	timer := time.NewTimer(c.opts.StartTimeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case <-st.ready:
+		return st.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return fmt.Errorf("引擎未就绪（exe=%s socket=%s）", c.opts.Exe, c.opts.Socket)
+	}
+}
+
+// startup 是后台「拉起 + 就绪探测」goroutine：每次探测间隔指数退避（100ms → 1s 封顶），
+// 成功 / 失败 / StartTimeout 到点 → finishStartup（close ready，唤醒全部等待者）。
+func (c *Client) startup(st *startupState) {
+	if err := c.spawnProcess(); err != nil {
+		c.finishStartup(st, err)
+		return
+	}
+	backoff := 100 * time.Millisecond
+	const maxBackoff = time.Second
+	// 探测总预算 = StartTimeout：每次 ping 的拨号/读写也受此 ctx deadline 约束，
+	// 避免单次 Call 的 120s Timeout 盖过就绪上限。
+	probeCtx, cancel := context.WithTimeout(context.Background(), c.opts.StartTimeout)
+	defer cancel()
+	deadline := time.NewTimer(c.opts.StartTimeout)
+	defer func() {
+		if !deadline.Stop() {
+			select {
+			case <-deadline.C:
+			default:
+			}
+		}
+	}()
+
+	for {
+		if c.ping(probeCtx) == nil {
+			c.finishStartup(st, nil)
+			return
+		}
+		wait := time.NewTimer(backoff)
+		select {
+		case <-wait.C:
+		case <-deadline.C:
+			_ = wait.Stop()
+			c.finishStartup(st, fmt.Errorf("引擎未就绪（exe=%s socket=%s）", c.opts.Exe, c.opts.Socket))
+			return
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
 		}
 	}
-	return fmt.Errorf("引擎未就绪（exe=%s socket=%s）", c.opts.Exe, c.opts.Socket)
+}
+
+// finishStartup 收口共享 startup：写结果、清空 starting（后续 Ensure 可重新拉起）、close ready。
+func (c *Client) finishStartup(st *startupState, err error) {
+	c.mu.Lock()
+	if c.starting == st {
+		c.starting = nil
+	}
+	st.err = err
+	c.mu.Unlock()
+	close(st.ready)
 }
 
 func (c *Client) spawn() error {

@@ -41,7 +41,7 @@ const root = computed(() => props.layout)
 }
 
 .free-layout.is-preview {
-  background: #eef1f6;
+  background: var(--lf-bg);
   padding: 6px;
   border-radius: 8px;
 }

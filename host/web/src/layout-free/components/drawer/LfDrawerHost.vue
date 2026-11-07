@@ -215,7 +215,8 @@ function currentView(item) {
   position: fixed;
   display: flex;
   flex-direction: column;
-  background: #fff;
+  /* 抽屉面跟主题（`--lf-panel` → `--ck-surface`）；写死 #fff 会让暗色主题整块白。 */
+  background: var(--lf-panel);
   box-shadow: 0 12px 44px rgba(16, 26, 44, 0.28);
   overflow: hidden;
 }
@@ -256,7 +257,7 @@ function currentView(item) {
   height: 32px;
   padding: 0 8px 0 12px;
   border-bottom: 1px solid var(--lf-border);
-  background: #f7f9fc;
+  background: var(--lf-bar);
 }
 
 .drawer-head .ttl {
@@ -278,8 +279,8 @@ function currentView(item) {
 }
 
 .d-btn:hover {
-  background: #e2e7f0;
-  color: #d33;
+  background: var(--lf-tree-hover);
+  color: var(--ck-danger, #d33);
 }
 
 .drawer-tabs {
@@ -289,7 +290,7 @@ function currentView(item) {
   gap: 2px;
   padding: 3px 6px 0;
   border-bottom: 1px solid var(--lf-border);
-  background: #f3f5f9;
+  background: var(--lf-bg);
   overflow-x: auto;
 }
 
@@ -301,14 +302,14 @@ function currentView(item) {
   border: 1px solid transparent;
   border-bottom: none;
   border-radius: 6px 6px 0 0;
-  background: #e8ecf3;
+  background: var(--lf-tree-hover);
   color: var(--lf-text-weak);
   font-size: 12px;
   white-space: nowrap;
 }
 
 .drawer-tab.active {
-  background: #fff;
+  background: var(--lf-panel);
   color: var(--lf-text);
   font-weight: 600;
   border-color: var(--lf-border);

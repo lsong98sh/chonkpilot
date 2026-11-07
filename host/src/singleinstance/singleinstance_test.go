@@ -1,10 +1,15 @@
 package singleinstance
 
 import (
+	"bufio"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -104,33 +109,160 @@ func TestAcquireConcurrentOnlyOneWins(t *testing.T) {
 	withTempLocalAppData(t)
 	root := filepath.Join(t.TempDir(), ".chonkpilot")
 
-	const n = 4
+	const n = 8
+	start := make(chan struct{})
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	wins, dup := 0, 0
-	insts := make([]*Instance, 0, n)
+	var other []error
+	insts := make([]*Instance, 0, 1)
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			<-start
 			inst, err := Acquire(root)
 			mu.Lock()
 			defer mu.Unlock()
-			if err == nil {
+			switch {
+			case err == nil:
 				wins++
 				insts = append(insts, inst)
-			} else if errors.Is(err, ErrAlreadyRunning) {
+			case errors.Is(err, ErrAlreadyRunning):
 				dup++
+			default:
+				other = append(other, err)
 			}
 		}()
 	}
+	close(start)
 	wg.Wait()
-	for _, i := range insts {
-		_ = i.Close()
+
+	if len(other) != 0 {
+		t.Fatalf("败者必须得到明确的 ErrAlreadyRunning，不得是清理/设施错误：%v", other)
 	}
-	if wins != 1 {
-		t.Fatalf("并发双启应只有一个赢家，wins=%d dup=%d", wins, dup)
+	if wins != 1 || dup != n-1 {
+		t.Fatalf("并发双启应恰好一个赢家、其余均为重复：wins=%d dup=%d other=%d", wins, dup, len(other))
 	}
+	if len(insts) != 1 {
+		t.Fatalf("赢家实例数应为 1，实际 %d", len(insts))
+	}
+	if err := insts[0].Close(); err != nil {
+		t.Fatalf("Close 赢家: %v", err)
+	}
+	// 锁释放后，新的 acquire 必须成功（不能残留在「永远判重」状态）。
+	again, err := Acquire(root)
+	if err != nil {
+		t.Fatalf("锁释放后应可再次获取: %v", err)
+	}
+	if !dialOK(again.Path()) {
+		t.Fatalf("再次获取的实例应可 dial: %s", again.Path())
+	}
+	if err := again.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestAcquireResidualSocketAndLockRecovered：进程崩溃后 socket 与仲裁锁文件都残留
+// （锁已随进程由内核释放），新进程必须能回收并取得单例。
+func TestAcquireResidualSocketAndLockRecovered(t *testing.T) {
+	withTempLocalAppData(t)
+	root := filepath.Join(t.TempDir(), ".chonkpilot")
+	p := Path(root)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{p, lockPath(p)} {
+		if err := os.WriteFile(f, []byte("stale"), 0o644); err != nil {
+			t.Fatalf("写残留 %s: %v", f, err)
+		}
+	}
+	inst, err := Acquire(root)
+	if err != nil {
+		t.Fatalf("残留 socket + 锁文件应可回收: %v", err)
+	}
+	if !dialOK(p) {
+		t.Fatal("回收后实例应可 dial")
+	}
+	_ = inst.Close()
+}
+
+// TestAcquireAfterHolderProcessExit：真实跨进程验证 —— 持锁进程存活期间新进程只能
+// 得到 ErrAlreadyRunning；持锁进程不 Close 直接退出（模拟崩溃）后 socket 文件残留，
+// OS 锁由内核释放，新进程必须能回收并取得单例。
+func TestAcquireAfterHolderProcessExit(t *testing.T) {
+	withTempLocalAppData(t)
+	root := filepath.Join(t.TempDir(), ".chonkpilot")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("定位测试二进制: %v", err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestAcquireHelperProcess$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "CHONKPILOT_SI_HELPER=1", "CHONKPILOT_SI_ROOT="+root)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("启动持锁子进程: %v", err)
+	}
+	ready := make(chan struct{})
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			if strings.TrimSpace(sc.Text()) == "READY" {
+				close(ready)
+			}
+		}
+	}()
+	select {
+	case <-ready:
+	case <-time.After(15 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("15s 内未等到持锁子进程 READY")
+	}
+
+	if _, err := Acquire(root); !errors.Is(err, ErrAlreadyRunning) {
+		_ = cmd.Process.Kill()
+		t.Fatalf("持锁进程存活时应返回 ErrAlreadyRunning，实际 %v", err)
+	}
+
+	// 关闭 stdin → 子进程返回且故意不 Close：socket 文件残留、进程退出时 OS 释放锁。
+	_ = stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("持锁子进程退出: %v", err)
+	}
+
+	inst, err := Acquire(root)
+	if err != nil {
+		t.Fatalf("持锁进程退出后应可回收残留 socket: %v", err)
+	}
+	if !dialOK(inst.Path()) {
+		t.Fatalf("回收后的实例应可 dial: %s", inst.Path())
+	}
+	_ = inst.Close()
+}
+
+// TestAcquireHelperProcess 是 TestAcquireAfterHolderProcessExit 的子进程夹具：
+// 取到单例后打印 READY 并阻塞在 stdin；返回时故意不 Close（模拟进程退出/崩溃）。
+func TestAcquireHelperProcess(t *testing.T) {
+	if os.Getenv("CHONKPILOT_SI_HELPER") != "1" {
+		return
+	}
+	inst, err := Acquire(os.Getenv("CHONKPILOT_SI_ROOT"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "helper Acquire: %v\n", err)
+		os.Exit(2)
+	}
+	fmt.Println("READY")
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	_ = inst.Path() // 保证实例存活到进程退出（阻止过早被 GC finalizer 关闭）
 }
 
 // TestSendDeliversCommand：第二实例 Send → 既有实例 handler 收到同一条命令。

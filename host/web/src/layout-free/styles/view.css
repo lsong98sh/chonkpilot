@@ -3,7 +3,7 @@
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  background: #fff;
+  background: var(--lf-panel);
 }
 
 .v-head {
@@ -12,7 +12,7 @@
   gap: 6px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--lf-border);
-  background: #fafbfd;
+  background: var(--lf-bar);
   flex: none;
 }
 
@@ -44,7 +44,7 @@
   padding: 4px 8px;
   font-size: 11px;
   color: var(--lf-text-weak);
-  background: #fafbfd;
+  background: var(--lf-bar);
 }
 
 .row {
@@ -76,7 +76,7 @@
   border-radius: 6px;
   padding: 8px;
   margin-bottom: 8px;
-  background: #fff;
+  background: var(--lf-panel);
 }
 
 .card h4 {
@@ -113,12 +113,12 @@
 .bubble.me {
   align-self: flex-end;
   background: var(--lf-accent-soft);
-  border: 1px solid #c9d8ff;
+  border: 1px solid var(--lf-border);
 }
 
 .bubble.ai {
   align-self: flex-start;
-  background: #f4f6f9;
+  background: var(--lf-bg);
   border: 1px solid var(--lf-border);
 }
 
@@ -127,7 +127,7 @@
   gap: 6px;
   padding: 6px 8px;
   border-top: 1px solid var(--lf-border);
-  background: #fafbfd;
+  background: var(--lf-bar);
 }
 
 .composer input {

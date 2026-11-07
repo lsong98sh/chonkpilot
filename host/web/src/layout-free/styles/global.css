@@ -52,7 +52,7 @@ textarea {
   padding: 0 10px;
   border: 1px solid var(--lf-border-strong);
   border-radius: var(--lf-radius);
-  background: #fff;
+  background: var(--lf-panel);
   color: var(--lf-text);
   display: inline-flex;
   align-items: center;
@@ -67,12 +67,12 @@ textarea {
 .lf-btn.primary {
   background: var(--lf-accent);
   border-color: var(--lf-accent);
-  color: #fff;
+  color: var(--ck-accent-fg, #fff);
 }
 
 .lf-btn.primary:hover {
   filter: brightness(1.08);
-  color: #fff;
+  color: var(--ck-accent-fg, #fff);
 }
 
 .lf-btn.ghost {
@@ -103,7 +103,7 @@ textarea {
   padding: 0 8px;
   border: 1px solid var(--lf-border-strong);
   border-radius: var(--lf-radius);
-  background: #fff;
+  background: var(--lf-bg);
   width: 100%;
 }
 
