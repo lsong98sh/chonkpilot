@@ -4,7 +4,7 @@
 //
 // 用 Win32 Shell_NotifyIcon 实现**零第三方依赖**的托盘图标：
 //   - 双击图标 → OnDoubleClick；
-//   - 右键 → 菜单「显示日志 / 打开项目 / 项目列表 / 退出」。
+//   - 右键 → 菜单「显示日志 / 打开目录（最近目录 + 其他…）/ 项目列表 / 退出」。
 //
 // 线程约束：Win32 消息循环必须跑在**同一 OS 线程**且该线程锁定（runtime.LockOSThread）；
 // 故本包在独立 goroutine 内创建隐藏窗口 + 跑 GetMessage 循环，stop 时 PostQuitMessage。
@@ -16,6 +16,7 @@ package tray
 import (
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -33,12 +34,16 @@ type Callbacks struct {
 	OnDoubleClick func()
 	// OnShowLog：右键菜单「显示日志」。
 	OnShowLog func()
-	// OnOpenProject：右键菜单「打开项目…」。
+	// OnOpenProject：右键菜单「打开目录 → 其他…」（弹系统目录选择框）。
 	OnOpenProject func()
 	// OnExit：右键菜单「退出」（关闭所有窗口 + 停 server）。
 	OnExit func()
 	// ListProjects：菜单展开时取当前已打开项目（每次现取，保证新鲜）。
 	ListProjects func() []Instance
+	// ListRecentDirs：菜单展开时取「最近打开的目录」（最近在前；每次现取，失效项由调用方过滤）。
+	ListRecentDirs func() []string
+	// OnPickRecentDir：点选「打开目录」子菜单里的最近目录 → 打开该项目。
+	OnPickRecentDir func(dir string)
 	// OnPickProject：菜单点选某项目 → 激活其主窗口。
 	OnPickProject func(id string)
 	// Tip 是托盘悬停提示（空 = 缺省）。
@@ -88,6 +93,7 @@ const (
 	mfString       = 0x00000000
 	mfSeparator    = 0x00000800
 	mfGrayed       = 0x00000001
+	mfPopup        = 0x00000010
 	tpmRightButton = 0x00000002
 	tpmReturnCmd   = 0x00000100
 
@@ -102,9 +108,10 @@ const (
 
 	// 菜单命令 id 段。
 	cmdShowLog     = 1
-	cmdOpenProject = 2
 	cmdExit        = 3
-	cmdProjectBase = 1000
+	cmdProjectBase = 1000 // 已打开项目：1000 + i
+	cmdOpenOther   = 1999 // 「打开目录 → 其他…」
+	cmdRecentBase  = 2000 // 最近目录：2000 + i（与项目段、其他项均不重叠）
 )
 
 // notifyIconDataW 是 NOTIFYICONDATAW（字段与 winuser.h 逐字对应）。
@@ -329,7 +336,7 @@ func trayProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 	return ret
 }
 
-// showMenu 弹出右键菜单（显示日志 / 打开项目 / 项目列表 / 退出），处理点选。
+// showMenu 弹出右键菜单（显示日志 / 打开目录〔最近目录 + 其他…〕/ 项目列表 / 退出），处理点选。
 func (t *tray) showMenu() {
 	hMenu, _, _ := procCreatePopupMenu.Call()
 	if hMenu == 0 {
@@ -338,26 +345,47 @@ func (t *tray) showMenu() {
 	defer procDestroyMenu.Call(hMenu)
 
 	if t.cb.OnShowLog != nil {
-		procAppendMenuW.Call(hMenu, mfString, cmdShowLog, uintptr(unsafe.Pointer(utf16Ptr("显示日志"))))
+		appendMenu(hMenu, mfString, cmdShowLog, "显示日志")
 	}
-	if t.cb.OnOpenProject != nil {
-		procAppendMenuW.Call(hMenu, mfString, cmdOpenProject, uintptr(unsafe.Pointer(utf16Ptr("打开项目…"))))
+
+	// 「打开目录」= 二级菜单：最近目录（最新在前）+ 最底部「其他…」（弹目录选择框）。
+	// 最近目录取调用方现取的快照（调用方过滤不存在的目录）；空 → 一条灰置占位。
+	recents := []string{}
+	if t.cb.ListRecentDirs != nil {
+		recents = t.cb.ListRecentDirs()
 	}
-	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
+	hOpen, _, _ := procCreatePopupMenu.Call()
+	if hOpen != 0 {
+		if len(recents) == 0 {
+			appendMenu(hOpen, mfString|mfGrayed, 0, "（无最近目录）")
+		} else {
+			for i, dir := range recents {
+				appendMenu(hOpen, mfString, uintptr(cmdRecentBase+i), menuLabel(dir))
+			}
+		}
+		appendMenu(hOpen, mfSeparator, 0, "")
+		appendMenu(hOpen, mfString, cmdOpenOther, "其他…")
+		// 追加为二级菜单（MF_POPUP 的 id 参数 = 子菜单句柄；随父菜单 DestroyMenu 一并释放）。
+		appendMenu(hMenu, mfPopup, hOpen, "打开目录")
+	} else if t.cb.OnOpenProject != nil {
+		// 创建子菜单失败（极端资源耗尽）→ 退回单条入口，功能不丢。
+		appendMenu(hMenu, mfString, cmdOpenOther, "打开目录…")
+	}
+	appendMenu(hMenu, mfSeparator, 0, "")
 
 	projects := []Instance{}
 	if t.cb.ListProjects != nil {
 		projects = t.cb.ListProjects()
 	}
 	if len(projects) == 0 {
-		procAppendMenuW.Call(hMenu, mfString|mfGrayed, 0, uintptr(unsafe.Pointer(utf16Ptr("（无已打开项目）"))))
+		appendMenu(hMenu, mfString|mfGrayed, 0, "（无已打开项目）")
 	} else {
 		for i, p := range projects {
-			procAppendMenuW.Call(hMenu, mfString, uintptr(cmdProjectBase+i), uintptr(unsafe.Pointer(utf16Ptr(p.Title))))
+			appendMenu(hMenu, mfString, uintptr(cmdProjectBase+i), menuLabel(p.Title))
 		}
 	}
-	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
-	procAppendMenuW.Call(hMenu, mfString, cmdExit, uintptr(unsafe.Pointer(utf16Ptr("退出"))))
+	appendMenu(hMenu, mfSeparator, 0, "")
+	appendMenu(hMenu, mfString, cmdExit, "退出")
 
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -372,9 +400,14 @@ func (t *tray) showMenu() {
 		if t.cb.OnShowLog != nil {
 			go t.cb.OnShowLog()
 		}
-	case cmd == cmdOpenProject:
+	case cmd == cmdOpenOther:
 		if t.cb.OnOpenProject != nil {
 			go t.cb.OnOpenProject()
+		}
+	case cmd >= cmdRecentBase && int(cmd-cmdRecentBase) < len(recents):
+		dir := recents[cmd-cmdRecentBase]
+		if t.cb.OnPickRecentDir != nil {
+			go t.cb.OnPickRecentDir(dir)
 		}
 	case cmd == cmdExit:
 		if t.cb.OnExit != nil {
@@ -386,4 +419,18 @@ func (t *tray) showMenu() {
 			go t.cb.OnPickProject(id)
 		}
 	}
+}
+
+// appendMenu 追加一条菜单项：text 空 = 无文本（分隔线等）；flags 决定普通 / 灰置 / 二级菜单。
+func appendMenu(hMenu uintptr, flags uintptr, id uintptr, text string) {
+	var p uintptr
+	if text != "" {
+		p = uintptr(unsafe.Pointer(utf16Ptr(text)))
+	}
+	procAppendMenuW.Call(hMenu, flags, id, p)
+}
+
+// menuLabel 转义 Win32 菜单的加速键前缀 `&`（目录名 / 项目标题可能含 &，如 "R&D"）。
+func menuLabel(s string) string {
+	return strings.ReplaceAll(s, "&", "&&")
 }

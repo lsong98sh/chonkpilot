@@ -14,18 +14,46 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Tool 是一条已解析的工具契约。
+//
+// 字段对应 `.tool.md` 的 `# 基本信息` YAML 头；未声明的行为字段在 Parse 时填默认值：
+// async=auto、timeout=30、on_timeout=background。*Set 用于区分「契约显式声明」与「默认值」，
+// gateway/UI 据此计算 source（md/default）。
 type Tool struct {
 	Name        string
 	Title       string
 	Description string
 	Hot         bool
-	Schema      map[string]any
+	HotSet      bool
+	Category    string
+
+	Async        string // sync | async | auto | manual（兼容 never→sync / always→async）
+	AsyncSet     bool
+	Timeout      int // 秒；0 = 无超时；默认 30
+	TimeoutSet   bool
+	OnTimeout    string // fail | background（background = 转异步）；默认 background
+	OnTimeoutSet bool
+	// TouchFiles（touch_files: true|false）：该工具是否会在**项目工作区**产生文件变动
+	// （true = 涉及 → 前置打点钩子打检查点；false = 不涉及 → 直接放行）。
+	// 仅显式声明时写入 `_meta.touch_files`（缺省 = 未声明，由 gateway 回落来源启发式）。
+	TouchFiles    bool
+	TouchFilesSet bool
+	PolicyLock    bool // true = 界面不可覆盖（ask_user / task_status）
+
+	Idempotent    bool
+	IdempotentSet bool
+	Output        string // stdout | code | file
+	OutputSet     bool
+	Runtime       string
+	Args          string
+
+	Schema map[string]any
 }
 
 // Handler 执行一次工具调用：返回文本 + 是否错误。
@@ -75,7 +103,43 @@ func Parse(text string) (Tool, error) {
 			case "title":
 				t.Title = v
 			case "hot":
-				t.Hot = strings.EqualFold(v, "true")
+				t.Hot, t.HotSet = parseBool(v)
+			case "category":
+				t.Category = v
+			case "async":
+				a, ok := normalizeAsync(v)
+				if !ok {
+					return t, fmt.Errorf("async 取值非法: %q（支持 sync|async|auto|manual；兼容 never|always）", v)
+				}
+				t.Async, t.AsyncSet = a, true
+			case "timeout":
+				n, err := parseTimeout(v)
+				if err != nil {
+					return t, err
+				}
+				t.Timeout, t.TimeoutSet = n, true
+			case "on_timeout":
+				o, ok := normalizeOnTimeout(v)
+				if !ok {
+					return t, fmt.Errorf("on_timeout 取值非法: %q（支持 fail|background）", v)
+				}
+				t.OnTimeout, t.OnTimeoutSet = o, true
+			case "touch_files":
+				b, ok := parseBool(v)
+				if !ok {
+					return t, fmt.Errorf("touch_files 取值非法: %q（支持 true|false）", v)
+				}
+				t.TouchFiles, t.TouchFilesSet = b, true
+			case "policy_lock":
+				t.PolicyLock, _ = parseBool(v)
+			case "idempotent":
+				t.Idempotent, t.IdempotentSet = parseBool(v)
+			case "output":
+				t.Output, t.OutputSet = v, true
+			case "runtime":
+				t.Runtime = v
+			case "args":
+				t.Args = v
 			}
 		}
 	}
@@ -86,6 +150,16 @@ func Parse(text string) (Tool, error) {
 	}
 	if t.Schema == nil {
 		t.Schema = map[string]any{"type": "object", "properties": map[string]any{}}
+	}
+	// 行为字段默认值（缺省即用默认；*Set 保留「是否显式声明」供 gateway/UI 判定 source）。
+	if !t.AsyncSet {
+		t.Async = "auto"
+	}
+	if !t.TimeoutSet {
+		t.Timeout = 30
+	}
+	if !t.OnTimeoutSet {
+		t.OnTimeout = "background"
 	}
 	t.Description = describe(text, t.Title, t.Name)
 	return t, nil
@@ -99,10 +173,7 @@ func Register(srv *mcp.Server, tools []Tool, h Handler) error {
 	for _, tool := range tools {
 		tool := tool
 		mt := &mcp.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.Schema}
-		mt.Meta = mcp.Meta{}
-		if tool.Hot {
-			mt.Meta["hot"] = true
-		}
+		mt.Meta = mcp.Meta(MetaFor(tool))
 		srv.AddTool(mt, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			args := map[string]any{}
 			if len(req.Params.Arguments) > 0 {
@@ -139,6 +210,41 @@ func WithMeta(ctx context.Context, meta map[string]any) context.Context {
 // Meta 返回本次工具调用的协议 _meta（无则 nil）。
 func Meta(ctx context.Context) map[string]any {
 	m, _ := ctx.Value(metaCtxKey{}).(map[string]any)
+	return m
+}
+
+// MetaFor 把契约行为字段转成 MCP tool `_meta`（gateway/UI 的唯一契约面）。
+// source 固定为 "md"；*_set 表示该字段是否在 YAML 中显式声明（false = 用了默认值）。
+func MetaFor(t Tool) map[string]any {
+	m := map[string]any{
+		"hot":            t.Hot,
+		"async":          t.Async,
+		"timeout":        t.Timeout,
+		"on_timeout":     t.OnTimeout,
+		"idempotent":     t.Idempotent,
+		"source":         "md",
+		"async_set":      t.AsyncSet,
+		"timeout_set":    t.TimeoutSet,
+		"on_timeout_set": t.OnTimeoutSet,
+	}
+	if t.Category != "" {
+		m["category"] = t.Category
+	}
+	if t.TouchFilesSet {
+		m["touch_files"] = t.TouchFiles
+	}
+	if t.PolicyLock {
+		m["policy_lock"] = true
+	}
+	if t.OutputSet && t.Output != "" {
+		m["output"] = t.Output
+	}
+	if t.Runtime != "" {
+		m["runtime"] = t.Runtime
+	}
+	if t.Args != "" {
+		m["args"] = t.Args
+	}
 	return m
 }
 
@@ -181,13 +287,61 @@ func describe(text, title, name string) string {
 		return label
 	}
 	rest := text[i+len("# 摘要"):]
-	if j := strings.Index(rest, "# "); j >= 0 {
+	// 下一个一级标题（行首 `# `）才是分区边界；正文里的 `#` 不截断。
+	if j := strings.Index(rest, "\n# "); j >= 0 {
 		rest = rest[:j]
 	}
-	para := strings.TrimSpace(strings.SplitN(strings.TrimSpace(rest), "\n\n", 2)[0])
-	para = strings.ReplaceAll(para, "\n", " ")
-	if para == "" {
+	body := strings.TrimSpace(rest)
+	if body == "" {
 		return label
 	}
-	return label + "：" + para
+	return body
+}
+
+func parseBool(v string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true", "yes", "1":
+		return true, true
+	case "false", "no", "0":
+		return false, true
+	}
+	return false, false
+}
+
+func parseTimeout(v string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return 0, fmt.Errorf("timeout 取值非法: %q（秒；0/-1 = 无超时）", v)
+	}
+	if n == -1 {
+		return 0, nil
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("timeout 取值非法: %q（秒；0/-1 = 无超时）", v)
+	}
+	return n, nil
+}
+
+func normalizeAsync(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "auto":
+		return "auto", true
+	case "manual":
+		return "manual", true // 四模式：手动异步（到阈值交用户裁决），不再折叠为 auto
+	case "sync", "never":
+		return "sync", true
+	case "async", "always":
+		return "async", true
+	}
+	return "", false
+}
+
+func normalizeOnTimeout(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "fail":
+		return "fail", true
+	case "background", "async", "detach":
+		return "background", true
+	}
+	return "", false
 }

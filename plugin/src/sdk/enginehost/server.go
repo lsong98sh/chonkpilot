@@ -21,6 +21,10 @@ type ContextOptions struct {
 	Width       int    `json:"width"`
 	Height      int    `json:"height"`
 	URL         string `json:"url"`
+	// InstanceID / Session 是 context 的归属（可选；空 = 旧调用方，不做归属校验）。
+	// 插件在 start 时带上，后续 stop / operation 必须带一致值，禁止跨实例复用 context。
+	InstanceID string `json:"instance_id,omitempty"`
+	Session    string `json:"session,omitempty"`
 	// Meta 是插件私有参数（browser 未用；desktop 用它传 title/class/hwnd 绑定目标窗口）。
 	Meta map[string]any `json:"meta,omitempty"`
 }
@@ -48,9 +52,27 @@ type Options struct {
 type entry struct {
 	id       string
 	purpose  string
+	instance string // 归属实例（空 = 旧调用方）
+	session  string // 归属会话（instance 为空时的次要归属）
 	engine   Engine
 	mu       sync.Mutex // 串行化同一 context 上的 operation
 	lastUsed time.Time
+}
+
+// ownedBy 判定请求方是否有权操作本 context。
+//
+// 归属规则（instance 优先，session 兜底；entry 无归属 = 旧调用方，兼容放行）：
+//   - entry 记录了 instance → 请求 instance 必须完全一致；
+//   - 否则 entry 记录了 session → 请求 session 必须完全一致；
+//   - 都没有 → 放行（desktop 等未改造调用方）。
+func (e *entry) ownedBy(instance, session string) bool {
+	if e.instance != "" {
+		return instance == e.instance
+	}
+	if e.session != "" {
+		return session == e.session
+	}
+	return true
 }
 
 // Server 是 UDS 服务端。
@@ -238,7 +260,7 @@ func (s *Server) handleStart(req *Request) *Response {
 	if err != nil {
 		return Fail(req.ID, CodeStartFailed, err.Error())
 	}
-	e := &entry{id: id, purpose: opts.Purpose, engine: engine, lastUsed: time.Now()}
+	e := &entry{id: id, purpose: opts.Purpose, instance: opts.InstanceID, session: opts.Session, engine: engine, lastUsed: time.Now()}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -262,7 +284,9 @@ func (s *Server) handleStart(req *Request) *Response {
 // handleStop 结束一个 context。
 func (s *Server) handleStop(req *Request) *Response {
 	var p struct {
-		ContextID string `json:"context_id"`
+		ContextID  string `json:"context_id"`
+		InstanceID string `json:"instance_id"`
+		Session    string `json:"session"`
 	}
 	if err := DecodeParams(req.Params, &p); err != nil {
 		return Fail(req.ID, CodeBadRequest, err.Error())
@@ -272,6 +296,10 @@ func (s *Server) handleStop(req *Request) *Response {
 	}
 	s.mu.Lock()
 	e, ok := s.entries[p.ContextID]
+	if ok && !e.ownedBy(p.InstanceID, p.Session) {
+		s.mu.Unlock()
+		return Fail(req.ID, CodeForbidden, "context belongs to another instance/session: "+p.ContextID)
+	}
 	if ok {
 		delete(s.entries, p.ContextID)
 	}
@@ -289,9 +317,11 @@ func (s *Server) handleStop(req *Request) *Response {
 // handleOperation 执行一个原子动作。
 func (s *Server) handleOperation(req *Request) *Response {
 	var p struct {
-		ContextID string         `json:"context_id"`
-		Action    string         `json:"action"`
-		Args      map[string]any `json:"args"`
+		ContextID  string         `json:"context_id"`
+		Action     string         `json:"action"`
+		Args       map[string]any `json:"args"`
+		InstanceID string         `json:"instance_id"`
+		Session    string         `json:"session"`
 	}
 	if err := DecodeParams(req.Params, &p); err != nil {
 		return Fail(req.ID, CodeBadRequest, err.Error())
@@ -301,6 +331,10 @@ func (s *Server) handleOperation(req *Request) *Response {
 	}
 	s.mu.Lock()
 	e, ok := s.entries[p.ContextID]
+	if ok && !e.ownedBy(p.InstanceID, p.Session) {
+		s.mu.Unlock()
+		return Fail(req.ID, CodeForbidden, "context belongs to another instance/session: "+p.ContextID)
+	}
 	s.mu.Unlock()
 	if !ok {
 		return Fail(req.ID, CodeUnknownContext,

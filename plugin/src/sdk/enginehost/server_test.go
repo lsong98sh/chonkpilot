@@ -227,3 +227,121 @@ var errStart = &startErr{}
 type startErr struct{}
 
 func (e *startErr) Error() string { return "engine start failed" }
+
+// TestContextOwnership 校验 instance/session 归属：他人 context 的 operation/stop 必须被拒绝。
+func TestContextOwnership(t *testing.T) {
+	_, sock := newTestServer(t, Options{})
+
+	r := call(t, sock, map[string]any{
+		"id": "1", "endpoint": "start",
+		"params": map[string]any{"instance_id": "inst-a", "session": "s-a"},
+	})
+	if r["ok"] != true {
+		t.Fatalf("start failed: %v", r)
+	}
+	res, _ := r["result"].(map[string]any)
+	ctxID, _ := res["context_id"].(string)
+
+	// 跨实例 operation → forbidden
+	r = call(t, sock, map[string]any{
+		"id": "2", "endpoint": "operation",
+		"params": map[string]any{"context_id": ctxID, "action": "x", "instance_id": "inst-b", "session": "s-b"},
+	})
+	if r["ok"] != false {
+		t.Fatalf("cross-instance operation should fail: %v", r)
+	}
+	if e, _ := r["error"].(map[string]any); e["code"] != CodeForbidden {
+		t.Fatalf("code=%v, want %v", e["code"], CodeForbidden)
+	}
+
+	// 不带归属的 operation → forbidden（不能借用顺序 id 越权）
+	r = call(t, sock, map[string]any{
+		"id": "3", "endpoint": "operation",
+		"params": map[string]any{"context_id": ctxID, "action": "x"},
+	})
+	if r["ok"] != false {
+		t.Fatalf("owner-less operation on owned context should fail: %v", r)
+	}
+	if e, _ := r["error"].(map[string]any); e["code"] != CodeForbidden {
+		t.Fatalf("code=%v, want %v", e["code"], CodeForbidden)
+	}
+
+	// 跨实例 stop → forbidden，且 context 必须仍在
+	r = call(t, sock, map[string]any{
+		"id": "4", "endpoint": "stop",
+		"params": map[string]any{"context_id": ctxID, "instance_id": "inst-b"},
+	})
+	if r["ok"] != false {
+		t.Fatalf("cross-instance stop should fail: %v", r)
+	}
+	if e, _ := r["error"].(map[string]any); e["code"] != CodeForbidden {
+		t.Fatalf("code=%v, want %v", e["code"], CodeForbidden)
+	}
+
+	// 归属一致 → 允许
+	r = call(t, sock, map[string]any{
+		"id": "5", "endpoint": "operation",
+		"params": map[string]any{"context_id": ctxID, "action": "x", "instance_id": "inst-a", "session": "s-a"},
+	})
+	if r["ok"] != true {
+		t.Fatalf("same-instance operation should pass: %v", r)
+	}
+	r = call(t, sock, map[string]any{
+		"id": "6", "endpoint": "stop",
+		"params": map[string]any{"context_id": ctxID, "instance_id": "inst-a"},
+	})
+	if r["ok"] != true {
+		t.Fatalf("same-instance stop should pass: %v", r)
+	}
+}
+
+// TestContextSessionOwnership session-only 归属（instance 为空）同样必须匹配。
+func TestContextSessionOwnership(t *testing.T) {
+	_, sock := newTestServer(t, Options{})
+
+	r := call(t, sock, map[string]any{
+		"id": "1", "endpoint": "start",
+		"params": map[string]any{"session": "s-a"},
+	})
+	res, _ := r["result"].(map[string]any)
+	ctxID, _ := res["context_id"].(string)
+
+	r = call(t, sock, map[string]any{
+		"id": "2", "endpoint": "operation",
+		"params": map[string]any{"context_id": ctxID, "action": "x", "session": "s-b"},
+	})
+	if r["ok"] != false {
+		t.Fatalf("cross-session operation should fail: %v", r)
+	}
+	r = call(t, sock, map[string]any{
+		"id": "3", "endpoint": "operation",
+		"params": map[string]any{"context_id": ctxID, "action": "x", "session": "s-a"},
+	})
+	if r["ok"] != true {
+		t.Fatalf("same-session operation should pass: %v", r)
+	}
+}
+
+// TestLegacyContextWithoutOwner 旧调用方（desktop）不带归属字段：不校验，保持兼容。
+func TestLegacyContextWithoutOwner(t *testing.T) {
+	_, sock := newTestServer(t, Options{})
+
+	r := call(t, sock, map[string]any{"id": "1", "endpoint": "start", "params": map[string]any{"purpose": "legacy"}})
+	res, _ := r["result"].(map[string]any)
+	ctxID, _ := res["context_id"].(string)
+
+	r = call(t, sock, map[string]any{
+		"id": "2", "endpoint": "operation",
+		"params": map[string]any{"context_id": ctxID, "action": "x"},
+	})
+	if r["ok"] != true {
+		t.Fatalf("legacy owner-less operation should pass: %v", r)
+	}
+	r = call(t, sock, map[string]any{
+		"id": "3", "endpoint": "stop",
+		"params": map[string]any{"context_id": ctxID},
+	})
+	if r["ok"] != true {
+		t.Fatalf("legacy owner-less stop should pass: %v", r)
+	}
+}

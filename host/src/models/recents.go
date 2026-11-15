@@ -63,10 +63,40 @@ func SaveRecent(path, dir string) error {
 	if len(kept) > RecentsCap {
 		kept = kept[:RecentsCap]
 	}
+	return writeRecents(path, kept)
+}
+
+// RemoveRecent 从「最近项目」记录中移除 dir（大小写不敏感）：文件缺失 / 无该条 → 无操作。
+//
+// 用途：前端「最近项目」移除（`gui.recent.remove`）时同步托盘菜单的最近目录来源，避免
+// 用户移除后托盘仍显示旧项（托盘菜单读本文件，见 ListRecentDirs）。
+func RemoveRecent(path, dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil
+	}
+	dirs := LoadRecents(path)
+	kept := make([]string, 0, len(dirs))
+	removed := false
+	for _, d := range dirs {
+		if strings.EqualFold(d, dir) {
+			removed = true
+			continue
+		}
+		kept = append(kept, d)
+	}
+	if !removed {
+		return nil
+	}
+	return writeRecents(path, kept)
+}
+
+// writeRecents 原子性外的简单全量写（去重/上限由调用方保证）：目录不存在 → 创建。
+func writeRecents(path string, dirs []string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	b, err := json.Marshal(kept)
+	b, err := json.Marshal(dirs)
 	if err != nil {
 		return err
 	}

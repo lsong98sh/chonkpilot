@@ -40,6 +40,7 @@ const (
 	CodeUnknownEndpoint = "unknown_endpoint"
 	CodeUnknownContext  = "unknown_context"
 	CodeContextExpired  = "context_expired"
+	CodeForbidden       = "forbidden"
 	CodeTooManyContexts = "too_many_contexts"
 	CodeStartFailed     = "start_failed"
 	CodeOperationFailed = "operation_failed"

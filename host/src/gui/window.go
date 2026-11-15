@@ -444,7 +444,10 @@ func createWindow(env *hostEnv, spec windowSpec) (*windowHost, error) {
 			Title:  spec.title,
 			Width:  uint(winW),
 			Height: uint(winH),
-			IconId: 2,
+			// 窗口图标 = exe 内**图标组**资源 ID（rsrc 从 image/favicon-multi-size.ico 生成
+			// rsrc_windows_amd64.syso；无 manifest 时组图标固定为 1，与托盘 appIconResourceID 同源）。
+			// 不能写 2：2..N 是 RT_ICON 单尺寸图，LoadImage(IMAGE_ICON) 只按 RT_GROUP_ICON 查 → 1813。
+			IconId: 1,
 		},
 	})
 	if w == nil {

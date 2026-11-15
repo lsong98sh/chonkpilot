@@ -59,15 +59,15 @@ type Options struct {
 
 // CallContext 是一次工具调用的上下文（来自 gateway 注入的 _meta.chonkpilot）。
 type CallContext struct {
-	InstanceID string `json:"instance_id"`
-	WorkDir    string `json:"work_dir"`
-	DataDir    string `json:"data_dir"`
-	Session    string `json:"session"`
-	Turn       string `json:"turn"`
-	ToolCallID string `json:"tool_call_id"`
-	TopSession string `json:"top_session"`
-	Parent     string `json:"parent"`
-	Purpose    string `json:"purpose"`
+	InstanceID  string `json:"instance_id"`
+	WorkDir     string `json:"work_dir"`
+	DataDir     string `json:"data_dir"`
+	Session     string `json:"session"`
+	Turn        string `json:"turn"`
+	ToolCallID  string `json:"tool_call_id"`
+	TopSession  string `json:"top_session"`
+	Parent      string `json:"parent"`
+	DisplayName string `json:"display_name"` // 工具调用展示名（原 Purpose；gateway 注入 tool_call_display_name）
 	// Sandbox 是本次调用的可写白名单（gateway 在开关开启时注入；nil = 未启用沙箱 → 插件不校验）。
 	Sandbox *SandboxPolicy `json:"sandbox,omitempty"`
 }
@@ -82,6 +82,11 @@ type SandboxPolicy struct {
 // ToolFunc 是工具实现。
 type ToolFunc func(ctx context.Context, args map[string]any, cx CallContext) (any, error)
 
+// Text 是**原样文本**工具结果：不经 JSON 编码，直接作为 MCP TextContent 返回。
+// 供契约要求返回纯文本 / 已是 JSON 原文的工具（ask_user / next_run / subchat_*）使用；
+// 其余返回值仍按 JSON 编码（task_run 等结构化结果）。
+type Text string
+
 // EventFunc 是事件回调。
 type EventFunc func(ctx context.Context, topic string, payload []byte)
 
@@ -92,6 +97,7 @@ type toolDef struct {
 	name   string
 	desc   string
 	schema map[string]any
+	meta   map[string]any
 	hot    bool
 	fn     ToolFunc
 }
@@ -240,18 +246,36 @@ func (p *Plugin) reloadConfig() {
 
 // Tool 注册一个 MCP 工具（Run 时统一暴露）。
 func (p *Plugin) Tool(name, desc string, schema map[string]any, fn ToolFunc) *Plugin {
+	return p.ToolWithMeta(name, desc, schema, nil, fn)
+}
+
+// ToolWithMeta 注册一个 MCP 工具，并携带契约 `_meta`（async/timeout/on_timeout/...）。
+// 契约来源为插件内嵌的 `.tool.md`：调用方用 contract.Parse 解析后把 contract.MetaFor(tool)
+// 传进来，SDK 原样挂到 tools/list 的 `_meta`，供 gateway/UI 读取。
+func (p *Plugin) ToolWithMeta(name, desc string, schema map[string]any, meta map[string]any, fn ToolFunc) *Plugin {
+	var copied map[string]any
+	if len(meta) > 0 {
+		copied = make(map[string]any, len(meta))
+		for k, v := range meta {
+			copied[k] = v
+		}
+	}
 	p.mu.Lock()
-	p.tools = append(p.tools, &toolDef{name: name, desc: desc, schema: schema, fn: fn})
+	p.tools = append(p.tools, &toolDef{name: name, desc: desc, schema: schema, meta: copied, fn: fn})
 	p.mu.Unlock()
 	return p
 }
 
-// HotTool 标记某工具为 hot（默认全部 hot）。
+// HotTool 标记某工具为 hot（默认不 hot；由契约 hot:true 或显式调用决定）。
 func (p *Plugin) HotTool(name string) *Plugin {
 	p.mu.Lock()
 	for _, t := range p.tools {
 		if t.name == name {
 			t.hot = true
+			if t.meta == nil {
+				t.meta = map[string]any{}
+			}
+			t.meta["hot"] = true
 		}
 	}
 	p.mu.Unlock()
@@ -307,9 +331,24 @@ func (p *Plugin) SetUI(ui map[string]any) *Plugin {
 	return p
 }
 
-// Call 调用宿主能力面。
+// Call 调用宿主能力面（本次调用超时 = 插件缺省 Options.Timeout）。
 func (p *Plugin) Call(ctx context.Context, method string, args any) (json.RawMessage, error) {
-	cctx, cancel := context.WithTimeout(ctx, p.opts.Timeout)
+	return p.CallWithTimeout(ctx, 0, method, args)
+}
+
+// CallWithTimeout 同 Call，但可按本次调用覆盖超时（<=0 = 插件缺省 Options.Timeout）。
+//
+// 用途（2026-11-08，task_llm P0）：长等待能力（如 `plugin/v1/agent.delegate` 的
+// “等到子代理收尾”）不能沿用 15s 缺省 —— 调用方按自身语义（waitSec）算出有上限的超时，
+// 仅作用于本次桥调用，不改变插件其它调用的超时。
+func (p *Plugin) CallWithTimeout(ctx context.Context, timeout time.Duration, method string, args any) (json.RawMessage, error) {
+	if timeout <= 0 {
+		timeout = p.opts.Timeout
+	}
+	if timeout <= 0 {
+		timeout = defaultWait
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := p.conn.Call(cctx, method, args)
 	if err != nil {
@@ -325,9 +364,14 @@ func (p *Plugin) Call(ctx context.Context, method string, args any) (json.RawMes
 	return b, nil
 }
 
-// CallInto 调用并把结果解到 out。
+// CallInto 调用并把结果解到 out（缺省超时）。
 func (p *Plugin) CallInto(ctx context.Context, method string, args, out any) error {
-	raw, err := p.Call(ctx, method, args)
+	return p.CallIntoWithTimeout(ctx, 0, method, args, out)
+}
+
+// CallIntoWithTimeout 调用并把结果解到 out（本次调用超时覆盖，<=0 = 缺省）。
+func (p *Plugin) CallIntoWithTimeout(ctx context.Context, timeout time.Duration, method string, args, out any) error {
+	raw, err := p.CallWithTimeout(ctx, timeout, method, args)
 	if err != nil {
 		return err
 	}
@@ -536,7 +580,11 @@ func (p *Plugin) startMCP() error {
 		if schema == nil {
 			schema = map[string]any{"type": "object", "properties": map[string]any{}}
 		}
-		ms.AddTool(&mcp.Tool{Name: t.name, Description: t.desc, InputSchema: schema}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		mt := &mcp.Tool{Name: t.name, Description: t.desc, InputSchema: schema}
+		if len(t.meta) > 0 {
+			mt.Meta = mcp.Meta(t.meta)
+		}
+		ms.AddTool(mt, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			args := map[string]any{}
 			if len(req.Params.Arguments) > 0 {
 				if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
@@ -550,7 +598,9 @@ func (p *Plugin) startMCP() error {
 			}
 			return mcpResult(out), nil
 		})
-		hot = append(hot, t.name)
+		if t.hot || metaBool(t.meta, "hot") {
+			hot = append(hot, t.name)
+		}
 	}
 	ln, err := listenLoopback()
 	if err != nil {
@@ -605,7 +655,20 @@ func (p *Plugin) Close() error {
 	return nil
 }
 
+// metaBool 读取契约 `_meta` 中的布尔值（缺失/类型不符一律 false）。
+func metaBool(meta map[string]any, key string) bool {
+	v, ok := meta[key]
+	if !ok {
+		return false
+	}
+	b, _ := v.(bool)
+	return b
+}
+
 func mcpResult(v any) *mcp.CallToolResult {
+	if t, ok := v.(Text); ok {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(t)}}}
+	}
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return mcpError("json 编码失败: " + err.Error())
