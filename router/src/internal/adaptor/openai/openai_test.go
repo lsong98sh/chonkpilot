@@ -41,6 +41,7 @@ func newEndpoint(t *testing.T, req *recordedRequest, respond func(w http.Respons
 		req.path = r.URL.Path
 		req.auth = r.Header.Get("Authorization")
 		req.contentType = r.Header.Get("Content-Type")
+		req.header = r.Header.Clone()
 		var decoded map[string]any
 		_ = json.Unmarshal(body, &decoded)
 		req.body = decoded
@@ -55,6 +56,7 @@ type recordedRequest struct {
 	path        string
 	auth        string
 	contentType string
+	header      http.Header
 	body        map[string]any
 }
 
@@ -772,4 +774,45 @@ func equalTypes(got, want []canon.EventType) bool {
 		}
 	}
 	return true
+}
+
+// TestExtraParamsAndHeadersMerge：用户「附加参数」合并进请求体（同名覆盖适配器值）、
+// 「头信息」合并进出站请求头（用户头优先于默认鉴权头）；核心字段 model/messages 不可被覆盖。
+func TestExtraParamsAndHeadersMerge(t *testing.T) {
+	fx := loadFixture(t, "openai_no_done")
+	var got recordedRequest
+	srv := newEndpoint(t, &got, func(w http.ResponseWriter) { playFixture(t, w, fx) })
+
+	spec := baseSpec(srv)
+	spec.ExtraParams = map[string]any{
+		"top_k":       float64(7),
+		"temperature": float64(0.2),
+		"model":       "hijacked-model", // 核心字段 → 忽略
+		"messages":    "hijacked",       // 核心字段 → 忽略
+	}
+	spec.ExtraHeaders = map[string]string{
+		"Authorization": "Bearer custom", // 覆盖默认鉴权头（大小写不敏感）
+		"x-custom":      "v1",
+	}
+	if _, err := runStream(t, New(Options{}), spec, userReq("hi")); err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if got.body["top_k"] != float64(7) {
+		t.Fatalf("附加参数 top_k 未合并：%v", got.body["top_k"])
+	}
+	if got.body["temperature"] != 0.2 {
+		t.Fatalf("附加参数 temperature 未覆盖：%v", got.body["temperature"])
+	}
+	if got.body["model"] != "gpt-default" {
+		t.Fatalf("核心字段 model 不应被覆盖：%v", got.body["model"])
+	}
+	if _, ok := got.body["messages"].([]any); !ok {
+		t.Fatalf("核心字段 messages 不应被覆盖：%T", got.body["messages"])
+	}
+	if got.auth != "Bearer custom" {
+		t.Fatalf("用户 Authorization 头未生效：%q", got.auth)
+	}
+	if got.header.Get("X-Custom") != "v1" {
+		t.Fatalf("自定义头未下发：%q", got.header.Get("X-Custom"))
+	}
 }

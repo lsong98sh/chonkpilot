@@ -86,13 +86,17 @@ func TestComposerBuildOrderAndZones(t *testing.T) {
 	}
 	wantFixed := EstimateTokens("SYS") + EstimateTokens("【记忆】M") +
 		EstimateTokens("【知识库资产】A") + ToolsTokenEstimate(tools)
-	if res.Usage.Fixed != wantFixed || res.Usage.Total != res.Usage.Fixed+res.Usage.History {
+	if res.Usage.Fixed != wantFixed || res.Usage.Total != res.Usage.Fixed+res.Usage.History+res.Usage.Current {
 		t.Fatalf("Usage 口径不符: %+v (want Fixed=%d)", res.Usage, wantFixed)
 	}
-	// 历史 token 只算历史轮（不含本轮工具轮）。
+	// 历史 token 只算历史轮（不含本轮工具轮）；当前轮单独计入 Current。
 	wantHist := EstimateTokensOfMessages(toDataMessages(want[3:5]))
 	if res.Usage.History != wantHist {
 		t.Fatalf("Usage.History = %d, want %d", res.Usage.History, wantHist)
+	}
+	wantCur := EstimateTokensOfMessages(toDataMessages(want[5:]))
+	if res.Usage.Current != wantCur {
+		t.Fatalf("Usage.Current = %d, want %d", res.Usage.Current, wantCur)
 	}
 	// 保留段 = 简化区 + 完整区中的历史轮（本轮不参与）。
 	retained := res.RetainedMessages()

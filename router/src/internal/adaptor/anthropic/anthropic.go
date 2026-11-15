@@ -86,6 +86,8 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 	}
 
 	model := body.Model
+	payload := adaptor.MergeExtraParams(body, spec.ExtraParams)
+	headersOut := adaptor.MergeHeaders(headers(spec.APIKey), spec.ExtraHeaders)
 	ex := adaptor.NewExchange(a.opts.HTTPClient, req.Options.ResponseTimeout, req.Options.StreamTimeout)
 	acc := adaptor.NewToolCallAccumulator()
 	var stopReason string
@@ -94,7 +96,7 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 	var promptTokens, completionTokens, cachedTokens int
 	var hasUsage bool
 
-	err := ex.PostJSON(ctx, endpoint(spec.BaseURL), headers(spec.APIKey), body, func(payload []byte) error {
+	err := ex.PostJSON(ctx, endpoint(spec.BaseURL), headersOut, payload, func(payload []byte) error {
 		var ev streamEvent
 		if json.Unmarshal(payload, &ev) != nil {
 			return nil // 非 JSON 噪声载荷：跳过，不断流

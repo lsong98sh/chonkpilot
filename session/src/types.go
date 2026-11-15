@@ -4,9 +4,9 @@
 // （`src/lib/llm/server`）经 `ports.go` 的端口实现；本包只做纯计算：
 //
 //   - turn 切分 / 轮 id 映射 / 三段边界（`turns.go`）；
-//   - 三段投影（完整区原文 / 简化区仅 text / 摘要区残留同简化）与 reasoning 协议规则（`project.go`）；
-//   - token 统计（固定开销 + 历史；口径 = `chonkpilot-data` 的估算函数，不另写一套，`tokens.go`）；
-//   - 压缩 payload 构造 / 触发判定 / CAS 判定 / 快照消息构造（`compress.go`）；
+//   - 投影（旧三段 / 四步策略的 2.1 全量、2.2 简化；当前轮恒完整）与 reasoning 协议规则（`project.go`）；
+//   - token 统计（固定开销 + 历史 + 当前轮；口径 = 字符数 / 2，`tokens.go`）；
+//   - 压缩 payload 构造 / CAS 判定 / 摘要消息与快照构造（`compress.go`）；
 //   - `Composer`：把上述步骤按既有顺序串起来（`compose.go`）；
 //   - 任务树（建节点 / 追加 / 状态推进 / 取消级联 / 终态收敛 / 进度 / 展示映射，`tasks.go`）
 //     与 `task_*` 工具的入参校验 / 结果构造（`task_tools.go`）。
@@ -43,9 +43,9 @@ type Assembly struct {
 	Context Context
 	// LastTurnID 最后一个「被完整纳入」的 turn id —— 压缩回填锚点（不含当前进行中的 turn）。
 	LastTurnID string
-	// Zones 三段边界（均用 turn id 表达）。
+	// Zones 三段边界（旧三段投影口径；四步策略下仅作诊断 / 兼容）。
 	Zones ZoneIDs
-	// Usage 固定开销 + 历史（阈值判定用）。
+	// Usage 固定开销 + 历史 + 当前轮（本次请求总输入，阈值判定用）。
 	Usage TokenUsage
 }
 
@@ -63,10 +63,13 @@ type ZoneIDs struct {
 }
 
 // TokenUsage 是组装结果的 token 估算（口径 = `data.EstimateTokens*`：字符数 / 2）。
+//
+// 阈值判定对象 = **本次请求总输入**（Total）：固定开销 + 历史（含前导 system 摘要）+ 当前轮已落库消息。
 type TokenUsage struct {
 	Fixed   int // 系统提示词 + 两条指引 + 工具 schema
-	History int // 历史消息（不含当前进行中的 turn）
-	Total   int // Fixed + History
+	History int // 历史消息 + 前导 system（不含当前进行中的 turn 轮次）
+	Current int // 当前进行中的 turn 已落库消息
+	Total   int // Fixed + History + Current（本次请求总输入估算）
 }
 
 // TurnToken 是一轮的**预存** token（`data-session-context` 的 turn_tokens 伴随数组元素）。
@@ -100,6 +103,9 @@ type History struct {
 //   - retainFrom = 压缩保留段起点（分组下标；< 0 = 无保留段）。
 type Result struct {
 	Assembly
+	// Err 是组装/压缩阶段的**硬错误**（如四步策略 2.4：压缩后仍超阈值）。
+	// 非 nil 时调用方必须走错误终态，不得静默截断或继续请求。
+	Err        error
 	turnMsgs   [][]Message
 	histTurns  int
 	retainFrom int

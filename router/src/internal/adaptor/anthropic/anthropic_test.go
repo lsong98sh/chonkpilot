@@ -38,6 +38,7 @@ type recordedRequest struct {
 	path     string
 	apiKey   string
 	version  string
+	header   http.Header
 	sseGiven bool
 	body     map[string]any
 }
@@ -50,6 +51,7 @@ func newEndpoint(t *testing.T, req *recordedRequest, respond func(w http.Respons
 		req.path = r.URL.Path
 		req.apiKey = r.Header.Get("x-api-key")
 		req.version = r.Header.Get("anthropic-version")
+		req.header = r.Header.Clone()
 		var decoded map[string]any
 		_ = json.Unmarshal(body, &decoded)
 		req.body = decoded
@@ -699,5 +701,36 @@ func TestFinishReasonNormalization(t *testing.T) {
 				t.Fatalf("tool_call 事件数=%d want 0", toolCalls)
 			}
 		})
+	}
+}
+
+// TestExtraParamsAndHeadersMerge：Anthropic 适配器合并附加参数 / 头信息；用户 x-api-key /
+// anthropic-version 覆盖默认头。
+func TestExtraParamsAndHeadersMerge(t *testing.T) {
+	fx := loadFixture(t, "anthropic_text_tool_thinking")
+	var got recordedRequest
+	srv := newEndpoint(t, &got, func(w http.ResponseWriter) { playFixture(t, w, fx) })
+
+	spec := baseSpec(srv)
+	spec.ExtraParams = map[string]any{"top_k": float64(9)}
+	spec.ExtraHeaders = map[string]string{
+		"x-api-key":         "custom-ant-key", // 覆盖默认 x-api-key
+		"anthropic-version": "2024-01-01",     // 覆盖默认版本头
+		"x-ant-extra":       "yes",
+	}
+	if _, err := runStream(t, New(Options{}), spec, userReq("hi")); err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if got.body["top_k"] != float64(9) {
+		t.Fatalf("附加参数 top_k 未合并：%v", got.body["top_k"])
+	}
+	if got.apiKey != "custom-ant-key" {
+		t.Fatalf("用户 x-api-key 未生效：%q", got.apiKey)
+	}
+	if got.version != "2024-01-01" {
+		t.Fatalf("用户 anthropic-version 未生效：%q", got.version)
+	}
+	if got.header.Get("X-Ant-Extra") != "yes" {
+		t.Fatalf("自定义头未下发：%q", got.header.Get("X-Ant-Extra"))
 	}
 }

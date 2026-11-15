@@ -1,6 +1,6 @@
 // P3 执行态纳入任务层（21-任务层设计方案 §9.3 P3）白盒测试（package mcpgateway 内部）：
-//   - P3-①：五处上报点（started / detached{auto} / detached{manual} / awaiting / 终态）经注入的
-//     ExecSink 断言 phase/state/detail；未注入 sink（既有全部用例）→ no-op（行为不变）。
+//   - P3-①：上报点（现行 started / detached{auto} / detached{manual} / error；awaiting 历史）
+//     经注入的 ExecSink 断言 phase/state/detail；未注入 sink（既有全部用例）→ no-op（行为不变）。
 //   - 执行侧控制面（2026-09-18，取代 `tasks/status|list|cancel` + `tools/background`）：
 //     `Gateway.CancelExec` / `Gateway.DetachExec` 复用 tm.cancel / tm.detach；取消前**先问层**
 //     （层判不可逆终态 → 拒绝）；层未注入 / 未登记 → 回落池判定（行为等价）。
@@ -137,10 +137,11 @@ func detailOf(ev ExecState, key string) any {
 	return ev.Detail[key]
 }
 
-// TestExecStateReportPoints：P3-① 执行态上报点：① started（spawn 后）· ④ awaiting（超时待裁决）·
+// TestExecStateReportPoints：P3-① 执行态上报点：① started（spawn 后）·
 // ③ detached{trigger:manual}（DetachExec）· ② detached{trigger:auto,threshold_s} ·
-// ⑤ error（上游调用失败，带简短 message）。done / cancelled 终态**不走**本通道（仍由既有
-// mcp-tasks-report 承担 → 不造第二条终态通道）。
+// ⑤ error（上游调用失败，带简短 message）。manual 到阈值**不再进入 awaiting**（2026-11-15
+// 新语义：继续同步等待，只发 mcp-tools-timeout 通知），故 awaiting 上报点不再产生。
+// done / cancelled 终态**不走**本通道（仍由既有 mcp-tasks-report 承担 → 不造第二条终态通道）。
 func TestExecStateReportPoints(t *testing.T) {
 	sink := &fakeExecSink{}
 	bus, g := newTestGWSink(t, sink)
@@ -148,10 +149,10 @@ func TestExecStateReportPoints(t *testing.T) {
 	addFakeProvider(t, g, fk, "run")
 	evCh := subTimeout(t, bus)
 
-	// ① manual：started → awaiting → detached{manual} → （放行后）终态 done
+	// ① manual：started → （阈值通知，仍 blocking）→ detached{manual} → （放行后）终态 done
+	setToolMeta(t, g, "sink_run", map[string]any{"async": "manual", "async-threshold": float64(1)})
 	out := gwCallAsync(bus, "tools/call", map[string]any{
 		"name": "sink_run", "instance_id": "ins-sink", "tool_call_id": "tc-a", "top_session": "top-1",
-		"arguments": map[string]any{"async": "manual", "timeout": float64(1)},
 	})
 	ev := sink.waitWhere(t, ExecPhaseStarted, func(ev ExecState) bool { return ev.ToolCallID == "tc-a" })
 	// state = gateway 执行池快照（spawn 置 pending、执行 goroutine 随后置 running；层按 phase 落 running）
@@ -169,15 +170,18 @@ func TestExecStateReportPoints(t *testing.T) {
 
 	to := waitTimeoutEvent(t, evCh)
 	taskID, _ := to["task_id"].(string)
-	ev = sink.waitWhere(t, ExecPhaseAwaiting, func(ev ExecState) bool { return ev.GWTaskID == taskID })
-	if ev.GWTaskID != taskID || ev.State != "running" {
-		t.Fatalf("④ awaiting 上报状态错（应保持 running 语义）: %+v", ev)
+	if to["blocking"] != true || to["mode"] != "manual" {
+		t.Fatalf("manual 阈值通知应为 blocking=true/mode=manual: %v", to)
 	}
-	if detailOf(ev, "mode") != "manual" || detailOf(ev, "timeout_s") != float64(1) {
-		t.Fatalf("④ awaiting 明细错: %+v", ev.Detail)
+	// manual 新语义不进入 awaiting → 不应有 awaiting 执行态上报。
+	if e := sink.findWhere(ExecPhaseAwaiting, func(ev ExecState) bool { return ev.GWTaskID == taskID }); e != nil {
+		t.Fatalf("manual 新语义不应上报 awaiting: %+v", e)
 	}
-	if opts, _ := detailOf(ev, "options").([]string); len(opts) != 2 || opts[0] != "detach" || opts[1] != "cancel" {
-		t.Fatalf("④ awaiting.options 错: %+v", ev.Detail)
+	// 原调用仍在同步等待，转异步才返回 pending。
+	select {
+	case got := <-out:
+		t.Fatalf("manual 到阈值后不应返回，却收到: %v", got.res)
+	case <-time.After(200 * time.Millisecond):
 	}
 
 	bgTaskID, derr := g.DetachExec("ins-sink", "tc-a")
@@ -400,10 +404,10 @@ func TestExecSinkNilNoPanic(t *testing.T) {
 	addFakeProvider(t, g, fk, "run")
 	evCh := subTimeout(t, bus)
 
-	// manual：started → awaiting → detached（DetachExec，不经 sink）
+	// manual：started → 阈值通知（仍阻塞）→ detached（DetachExec，不经 sink）
+	setToolMeta(t, g, "nilsink_run", map[string]any{"async": "manual", "async-threshold": float64(1)})
 	out := gwCallAsync(bus, "tools/call", map[string]any{
 		"name": "nilsink_run", "tool_call_id": "tc-nil",
-		"arguments": map[string]any{"async": "manual", "timeout": float64(1)},
 	})
 	to := waitTimeoutEvent(t, evCh)
 	taskID, _ := to["task_id"].(string)

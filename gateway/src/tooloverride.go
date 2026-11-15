@@ -24,30 +24,30 @@ import (
 	"time"
 )
 
-// ToolAsyncOverride 是工具级异步覆盖（mode + threshold + touch_files），与 mcp-server 契约侧同形但
-// **归 gateway 所有**（RB-2：gateway lib 不依赖 chonkpilot-mcp-server 包；装配方负责从其类型转换）。
-// 未设置 = 该字段不覆盖（维持契约现值）；未配置的工具 = 无覆盖。`hard_timeout` 属执行硬上限
-// （仅 executor 消费、不透出到 tools/list），不在 gateway 面。
+// ToolAsyncOverride 是工具级配置覆盖（mode + threshold + hard_timeout + touch_files），与
+// mcp-server 契约侧同形但**归 gateway 所有**（RB-2：gateway lib 不依赖 chonkpilot-mcp-server 包；
+// 装配方负责从其类型转换）。未设置 = 该字段不覆盖（维持契约现值）；未配置的工具 = 无覆盖。
 //
-// `ThresholdSet` = threshold 是否**显式设置**（区分「未设置」与「0/-1 = 无上限/无阈值」，
-// 用户口径 2026-09-27）。
+// 四模式（2026-11-14 重构）：`Mode` = sync|async|auto|manual（旧 always/never 读取时归一）。
 //
-// `TouchFiles` / `TouchFilesSet` = 该工具是否**涉及文件变动**（用户口径 2026-09-28）：显式设置优先，
-// 未设置 → 由 `resolveTouchFiles` 按工具来源取缺省（self 内置仅 filesys_run/script_run 涉及；
-// dir 节点 / 第三方 / 无法判定 → 保守按涉及）。取值经前置打点钩子 payload `touch_files` 下发
-// （见 mcpgateway.runPreHooks），**不进 tools/list `_meta`**。
+// `ThresholdSet` = threshold 是否**显式设置**（区分「未设置」与「0/-1 = 不设点」）：仅 auto/manual
+// 用于「到点自动转后台 / 交用户裁决」。
 //
-// `CancelOnTimeout` / `CancelOnTimeoutSet` = **超时自动取消**（配置⑤，用户口径 2026-10-07）：
-// 工具到超时点时**直接取消**（不等用户裁决），秒数 > 0 生效、默认 0 = 不取消（不配置时行为逐字节
-// 不变）；见 mcpgateway.doCall 的 `timer.C` 分支。**不进 tools/list `_meta`**（仅 gateway 消费）。
+// `HardTimeout` / `HardTimeoutSet` = **执行硬上限**（秒；**仅 >0 生效**，到时取消/终止任务）；
+// 从覆盖表直接读取（不进 tools/list `_meta`），与契约 `_meta.timeout` 合并（UI 覆盖优先）。
+//
+// `TouchFiles` / `TouchFilesSet` = 该工具是否**涉及文件变动**：显式设置优先；未设置 → 先读契约
+// `_meta.touch_files`（tool.md 的 `touch_files:` 声明），无声明再由 `resolveTouchFiles` 按工具来源
+// 取缺省（self 内置仅 filesys_run/script_run 涉及；dir 节点 / 第三方 / 无法判定 → 保守按涉及）。
+// 取值经前置打点钩子 payload `touch_files` 下发（见 mcpgateway.runPreHooks），**不进 `_meta`**。
 type ToolAsyncOverride struct {
-	Mode               string `json:"mode"`
-	Threshold          int    `json:"threshold"`
-	ThresholdSet       bool   `json:"-"`
-	TouchFiles         bool   `json:"touch_files"`
-	TouchFilesSet      bool   `json:"-"`
-	CancelOnTimeout    int    `json:"cancel_on_timeout"`
-	CancelOnTimeoutSet bool   `json:"-"`
+	Mode           string `json:"mode"`
+	Threshold      int    `json:"threshold"`
+	ThresholdSet   bool   `json:"-"`
+	HardTimeout    int    `json:"hard_timeout"`
+	HardTimeoutSet bool   `json:"-"`
+	TouchFiles     bool   `json:"touch_files"`
+	TouchFilesSet  bool   `json:"-"`
 }
 
 // toolOverrideState 保存覆盖表（读写锁保护；与 tools/list、doCall 并发读取）。
@@ -247,15 +247,22 @@ var readOnlyToolDefaults = map[string]bool{
 // resolveTouchFiles 解析某工具是否「涉及文件变动」（前置打点钩子的判定值；用户口径 2026-09-28）：
 //
 //  1. usr `tool_async` 显式 `touch_files`（`TouchFilesSet`）→ 直接采用；
-//  2. 缺省按工具来源：
+//  2. 契约声明 `_meta.touch_files`（tool.md `touch_files: true|false`）→ 采用（**优先于来源启发式**）；
+//  3. 缺省按工具来源：
 //     - **self 节点内置工具**（`entry.ID == "self"` 且 `Origin == builtin`）→ 白名单
 //     `selfTouchFiles`（filesys_run / script_run 涉及，其余不涉及）；
 //     - **dir 节点 / 第三方 / 无法判定**（entry 为空等）→ **保守按涉及**（不丢安全）。
 //
 // 标错只会让检查点粒度变粗（轮末补点仍在、`git diff` 一致性校验仍生效），不丢安全。
-func (g *Gateway) resolveTouchFiles(exposed string, original string, entry *ServerEntry) bool {
+func (g *Gateway) resolveTouchFiles(exposed string, original string, entry *ServerEntry, route *toolRoute) bool {
 	if ov, ok := g.asyncOverride(exposed); ok && ov.TouchFilesSet {
 		return ov.TouchFiles
+	}
+	// 契约声明（tool.md `touch_files:`）优先于来源启发式：内置工具不再靠写死的白名单兜底。
+	if route != nil && route.Tool != nil && route.Tool.Meta != nil {
+		if v, ok := route.Tool.Meta["touch_files"].(bool); ok {
+			return v
+		}
 	}
 	// 只读工具按名判定（与来源无关）：web_search / web_fetch 等不写盘。
 	if readOnlyToolDefaults[original] || readOnlyToolDefaults[exposed] {
@@ -271,9 +278,9 @@ func (g *Gateway) resolveTouchFiles(exposed string, original string, entry *Serv
 // chonkpilot-mcp-server/server.applyToolAsyncOverride 一致，保证 self 节点「已经过一次覆盖」
 // 的 _meta 再应用同值时不产生差异）：
 //   - mode=auto：契约/来源已显式声明 async → 压回 "auto"，否则维持「auto 不显式透出」；
-//   - mode=never/always/manual：显式写入；
+//   - mode=sync/async/manual：显式写入；
 //   - threshold>0 → async-threshold（float64，与 in-memory 传输解码后的 JSON 数字同型）；
-//   - hard_timeout **不写**（执行硬上限，仅 executor 消费，非 gateway 面）。
+//   - hard_timeout **不写**（执行硬上限，gateway 从覆盖表 HardTimeout 直接取，不进 `_meta`）。
 func applyAsyncOverrideMeta(meta map[string]any, ov ToolAsyncOverride) {
 	switch {
 	case ov.Mode == "auto":

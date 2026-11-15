@@ -65,6 +65,11 @@ func ToolsTokenEstimate(tools []ToolSchema) int {
 	return EstimateTokens(b.String())
 }
 
+// MessageTokens 估算一组组装态消息的 token（口径同 `EstimateTokensOfMessages`，宿主侧阈值判定用）。
+func MessageTokens(msgs []Message) int {
+	return EstimateTokensOfMessages(toDataMessages(msgs))
+}
+
 // HistoryTokens 估算各历史轮的 token 总量。
 func HistoryTokens(turns [][]Message) int {
 	n := 0

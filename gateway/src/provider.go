@@ -578,10 +578,24 @@ type clientHooks struct {
 
 // buildSlot 按 entry 规格构建一个连接槽（含 spawned http/sse 的自持子进程）。
 // 供首建共享槽、池内按 (instance, workdir) 懒建复用。logf 用于子进程 stderr 接入（C-58）。
+// sandboxEnabled 判定某 MCP 条目是否施加进程级写隔离：
+//   - 仅 stdio（http/sse 无网关侧子进程）；
+//   - 开关未配置（sandboxOn=nil）→ **默认开启**；
+//   - 已配置 → 按 usr `tool_sandbox.mcps` 的实际开关。
+func sandboxEnabled(entry *ServerEntry, sandboxOn sandboxOnFunc) bool {
+	if entry == nil || entry.TransportName() != "stdio" {
+		return false
+	}
+	if sandboxOn == nil {
+		return true
+	}
+	return sandboxOn(entry)
+}
+
 func buildSlot(entry *ServerEntry, sandboxOn sandboxOnFunc, workdir, instance string, logf func(string, ...any), hooks ...*clientHooks) (*connSlot, error) {
 	// 进程级写隔离的「允许写目录」须先打 Low IL 标签，否则 Low IL 子进程对其只能读不能写。
 	// stdio 才做（http/sse 无网关侧 stdio 子进程）；每槽一次（不随每次工具调用重复 icacls）。
-	if workdir != "" && entry.TransportName() == "stdio" {
+	if workdir != "" && sandboxEnabled(entry, sandboxOn) {
 		ensureLowILWritableRoots(entry.ID, workdir, entry.SandboxDirs, logf)
 	}
 	conn, cmd, done, exited, err := buildConn(entry, sandboxOn, logf, hooks...)
@@ -688,8 +702,11 @@ func buildConn(entry *ServerEntry, sandboxOn sandboxOnFunc, logf func(string, ..
 		proc.SysProcAttr = winproc.SysProcAttr()
 		// 进程级写隔离（stdio 才做；http/sse 无网关侧进程可管）：Low IL 令牌挂到 cmd 上，
 		// 由官方 SDK CommandTransport 负责 Start。非 Windows 平台跳过（无该能力）。
-		if err := sandbox.Prepare(proc, sandbox.Spec{}); err != nil && !errors.Is(err, sandbox.ErrUnsupportedPlatform) {
-			return nil, nil, nil, nil, fmt.Errorf("gateway: 施加 Low IL 沙箱失败: %w", err)
+		// 开关关闭（usr tool_sandbox.mcps=false）→ 不施加 Low IL。
+		if sandboxEnabled(entry, sandboxOn) {
+			if err := sandbox.Prepare(proc, sandbox.Spec{}); err != nil && !errors.Is(err, sandbox.ErrUnsupportedPlatform) {
+				return nil, nil, nil, nil, fmt.Errorf("gateway: 施加 Low IL 沙箱失败: %w", err)
+			}
 		}
 		if entry.Cwd != "" {
 			proc.Dir = entry.Cwd // stdio 子进程工作目录（与 startProcess 同语义）
@@ -1791,7 +1808,7 @@ const (
 	ctxKeyDataDir
 	ctxKeyTopSession
 	ctxKeyParent
-	ctxKeyPurpose
+	ctxKeyDisplayName
 	ctxKeyCallID
 )
 
@@ -1835,8 +1852,8 @@ func withTurnContext(ctx context.Context, c Context) context.Context {
 	if c.Parent != "" {
 		ctx = context.WithValue(ctx, ctxKeyParent, c.Parent)
 	}
-	if c.Purpose != "" {
-		ctx = context.WithValue(ctx, ctxKeyPurpose, c.Purpose)
+	if c.DisplayName != "" {
+		ctx = context.WithValue(ctx, ctxKeyDisplayName, c.DisplayName)
 	}
 	return ctx
 }
@@ -1867,9 +1884,8 @@ func TopSessionFromContext(ctx context.Context) string { return strFromCtx(ctx, 
 // ParentFromContext 返回 context 中的父任务节点 id（调用层已登记的 llm 侧节点；无则空）。
 func ParentFromContext(ctx context.Context) string { return strFromCtx(ctx, ctxKeyParent) }
 
-// PurposeFromContext 返回 context 中本次调用的**运行目的**（= 注入的展示名参数
-// tool_call_display_name，C1 2026-10-15 补入上下文；无则空）。
-func PurposeFromContext(ctx context.Context) string { return strFromCtx(ctx, ctxKeyPurpose) }
+// DisplayNameFromContext 返回 context 中本次调用的展示名（= 注入的 tool_call_display_name；无则空）。
+func DisplayNameFromContext(ctx context.Context) string { return strFromCtx(ctx, ctxKeyDisplayName) }
 
 func strFromCtx(ctx context.Context, k ctxKey) string {
 	if v := ctx.Value(k); v != nil {

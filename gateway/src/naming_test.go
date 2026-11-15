@@ -70,7 +70,7 @@ func TestAsyncOverrideLegacySelfPrefix(t *testing.T) {
 		t.Fatalf("asyncOverride(filesys_run) = %+v, %v；want 命中历史键 self_filesys_run", ov, ok)
 	}
 	self := &ServerEntry{ID: "self", Origin: OriginBuiltin}
-	if !g.resolveTouchFiles("filesys_run", "filesys_run", self) {
+	if !g.resolveTouchFiles("filesys_run", "filesys_run", self, nil) {
 		t.Fatal("历史键 touch_files=true 应生效")
 	}
 }

@@ -89,13 +89,15 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 	}
 
 	model := body.Model
+	payload := adaptor.MergeExtraParams(body, spec.ExtraParams)
+	headers := adaptor.MergeHeaders(authHeaders(spec.APIKey), spec.ExtraHeaders)
 	ex := adaptor.NewExchange(a.opts.HTTPClient, req.Options.ResponseTimeout, req.Options.StreamTimeout)
 	acc := adaptor.NewToolCallAccumulator()
 	var sawDone bool
 	var finish string
 	var usage *canon.Usage
 
-	err := ex.PostJSON(ctx, endpoint(spec.BaseURL), authHeaders(spec.APIKey), body, func(payload []byte) error {
+	err := ex.PostJSON(ctx, endpoint(spec.BaseURL), headers, payload, func(payload []byte) error {
 		if adaptor.IsDone(payload) {
 			sawDone = true
 			return adaptor.ErrStreamDone // `[DONE]`：终止标记 → 立即收尾（不等上游关连接）；终态事件在本方法末尾统一投一次

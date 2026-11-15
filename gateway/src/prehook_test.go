@@ -296,26 +296,36 @@ func TestResolveTouchFiles(t *testing.T) {
 	third := &ServerEntry{ID: "ext", Origin: OriginUser}
 
 	// self 内置：白名单内（filesys_run / script_run）→ 涉及；其余内置 → 不涉及
-	if !g.resolveTouchFiles("self_filesys_run", "filesys_run", self) {
+	if !g.resolveTouchFiles("self_filesys_run", "filesys_run", self, nil) {
 		t.Fatal("self_filesys_run 应涉及文件变动")
 	}
-	if !g.resolveTouchFiles("self_script_run", "script_run", self) {
+	if !g.resolveTouchFiles("self_script_run", "script_run", self, nil) {
 		t.Fatal("self_script_run 应涉及文件变动")
 	}
 	for _, n := range []string{"file_read", "file_find", "file_diff", "web_fetch", "browser_run", "desktop_run"} {
-		if g.resolveTouchFiles("self_"+n, n, self) {
+		if g.resolveTouchFiles("self_"+n, n, self, nil) {
 			t.Fatalf("self 内置工具 %s 缺省应不涉及文件变动", n)
 		}
 	}
 	// dir 节点 / 第三方 / 无法判定 → 保守按涉及
-	if !g.resolveTouchFiles("mydir_x", "x", dirNode) {
+	if !g.resolveTouchFiles("mydir_x", "x", dirNode, nil) {
 		t.Fatal("dir 节点工具缺省应保守按涉及")
 	}
-	if !g.resolveTouchFiles("ext_y", "y", third) {
+	if !g.resolveTouchFiles("ext_y", "y", third, nil) {
 		t.Fatal("第三方工具缺省应保守按涉及")
 	}
-	if !g.resolveTouchFiles("z", "z", nil) {
+	if !g.resolveTouchFiles("z", "z", nil, nil) {
 		t.Fatal("无法判定来源时应保守按涉及")
+	}
+
+	// 契约 `_meta.touch_files` 优先于来源启发式（tool.md `touch_files:` 声明生效）
+	routeTrue := &toolRoute{Name: "self_file_read", Tool: &mcp.Tool{Meta: mcp.Meta{"touch_files": true}}}
+	if !g.resolveTouchFiles("self_file_read", "file_read", self, routeTrue) {
+		t.Fatal("契约 touch_files=true 应覆盖来源缺省（不涉及）")
+	}
+	routeFalse := &toolRoute{Name: "self_filesys_run", Tool: &mcp.Tool{Meta: mcp.Meta{"touch_files": false}}}
+	if g.resolveTouchFiles("self_filesys_run", "filesys_run", self, routeFalse) {
+		t.Fatal("契约 touch_files=false 应覆盖来源缺省（涉及）")
 	}
 
 	// 显式覆盖优先（两侧都能翻转）
@@ -323,15 +333,15 @@ func TestResolveTouchFiles(t *testing.T) {
 		"self_file_read": {TouchFilesSet: true, TouchFiles: true},
 		"ext_y":          {TouchFilesSet: true, TouchFiles: false},
 	})
-	if !g.resolveTouchFiles("self_file_read", "file_read", self) {
+	if !g.resolveTouchFiles("self_file_read", "file_read", self, nil) {
 		t.Fatal("显式 touch_files=true 应生效（覆盖「不涉及」缺省）")
 	}
-	if g.resolveTouchFiles("ext_y", "y", third) {
+	if g.resolveTouchFiles("ext_y", "y", third, nil) {
 		t.Fatal("显式 touch_files=false 应生效（覆盖「涉及」缺省）")
 	}
 	// 覆盖表存在但该项未显式设置 touch_files → 仍按缺省
 	g.SetAsyncOverrides(map[string]ToolAsyncOverride{"self_filesys_run": {Mode: "never"}})
-	if !g.resolveTouchFiles("self_filesys_run", "filesys_run", self) {
+	if !g.resolveTouchFiles("self_filesys_run", "filesys_run", self, nil) {
 		t.Fatal("未显式设置 touch_files 时应回落缺省（self_filesys_run 涉及）")
 	}
 }

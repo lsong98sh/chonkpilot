@@ -46,16 +46,14 @@ type ExecTask struct {
 	asyncReport bool          // 终态是否经 onDone 回报 mcp-tasks-report（always / 转异步 / awaiting 恒 true）
 	reported    bool          // 终态是否已回报（cancel 与执行 goroutine 竞态时保证**恰好一次**）
 	detached    bool          // 是否已解绑转后台
-	allowDetach bool          // 是否允许 detach（manual/auto；never = false → options 无 detach）
-	allowWait   bool          // 是否允许 wait（never；manual = false → options 无 wait）
+	allowDetach bool          // 是否允许 detach（manual/auto；sync/async = false → options 无 detach）
+	allowWait   bool          // 是否允许 wait（sync；manual/auto/async = false → options 无 wait）
 	doneCh      chan struct{} // 终态信号（无上限同步等待据此醒来）
 	detachCh    chan struct{} // 解绑信号（tools/background 或 auto 阈值）
 	doneOnce    sync.Once
 
-	// 「超时待用户裁决」态（manual/never 到超时点进入；I-57：供前端裁决条恢复；
-	// 2026-09-18 起控制面方法面已移除 → 状态查询以任务层为准）。
-	// 2026-11-06 起 doCall 到点**立即返回 awaiting**（不再阻塞等裁决），本标记仅作状态与
-	// 「tools/wait 仅可撤销待裁决态」的判定；裁决（wait/detach/cancel）或任务终态后清空。
+	// 2026-11-15：manual 到阈值不再进入 awaiting（继续同步等待）；本组字段仅保留给升级前
+	// 遗留任务 / 状态快照兼容，新路径不再写入。裁决（wait/detach/cancel）或任务终态后清空。
 	awaiting         bool
 	awaitingTimeoutS float64
 	awaitingOptions  []string
@@ -254,7 +252,7 @@ func (ep *execPool) emitExecError(instance, id, message string, detail map[strin
 	ep.notifyExec(ev)
 }
 
-// taskSpec 是任务化启动参数（统一异步模型：always/manual/never/auto 复用同一路径）。
+// taskSpec 是任务化启动参数（四模式 sync/async/auto/manual 复用同一路径）。
 type taskSpec struct {
 	tool        string
 	instanceID  string
@@ -268,7 +266,7 @@ type taskSpec struct {
 	callID      string // 本次调用的调用 id（per-call 池键 / CancelCall 定位 / progressToken）
 	asyncReport bool   // 终态是否经 onDone 回报 mcp-tasks-report
 	allowDetach bool   // 允许 detach（manual/auto）
-	allowWait   bool   // 允许 wait（never）
+	allowWait   bool   // 允许 wait（sync）
 }
 
 // start 创建后台执行并立即回报终态（always 路径）。
@@ -278,7 +276,7 @@ func (ep *execPool) start(ctx context.Context, spec taskSpec, run func(ctx conte
 }
 
 // spawn 创建执行并后台运行 run；asyncReport 决定终态是否经 onDone 回报
-// （always 恒 true；manual/never/auto 初始 false；detach / enterAwaiting 后置 true）。
+// （async 恒 true；sync/auto/manual 初始 false；detach 后置 true；cancel 立即回报）。
 // 上限 `max` 为**每 instance 上限**（缺口 2）：只统计本 instance 桶内的活跃（pending/running）执行。
 func (ep *execPool) spawn(ctx context.Context, spec taskSpec, run func(ctx context.Context) (*mcp.CallToolResult, error)) (*ExecTask, error) {
 	ep.mu.Lock()
@@ -427,10 +425,9 @@ func (ep *execPool) autoDetach(t *ExecTask) error {
 	return nil
 }
 
-// wait 确认「继续等待」（mcp-tools-wait：撤销超时、继续等原调用返回）。
-// 2026-11-06：doCall 到超时点已**立即返回 awaiting**，本方法不再唤醒任何阻塞的 doCall——
-// 只清 awaiting 标记并确保 asyncReport=true，最终结果仍经 mcp-tasks-report 交付一次。
-// 仅 **awaiting 态**的 never 执行可等待（manual 无 wait 选项；非待裁决态 → error，61 §5.1）。
+// wait 确认「继续等待」（mcp-tools-wait：历史接口，仅兼容升级前遗留 awaiting）。
+// 2026-11-15：manual 到阈值继续同步等待、不进入 awaiting → 新调用下本方法实际不可用；
+// 非 awaiting / sync 的 allowWait 但未置 awaiting → error。最终结果仍由原调用 / report 交付。
 // instance 归属：只在本 instance 桶内定位。
 func (ep *execPool) wait(instance, idOrCall string) (string, error) {
 	ep.mu.Lock()
@@ -454,7 +451,29 @@ func (ep *execPool) wait(instance, idOrCall string) (string, error) {
 	return t.ID, nil
 }
 
-// enterAwaitingDecision 在超时点做一次**原子复核**并进入待裁决态（2026-11-06）：
+// thresholdNoticeState 在 manual 阈值点做一次**原子复核**（2026-11-15 新语义）：
+// 只判定任务是否仍可通知，**不置 awaiting、不改 asyncReport**：
+//   - 已终态 → "terminal"（调用方交付真实结果，成功优先）；
+//   - 已解绑 → "detached"（调用方返回 pending，不重复上报 detached）；
+//   - 否则 → "waiting"（调用方发「可转异步」通知后**继续同步等待**）。
+func (ep *execPool) thresholdNoticeState(t *ExecTask) string {
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	if t == nil {
+		return "terminal"
+	}
+	switch t.State {
+	case "done", "error", "cancelled":
+		return "terminal"
+	}
+	if t.detached {
+		return "detached"
+	}
+	return "waiting"
+}
+
+// enterAwaitingDecision 在超时点做一次**原子复核**并进入待裁决态（2026-11-06；manual 新语义下
+// 已不再调用——manual 阈值后继续同步等待，仅保留给历史路径/测试，勿在新代码中使用）：
 // 顺序必须是「终态 > 已解绑 > awaiting」——同一时刻完成/解绑/到点竞态下：
 //   - 已终态 → "terminal"（调用方交付真实结果，成功优先；不覆盖终态）；
 //   - 已解绑 → "detached"（调用方返回 pending，不重复上报 detached）；
@@ -480,6 +499,16 @@ func (ep *execPool) enterAwaitingDecision(t *ExecTask, timeoutSec float64, optio
 	t.awaitingOptions = append([]string(nil), options...)
 	t.asyncReport = true
 	return "awaiting"
+}
+
+// currentState 返回执行状态（锁内读取；doCall 计时交付判定「硬上限取消」vs「真实完成」用）。
+func (ep *execPool) currentState(t *ExecTask) string {
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	if t == nil {
+		return ""
+	}
+	return t.State
 }
 
 // manualResult 取执行终态结果快照（锁内构建）——任务化同步调用交付用；不持锁读会与执行

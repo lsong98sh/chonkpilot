@@ -37,33 +37,33 @@ func TestToolAsyncOverrideAppliedToThirdPartyList(t *testing.T) {
 	}
 
 	g.SetAsyncOverrides(map[string]ToolAsyncOverride{
-		"ext_slow": {Mode: "always", Threshold: 30},
+		"ext_slow": {Mode: "async", Threshold: 30},
 	})
 	meta := toolMetaByName(t, gwCall(t, bus, "tools/list", map[string]any{}), "ext_slow")
 	if meta == nil {
 		t.Fatal("覆盖后应有 _meta")
 	}
-	if got, _ := meta["async"].(string); got != "always" {
-		t.Fatalf("_meta.async = %q，want always", got)
+	if got, _ := meta["async"].(string); got != "async" {
+		t.Fatalf("_meta.async = %q，want async", got)
 	}
 	if got, _ := meta["async-threshold"].(float64); got != 30 {
 		t.Fatalf("_meta.async-threshold = %v，want 30", meta["async-threshold"])
 	}
 }
 
-// TestToolAsyncOverrideAffectsDoCall：覆盖 mode=always → 第三方工具调用立即转后台（pending），
+// TestToolAsyncOverrideAffectsDoCall：覆盖 mode=async → 第三方工具调用立即转后台（pending），
 // 证明覆盖在 doCall 侧同样生效（非仅 _meta 展示）。
 func TestToolAsyncOverrideAffectsDoCall(t *testing.T) {
 	bus, g := newTestGW(t, 2*time.Second)
 	addFakeProvider(t, g, newFakeProvider("ext", OriginUser), "slow")
-	g.SetAsyncOverrides(map[string]ToolAsyncOverride{"ext_slow": {Mode: "always"}})
+	g.SetAsyncOverrides(map[string]ToolAsyncOverride{"ext_slow": {Mode: "async"}})
 
 	res := gwCall(t, bus, "tools/call", map[string]any{
 		"name": "ext_slow", "arguments": map[string]any{},
 	})
 	sc, _ := res["structuredContent"].(map[string]any)
 	if sc == nil || sc["status"] != "pending" {
-		t.Fatalf("mode=always 应返回 pending: %+v", res)
+		t.Fatalf("mode=async 应返回 pending: %+v", res)
 	}
 }
 

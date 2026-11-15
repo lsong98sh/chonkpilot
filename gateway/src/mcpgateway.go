@@ -26,8 +26,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	taskx "github.com/lsong98sh/chonkpilot-util/taskx"
-
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -53,8 +51,8 @@ type Params struct {
 	CBCooldown  time.Duration
 	// MaxTasks 并发任务上限（默认 8）。
 	MaxTasks int
-	// AsyncMode 全局工具异步模式覆盖（"" = 使用工具 meta 默认"auto"；"never" = 强制同步，
-	// 超时即失败；"always" = 强制后台；"auto"/"manual" = 同含义）。CLI 传 "never"。
+	// AsyncMode 全局工具异步模式覆盖（"" = 使用工具 meta 默认 auto；四档：sync 仅同步 /
+	// async 仅异步 / auto 自动异步 / manual 手动异步；旧别名 never→sync / always→async）。
 	AsyncMode string
 	// ExecSink 是任务层窄接口（P3：gateway 执行态纳入任务层；2026-09-18：取消/转后台改由
 	// 层 + 进程内 sink 提供，见 21 §9.3）。由装配方（chonkpilot-llm/server）注入层适配器；
@@ -701,10 +699,9 @@ func (g *Gateway) CancelExec(instanceID, idOrCall string) (bool, error) {
 	return true, nil
 }
 
-// handleToolsWait 处理「等待完成」裁决（mcp-tools-wait，统一异步模型 2026-09-13）：
-// **确认继续等待**——撤销 awaiting 标记，终态仍经 mcp-tasks-report 交付。载荷
-// {instance_id, tool_call_id|task_id}；仅 never（options 含 wait）的待裁决任务可等待。
-// 2026-11-06：doCall 到超时点已立即返回 awaiting，本方法不再负责唤醒原调用（waitCh 已删除）。
+// handleToolsWait 处理历史「等待完成」裁决（mcp-tools-wait；仅兼容升级前遗留 awaiting）。
+// 2026-11-15：manual 到阈值**继续同步等待**，不再进入 awaiting；新调用下本方法面实际不可用
+// （allowWait = sync，而 sync 不进入 awaiting）。载荷 {instance_id, tool_call_id|task_id}；
 // 回执 {waiting: true, task_id}（形状不变）。
 func (g *Gateway) handleToolsWait(v *call) error {
 	var req struct {
@@ -779,7 +776,7 @@ func (g *Gateway) runPreHooks(ctx context.Context, req CallReq, route *toolRoute
 	payload := map[string]any{
 		"tool":        req.Name,
 		"context":     c,
-		"touch_files": g.resolveTouchFiles(req.Name, original, entry),
+		"touch_files": g.resolveTouchFiles(req.Name, original, entry, route),
 	}
 	hctx, cancel := context.WithTimeout(ctx, g.params.PreHookTimeout)
 	defer cancel()
@@ -792,30 +789,22 @@ func (g *Gateway) runPreHooks(ctx context.Context, req CallReq, route *toolRoute
 	return 0, ""
 }
 
-// cancelDeliverWait 是「取消后等待终态信号」的兜底上限：ep.cancel 已置终态并 markDone（doneCh
-// 立即关闭）→ 正常零等待；执行体极端不响应取消时，兜底超时后按 cancelled 交付，避免永久占用
-// mq 同步派发线程。
-const cancelDeliverWait = 5 * time.Second
-
-// doCall 执行工具调用：路由 → 熔断 → async 判定（auto/always/never/manual）→ 统一任务化执行。
-// 统一异步模型（2026-09-13，超时后交用户裁决；2026-11-06 超时点**立即返回 awaiting**）：
-//   - always：立即后台（返回 pending），终态经 mcp-tasks-report 回报
-//   - auto：**任务化启动（一次调用）**，到 async-threshold 时自动把在飞任务转后台（**不重跑**，
-//     修 I-54）；提前完成则就地交付结果
-//   - manual：任务化运行，到 timeout 发 mcp-tools-timeout{options:[detach,cancel]} 并**立即返回
-//     awaiting**（不再阻塞等裁决）；detach = 转后台（任务层 → 进程内 `DetachExec`），
-//     cancel = 取消（任务层 → `CancelExec`），wait 不适用
-//   - never（第三方缺省）：任务化运行，到 timeout 发 mcp-tools-timeout{options:[wait,cancel]} 并
-//     立即返回 awaiting；wait = 撤销 awaiting（tools/wait，终态仍经 report），cancel = 取消；
-//     **不自动失败、不自动转后台**
-//   - 配置⑤ 超时自动取消（usr `tool_async.<暴露名>.cancel_on_timeout` > 0）：manual/never 到超时点
-//     时**直接取消**（不发 mcp-tools-timeout、不等用户裁决）→ 走既有取消链按执行线终止（onTaskCancel）；
-//     **默认 0 = 不取消**（不配置时行为逐字节不变）；auto 语义不变（阈值命中仍转后台，不自动取消）。
+// doCall 执行工具调用：路由 → 熔断 → 工具配置（四模式）判定 → 统一任务化执行。
+// 四模式（2026-11-14 重构；转异步阈值仅 auto/manual 有意义，执行硬上限 >0 到时取消/终止）：
+//   - sync（仅同步）：任务化启动后阻塞等待结果；执行硬上限 >0 到时取消并返回超时错误（-32000）；
+//     无硬上限 / <=0 → 一直等待（用户可取消）。
+//   - async（仅异步）：启动后立即返回 pending；执行硬上限 >0 到时取消任务（终态经 report）。
+//   - auto（自动异步）：到转异步阈值自动把在飞任务转后台（**不重跑**）→ pending；
+//     执行硬上限先到则取消（调用方收到超时错误）；阈值 <=0 = 不设点（一直等待）。
+//   - manual（手动异步）：到转异步阈值发 mcp-tools-timeout{options:[detach,cancel]} 并**立即返回
+//     awaiting**（不阻塞等裁决）；detach = 转后台，cancel = 取消；执行硬上限先到则取消。
 //   - 声明了 pre_hook_subject 的工具：钩子 + 工具执行全在后台，doCall 立即返回 pending；
 //     钩子失败 → 终态 error 经 mcp-tasks-report 交付（工具不执行）。
 //
-// 裁决前任务保持 running，默认无操作保持安全（不重跑/不重复调用）；超时不计熔断失败（慢 ≠ 坏）。
-// 保留键 _async/_timeout 已并入同名 async/timeout（兼容别名：仍接受 _async/_timeout 透传覆盖）。
+// 成功优先：计时器到点与任务终态同刻时，交真实结果（不覆盖为超时/转后台）。
+// 任务保持 running，默认无操作保持安全（不重跑/不重复调用）；超时不计熔断失败（慢 ≠ 坏）。
+// 调用级 async/timeout（及旧别名 _async/_timeout）仍是最高优先级覆盖（policy_lock 除外）。
+// 旧 on_timeout / cancel_on_timeout 字段与 legacy awaiting/cancel 分支已删除（不兼容旧语义）。
 func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 	args := map[string]any{}
 	for k, v := range req.Arguments {
@@ -829,14 +818,11 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 	delete(args, "timeout")
 	delete(args, "_timeout")
 	// 调用展示名剥离：gateway 注入的展示用参数（LLM 必填、UI/CLI 展示），不传下游工具。
-	// 命名不用 purpose，避免与工具自有 purpose（如 mcp_find 的任务目标）冲突（2026-09-11）。
-	// C1（2026-10-15）：在剥离**之前**取值 → 写入本次调用的 turn 上下文（req.Context.Purpose，
-	// 随 withTurnContext 下发三条注入通道：进程内 ctx / 域工具 payload.context / 进程外 _meta）。
-	// 「注入上下文」与「剥离参数」不冲突：args 仍不传下游。
-	purpose := strFrom(args, displayNameArg, "")
+	// 唯一命名 = display_name（tool_call_display_name）；旧 purpose 已作废。
+	displayName := strFrom(args, displayNameArg, "")
 	delete(args, displayNameArg)
-	if purpose != "" {
-		req.Context.Purpose = purpose
+	if displayName != "" {
+		req.Context.DisplayName = displayName
 	}
 
 	// tool.before_call：装配方注入的 filter 链（fail-closed；返回 error 即不执行）。
@@ -885,77 +871,57 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 	// **无钩子声明时零开销**：只做一次原子计数判定，不进入任何异步分支、不发消息。
 	hasPreHooks := g.regProv.HasPreHooks()
 
-	// 契约默认 async 族（工具 _meta；调用级覆盖 + Params.AsyncMode 全局覆盖）
+	// 契约策略（_meta）：async / async-threshold / timeout / policy_lock + usr `tool_async` 覆盖。
+	// 四模式（2026-11-14）：sync 仅同步 / async 仅异步 / auto 自动异步 / manual 手动异步。
+	// 优先级（低→高）：md → 全局 CLI（AsyncMode）→ 界面 tool_async → 调用级显式；
+	// policy_lock=true（ask_user / task_status 等例外）时锁死为 md 值，界面/CLI/调用级均不可覆盖。
 	def := toolAsyncMeta(route)
-	explicitNever := def.mode == "never" // 契约显式 never：调用级不可覆盖
+	policyLock := def.policyLock
+
+	// 1) 模式。
 	mode := def.mode
-	// 第三方（Origin != builtin）缺省 never：**软缺省**——工具契约未显式声明 async 时生效，
-	// 调用级 async / 全局 AsyncMode 仍可覆盖（区别于契约显式 never 的锁死）。
-	if softNeverDefault(route, ps.entry) {
-		mode = "never"
+	if !policyLock && g.params.AsyncMode != "" {
+		mode = normalizeToolMode(g.params.AsyncMode)
 	}
-	// 工具级异步覆盖（usr `tool_async`，按**暴露名**从 gateway 侧统一施加，I-82）：
-	// 覆盖 dir 节点 / 第三方工具（mcp-server 侧只按契约名覆盖 self 节点，二者不重叠）。
-	// 语义（用户口径，同 mcp-server applyToolAsyncOverride）：调用级 > 本覆盖 > 契约 _meta > 软缺省；
-	// 本覆盖属用户显式意图 → 解除 softNeverDefault 与契约显式 never 的锁死。
-	// 阈值：显式设置即采用（含 **0/-1 = 无阈值**）；未设置 → 回落契约/超时点。
-	thrSet, thrS := def.thrSet, def.thr
-	cancelOnTimeout := 0 // ⑤ 超时自动取消秒数（>0 生效；0 = 不取消，用户口径 2026-10-07）
-	if ov, ok := g.asyncOverride(req.Name); ok {
-		if ov.Mode != "" {
-			mode = ov.Mode
-			explicitNever = false
-		}
-		if ov.ThresholdSet || ov.Threshold > 0 {
-			thrS = float64(ov.Threshold)
-			thrSet = true
-		}
-		if ov.CancelOnTimeoutSet || ov.CancelOnTimeout > 0 {
-			cancelOnTimeout = ov.CancelOnTimeout
+	if ov, ok := g.asyncOverride(req.Name); ok && !policyLock && ov.Mode != "" {
+		mode = normalizeToolMode(ov.Mode)
+	}
+	if !policyLock {
+		switch strings.ToLower(callMode) {
+		case "auto", "always", "never", "manual", "sync", "async":
+			mode = normalizeToolMode(callMode)
+		case "true", "1":
+			mode = "async"
+		case "false", "0":
+			mode = "auto"
 		}
 	}
-	if g.params.AsyncMode != "" {
-		mode = g.params.AsyncMode // 全局覆盖（CLI 传 "never" 强制同步）
+	mode = normalizeToolMode(mode)
+
+	// 2) 转异步阈值（秒；**仅 auto/manual 有意义**）：md async-threshold → 界面 threshold；
+	//    未声明 → 30s；显式 0 / -1 = 不设点（永远等待，用户可取消）。
+	thresholdSec := float64(defaultAsyncThreshold)
+	if def.thrSet {
+		thresholdSec = def.thr
 	}
-	switch strings.ToLower(callMode) {
-	case "auto", "always", "never", "manual":
-		mode = strings.ToLower(callMode)
-	case "true", "1":
-		mode = "always"
-	case "false", "0":
-		mode = "auto"
+	if ov, ok := g.asyncOverride(req.Name); ok && !policyLock && ov.ThresholdSet {
+		thresholdSec = float64(ov.Threshold)
 	}
-	// INBOX（2026-10-17）：显式 `async=always` 允许覆盖契约的 `never`（否则插话前提不成立）；
-	// 其余调用级模式仍不得覆盖契约显式 never（保持原锁死语义）。
-	if explicitNever && strings.ToLower(callMode) != "always" {
-		mode = "never" // 契约显式 never：除显式 always 外，调用级不可覆盖
-	}
-	switch mode {
-	case "auto", "always", "never", "manual":
-	default:
-		mode = "auto"
+	if mode != "auto" && mode != "manual" {
+		thresholdSec = 0 // sync/async 无阈值（界面亦不可填写）
 	}
 
-	// 有效超时（秒）：**工具 `_meta.timeout` 显式「无上限」（0 / -1）绝对优先、不可被覆盖** ——
-	// 该调用**永不设超时点**（不发 `mcp-tools-timeout`，阻塞至完成或用户取消），调用级 / server 级 /
-	// 全局均不得覆盖（用户口径 2026-09-27：「无上限」必须是绝对的；第三方工具若声明了也覆盖改不了）。
-	// 其余情形维持既有优先级链：调用级(`>0`) > server 级(`entry.TimeoutSec>0`) > 工具 `_meta.timeout`(`>0`) > 全局。
-	timeoutSec := g.params.CallTimeout.Seconds()
-	if def.timeoutSet {
-		timeoutSec = def.timeout
+	// 3) 执行硬上限（秒）：md timeout → 界面 hard_timeout → 调用级 timeout；
+	//    **>0 到时取消/终止，<=0 / 未设置 = 不处理**（不设计时器）。
+	hardLimit := 0.0
+	if def.timeoutSet && def.timeout > 0 {
+		hardLimit = def.timeout
 	}
-	if !(def.timeoutSet && def.timeout <= 0) {
-		if ps.entry != nil && ps.entry.TimeoutSec > 0 {
-			timeoutSec = float64(ps.entry.TimeoutSec)
-		}
-		if callTimeout > 0 {
-			timeoutSec = callTimeout
-		}
+	if ov, ok := g.asyncOverride(req.Name); ok && !policyLock && ov.HardTimeoutSet && ov.HardTimeout > 0 {
+		hardLimit = float64(ov.HardTimeout)
 	}
-	// 阈值（秒）：显式声明（含 0/-1 = 无阈值）优先；未声明 → 回落有效超时。
-	thresholdSec := timeoutSec
-	if thrSet {
-		thresholdSec = thrS
+	if !policyLock && callTimeout > 0 {
+		hardLimit = callTimeout
 	}
 
 	execCtx := context.Background()
@@ -1002,15 +968,14 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 		providerKey: route.Provider, callID: callID,
 	}
 
-	// 阈值 / 超时点（秒）：auto = 转后台阈值，其余 = 超时点（随 started 上报，供层记 exec_json）。
-	// limit <= 0（显式 0/-1 = 无上限）→ **不设点**：永远等，用户可随时取消。
-	limit := timeoutSec
-	if mode == "auto" {
-		limit = thresholdSec
+	// 执行态上报用的「点」（秒）：auto/manual = 转异步阈值；sync/async = 执行硬上限（0 = 不设点）。
+	limit := thresholdSec
+	if mode == "sync" || mode == "async" {
+		limit = hardLimit
 	}
 
 	// 前置钩子（声明了 pre_hook_subject）：**先建任务、立即返回 pending**，钩子与工具执行
-	// 全在后台（2026-11-06，统一异步执行专题稿 §10.3）。此处不进入超时裁决分支：调用方已按
+	// 全在后台（2026-11-06，统一异步执行专题稿 §10.3）。此处不进入计时分支：调用方已按
 	// 「已转异步」处理，用户可随时经 CancelExec 取消；钩子失败 → 终态 error 经 report 交付。
 	// 无钩子声明 → 不进本分支（行为与引入前逐字节等价）。
 	if hasPreHooks {
@@ -1020,149 +985,203 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 			return nil, -32000, err.Error()
 		}
 		settled = true
-		g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseStarted, map[string]any{"mode": mode, "threshold_s": limit, "pre_hook": true})
+		g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseStarted, map[string]any{"mode": mode, "threshold_s": limit, "hard_timeout_s": hardLimit, "pre_hook": true})
+		g.armHardLimit(t, hardLimit) // 后台执行同样受执行硬上限约束（>0 时）
 		return pendingResult(t.ID), 0, ""
 	}
 
 	switch mode {
-	case "always":
-		spec.allowDetach = true // 已在后台：DetachExec 为幂等无害操作（保持既有宽容语义）
+	case "async":
+		// 仅异步：启动即返回 pending；终态经 mcp-tasks-report 交付。
+		spec.allowDetach = false
+		spec.allowWait = false
 		t, err := g.tm.start(execCtx, spec, run)
 		if err != nil {
 			return nil, -32000, err.Error()
 		}
-		settled = true // run 已交付执行池（异步收尾熔断器）
-		// 执行态上报（P3-① 上报点 ①）：启动 → started（层落 running + exec_json）
-		g.tm.emitExec(req.InstanceID, t.ID, ExecPhaseStarted, map[string]any{"mode": mode, "threshold_s": limit})
+		settled = true
+		g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseStarted, map[string]any{"mode": mode, "hard_timeout_s": hardLimit})
+		g.armHardLimit(t, hardLimit) // >0：到时取消（终态经 report）
 		return pendingResult(t.ID), 0, ""
-	default: // auto / manual / never：任务化启动（一次调用），到超时点按模式裁决
-		spec.allowDetach = mode != "never"
-		spec.allowWait = mode == "never"
+	case "sync":
+		// 仅同步：阻塞等待结果；执行硬上限 >0 到时取消并返回超时错误（-32000）。
+		spec.allowDetach = false
+		spec.allowWait = true
 		t, err := g.tm.spawn(execCtx, spec, run)
 		if err != nil {
 			return nil, -32000, err.Error()
 		}
-		settled = true // run 已交付执行池（异步收尾熔断器）
-		// 执行态上报（P3-① 上报点 ①）：启动 → started（层落 running + exec_json）
-		g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseStarted, map[string]any{"mode": mode, "threshold_s": limit})
-		// 无上限（工具 `_meta.timeout` 或 usr threshold 显式 0/-1）：不设超时/阈值点，
-		// 等待完成或用户取消（never/manual 不再发裁决；auto 无阈值则阻塞）。用户可经任务面板取消。
-		if limit <= 0 {
-			select {
-			case <-t.doneCh: // 完成或已被取消 → 就地交付
-				return g.tm.manualResult(t), 0, ""
-			case <-t.detachCh: // 用户经 UI 转后台 → pending
-				g.logf("[gateway] tool %s detached to background (exec %s)", req.Name, t.ID)
-				g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseDetached, map[string]any{"trigger": "manual"})
-				return pendingResult(t.ID), 0, ""
-			}
+		settled = true
+		g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseStarted, map[string]any{"mode": mode, "hard_timeout_s": hardLimit})
+		hardFired := g.armHardLimit(t, hardLimit)
+		d := g.awaitSync(t, hardLimit, hardFired)
+		return d.result, d.code, d.errMsg
+	default: // auto / manual：任务化启动（一次调用），到阈值点自动转后台 / 交用户裁决
+		spec.allowDetach = true
+		spec.allowWait = false
+		t, err := g.tm.spawn(execCtx, spec, run)
+		if err != nil {
+			return nil, -32000, err.Error()
 		}
-		// 单次调用的超时裁决外壳（统一异步专题稿 §4 / §10.4）：taskx 负责「到点」，
-		// 域层只裁决到点后的动作；成功优先由外壳保证（结果先到 → 直接交付真实结果）。
-		waitDur := time.Duration(limit * float64(time.Second))
-		decisions, stopArbiter := runTimeoutArbiter(execCtx, taskx.SystemTimer(),
-			func(ctx context.Context, job *taskx.Job[callDelivery]) (callDelivery, error) {
-				job.Arm(waitDur)
-				select {
-				case <-t.doneCh: // 提前完成（或已被取消）→ 就地交付
-					return callDelivery{result: g.tm.manualResult(t)}, nil
-				case <-t.detachCh: // DetachExec（manual）/ auto 自动转后台 → pending
-					g.logf("[gateway] tool %s detached to background (exec %s)", req.Name, t.ID)
-					g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseDetached, map[string]any{"trigger": "manual"})
-					return callDelivery{result: pendingResult(t.ID)}, nil
-				case <-ctx.Done():
-					return callDelivery{}, ctx.Err()
-				}
-			},
-			func() timeoutDecision { return g.timeoutVerdict(t, mode, limit, cancelOnTimeout) })
-		defer stopArbiter()
-		d := <-decisions
+		settled = true
+		g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseStarted, map[string]any{"mode": mode, "threshold_s": thresholdSec, "hard_timeout_s": hardLimit})
+		hardFired := g.armHardLimit(t, hardLimit)
+		d := g.awaitThreshold(t, mode, thresholdSec, hardLimit, hardFired)
 		return d.result, d.code, d.errMsg
 	}
 }
 
-// timeoutVerdict 是超时点的域层裁决（原 doCall 的 timer.C 分支；语义逐条不变）：
-//   - auto：在飞任务转后台（不重跑）→ pending；
-//   - manual/never + cancel_on_timeout>0：直接取消（不等用户裁决）→ 终态结果；
-//   - manual/never：原子进入 awaiting（终态 > 解绑 > awaiting）→ 立即返回 awaiting。
-func (g *Gateway) timeoutVerdict(t *ExecTask, mode string, limit float64, cancelOnTimeout int) timeoutDecision {
-	detach := func() timeoutDecision {
-		return timeoutDecision{verdict: taskx.Detach, delivery: callDelivery{result: pendingResult(t.ID)}}
+// defaultAsyncThreshold 是转异步阈值的缺省值（秒）：契约未声明 async-threshold 时的自动异步/
+// 手动异步到点（spec 72 参考值）。
+const defaultAsyncThreshold = 30
+
+// armHardLimit 启动**执行硬上限**计时（>0 才计时）：到点取消任务（终态经 report 交付），并通知
+// 仍在等待的调用方（fired 通道，缓冲 1；调用方已返回时通知被丢弃）。任务先完成 → 计时自动结束。
+// 返回 nil = 未设硬上限（<=0 / 未设置）。
+func (g *Gateway) armHardLimit(t *ExecTask, hardLimit float64) <-chan struct{} {
+	if hardLimit <= 0 {
+		return nil
 	}
-	terminal := func() timeoutDecision {
-		return timeoutDecision{verdict: taskx.Detach, delivery: callDelivery{result: g.tm.manualResult(t)}}
-	}
-	if mode == "auto" {
-		// auto：把在飞任务转后台（**不重跑**），结果经 mcp-tasks-report 回报
-		if derr := g.tm.autoDetach(t); derr == nil {
-			g.logf("[gateway] tool %s reached threshold %v, exec %s moved to background", t.Tool, limit, t.ID)
-			// 执行态上报（P3-① 上报点 ②）：阈值命中自动转后台 → detached{trigger:auto, threshold_s}
-			g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseDetached, map[string]any{"trigger": "auto", "threshold_s": limit})
-			return detach()
-		}
-		// 竞态：恰在阈值处已终态/已解绑 → 走对应交付（避免无锁读状态；两通道必有一个已关闭）。
+	fired := make(chan struct{}, 1)
+	go func() {
+		timer := time.NewTimer(time.Duration(hardLimit * float64(time.Second)))
+		defer timer.Stop()
 		select {
 		case <-t.doneCh:
-			return terminal()
-		case <-t.detachCh:
-			// 与主 detach 分支保持一致：补执行态上报（detached）+ 日志，避免该竞态路径静默
-			//（缺上报会让任务层漏记 detached，前端/exec_json 与其它 detach 路径不一致）。
-			g.logf("[gateway] tool %s detached to background (exec %s)", t.Tool, t.ID)
-			g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseDetached, map[string]any{"trigger": "manual"})
-			return detach()
+			return
+		case <-timer.C:
+		}
+		// 成功优先：同刻已终态 → 不取消、不通知（真实结果优先）。
+		select {
+		case <-t.doneCh:
+			return
 		default:
-			// 不可达（autoDetach 仅在终态/已解绑时失败）；保守交付终态快照，避免调用方悬挂。
-			return terminal()
 		}
-	}
-	// manual / never：配置⑤「超时自动取消」（cancel_on_timeout > 0）→ **不等用户裁决**，
-	// 直接取消该任务（定义即「无人工介入」）——走既有取消链（tm.cancelRef → t.cancel 送 ctx
-	// → onTaskCancel 按执行线终止）。auto 语义不变（阈值命中仍转后台，不自动取消）。
-	if cancelOnTimeout > 0 {
-		if cerr := g.tm.cancelRef(t.OwnerInstance, t.ID); cerr != nil {
-			g.logf("[gateway] tool %s cancel_on_timeout: cancel %s failed: %v", t.Tool, t.ID, cerr)
-		} else {
-			g.logf("[gateway] tool %s reached timeout %v → auto-cancelled (exec %s)", t.Tool, limit, t.ID)
+		fired <- struct{}{} // 通知等待方（缓冲 1，无接收者不阻塞）
+		if err := g.tm.cancelRef(t.OwnerInstance, t.ID); err != nil {
+			g.logf("[gateway] tool %s hard limit %vs: cancel %s failed: %v", t.Tool, hardLimit, t.ID, err)
+			return
 		}
-		// 取消已置终态（cancel 内 markDone → doneCh 立即关闭）→ 正常零等待；兜底超时防
-		// 执行体不响应取消时永久占用调用方，超时按 cancelled 交付。
-		ctimer := time.NewTimer(cancelDeliverWait)
-		defer ctimer.Stop()
-		select {
-		case <-t.doneCh:
-		case <-ctimer.C:
-			g.logf("[gateway] tool %s cancel wait timed out, deliver as cancelled (exec %s)", t.Tool, t.ID)
-		}
-		return terminal()
-	}
-	// manual / never：进入「待用户裁决」——**立即返回 awaiting**（2026-11-06，统一异步
-	// 执行专题稿 §10.4：不再阻塞等用户裁决；execCtx = Background，调用方 ctx 也无法打断）。
-	// 复核顺序「终态 > 已解绑 > awaiting」在 ep.mu 内原子完成：
-	//   已终态 → 就地交付真实结果（成功优先）；已解绑 → pending（DetachExec 已上报）；
-	//   否则置 awaiting（asyncReport=true）+ 发 mcp-tools-timeout 后返回 awaiting。
-	options := []string{"wait", "cancel"}
-	if mode == "manual" {
-		options = []string{"detach", "cancel"}
-	}
-	switch g.tm.enterAwaitingDecision(t, limit, options) {
-	case "terminal": // 到点同刻已完成/已取消 → 交付真实终态（不覆盖）
-		return terminal()
-	case "detached": // 到点同刻已转后台 → pending（detached 执行态已由 DetachExec 上报）
-		g.logf("[gateway] tool %s already detached at timeout (exec %s)", t.Tool, t.ID)
-		return detach()
-	}
-	// 执行态上报（P3-① 上报点 ④）：超时待用户裁决 → awaiting（层落 awaiting + exec_json 明细）
-	g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseAwaiting, map[string]any{
-		"mode": mode, "timeout_s": limit, "options": options,
-	})
-	g.emitToolsTimeout(t, limit, options)
-	return timeoutDecision{verdict: taskx.Detach, delivery: callDelivery{result: awaitingResult(t.ID, limit, options)}}
+		g.logf("[gateway] tool %s reached hard limit %vs → cancelled (exec %s)", t.Tool, hardLimit, t.ID)
+	}()
+	return fired
 }
 
-// emitToolsTimeout 发「到达超时、待用户裁决」下行事件（mcp-tools-timeout，fire-and-forget）：
-// 载荷 {instance_id, tool_call_id, task_id, tool, reason:"timeout", timeout_s, options}。
-func (g *Gateway) emitToolsTimeout(t *ExecTask, timeoutSec float64, options []string) {
-	g.logf("[gateway] tool %s timeout %vs → awaiting user decision (exec %s, options=%v)", t.Tool, timeoutSec, t.ID, options)
+// awaitSync 仅同步模式：等待任务完成；执行硬上限触发 → 返回超时错误（-32000，任务已被取消）。
+// 无硬上限（fired=nil）→ 一直等待完成或用户取消。
+func (g *Gateway) awaitSync(t *ExecTask, hardLimit float64, fired <-chan struct{}) callDelivery {
+	select {
+	case <-t.doneCh:
+		// doneCh 可能由「硬上限取消」关闭：fired 已先于取消投递 → 此时按超时错误交付；
+		// 真实完成（state=done）则交结果。
+		select {
+		case <-fired:
+			if g.tm.currentState(t) != "done" {
+				return callDelivery{code: -32000, errMsg: fmt.Sprintf("工具执行超时（%vs）：%s", hardLimit, t.Tool)}
+			}
+		default:
+		}
+		return callDelivery{result: g.tm.manualResult(t)}
+	case <-fired:
+		// 成功优先：通知与终态同刻（真实完成已写入）→ 交真实结果。
+		if g.tm.currentState(t) == "done" {
+			return callDelivery{result: g.tm.manualResult(t)}
+		}
+		return callDelivery{code: -32000, errMsg: fmt.Sprintf("工具执行超时（%vs）：%s", hardLimit, t.Tool)}
+	}
+}
+
+// awaitThreshold 自动异步/手动异步：等待「完成 / 用户转后台 / 阈值点 / 执行硬上限」四选一。
+//   - auto：阈值点 → 自动转后台（不重跑）→ pending；
+//   - manual：阈值点 → **继续同步等待**，只发 mcp-tools-timeout{options:[detach,cancel],
+//     blocking:true} 通知前端「可转异步」；不操作则等真实完成，点转异步 → pending，
+//     点取消 → 取消终态；**不进入 awaiting、不提前返回**；
+//   - 执行硬上限先到 → 取消任务并返回超时错误（-32000）；
+//   - 成功优先：到点同刻已终态 → 交真实结果（不覆盖为超时/转后台）。
+//
+// threshold <= 0（显式 0/-1 = 不设点）→ 不设计时器，一直等待完成 / 硬上限 / 用户转后台。
+func (g *Gateway) awaitThreshold(t *ExecTask, mode string, thresholdSec, hardLimit float64, fired <-chan struct{}) callDelivery {
+	var thrC <-chan time.Time
+	if thresholdSec > 0 {
+		timer := time.NewTimer(time.Duration(thresholdSec * float64(time.Second)))
+		defer timer.Stop()
+		thrC = timer.C
+	}
+	done := func() callDelivery { return callDelivery{result: g.tm.manualResult(t)} }
+	pending := func() callDelivery {
+		g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseDetached, map[string]any{"trigger": "manual"})
+		return callDelivery{result: pendingResult(t.ID)}
+	}
+	for {
+		select {
+		case <-t.doneCh:
+			// doneCh 可能由「硬上限取消」关闭（fired 先于取消投递 → 按超时错误交付）；
+			// 真实完成（state=done）则交结果。
+			select {
+			case <-fired:
+				if g.tm.currentState(t) != "done" {
+					return callDelivery{code: -32000, errMsg: fmt.Sprintf("工具执行超时（%vs）：%s", hardLimit, t.Tool)}
+				}
+			default:
+			}
+			return done()
+		case <-t.detachCh: // 用户经 UI/任务面板转后台
+			g.logf("[gateway] tool %s detached to background (exec %s)", t.Tool, t.ID)
+			return pending()
+		case <-fired: // 执行硬上限（armHardLimit 已取消任务）
+			// 成功优先：真实完成与通知同刻 → 交真实结果。
+			if g.tm.currentState(t) == "done" {
+				return done()
+			}
+			return callDelivery{code: -32000, errMsg: fmt.Sprintf("工具执行超时（%vs）：%s", hardLimit, t.Tool)}
+		case <-thrC:
+			thrC = nil
+			// 成功优先：到点同刻已终态 → 交真实结果。
+			select {
+			case <-t.doneCh:
+				return done()
+			default:
+			}
+			if mode == "auto" {
+				if derr := g.tm.autoDetach(t); derr == nil {
+					g.logf("[gateway] tool %s reached threshold %vs, exec %s moved to background", t.Tool, thresholdSec, t.ID)
+					g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseDetached, map[string]any{"trigger": "auto", "threshold_s": thresholdSec})
+					return callDelivery{result: pendingResult(t.ID)}
+				}
+				// 竞态：恰在阈值处已终态/已解绑 → 走对应交付。
+				select {
+				case <-t.doneCh:
+					return done()
+				case <-t.detachCh:
+					g.logf("[gateway] tool %s detached to background (exec %s)", t.Tool, t.ID)
+					return pending()
+				default:
+					return done()
+				}
+			}
+			// manual：阈值点只通知「可转异步」，**继续同步等待**（不进入 awaiting、不提前返回）。
+			// 终态优先 / 已解绑在此刻竞态下仍按对应路径交付。
+			options := []string{"detach", "cancel"}
+			switch g.tm.thresholdNoticeState(t) {
+			case "terminal":
+				return done()
+			case "detached":
+				g.logf("[gateway] tool %s already detached at threshold (exec %s)", t.Tool, t.ID)
+				return callDelivery{result: pendingResult(t.ID)}
+			}
+			g.emitToolsTimeout(t, mode, thresholdSec, options, true)
+			// thrC 已置 nil → 回到循环，继续等 doneCh / detachCh / fired。
+			continue
+		}
+	}
+}
+
+// emitToolsTimeout 发「到达转异步阈值」下行事件（mcp-tools-timeout，fire-and-forget）：
+// 载荷 {instance_id, tool_call_id, task_id, tool, reason:"timeout", timeout_s, options, mode, blocking}。
+// manual 新语义：`blocking=true` 表示原调用**仍在同步等待**，该事件只是「现在可以转异步」的通知；
+// 前端据此高亮转异步图标，不进入 awaiting 裁决条。
+func (g *Gateway) emitToolsTimeout(t *ExecTask, mode string, timeoutSec float64, options []string, blocking bool) {
+	g.logf("[gateway] tool %s reached threshold %vs (mode=%s, blocking=%v, exec %s, options=%v)", t.Tool, timeoutSec, mode, blocking, t.ID, options)
 	if g.params.Hooks.OnToolsTimeout == nil {
 		return
 	}
@@ -1174,6 +1193,8 @@ func (g *Gateway) emitToolsTimeout(t *ExecTask, timeoutSec float64, options []st
 		"reason":       "timeout",
 		"timeout_s":    timeoutSec,
 		"options":      options,
+		"mode":         mode,
+		"blocking":     blocking,
 	})
 }
 
@@ -1242,50 +1263,61 @@ func (g *Gateway) onTaskCancel(t *ExecTask) {
 	_ = rebuilt
 }
 
-// softNeverDefault 判定第三方缺省 never：来源非 builtin（Origin != builtin）且工具契约
-// **未显式声明** async。软缺省可被调用级 async / Params.AsyncMode 覆盖。
-func softNeverDefault(route *toolRoute, entry *ServerEntry) bool {
-	if entry != nil && entry.IsBuiltin() {
-		return false
-	}
-	if route == nil || route.Tool == nil || route.Tool.Meta == nil {
-		return true
-	}
-	if v, ok := route.Tool.Meta["async"].(string); ok && v != "" {
-		return false
-	}
-	return true
-}
-
-// asyncDefaults 是路由工具 `_meta` 的 async 默认族（async / async-threshold / timeout）。
-// timeoutSet / thrSet = 对应键是否**显式声明**（区分「显式 0/-1 = 无上限」与「未设置 = 回落」）。
+// asyncDefaults 是路由工具 `_meta` 的异步策略默认族（async / async-threshold / timeout / policy_lock）。
+// timeoutSet / thrSet = 对应键是否**显式声明**（区分「显式 0/-1 = 不设点/无上限」与「未设置 = 回落」）。
 type asyncDefaults struct {
 	mode       string
 	timeout    float64
 	timeoutSet bool
 	thr        float64
 	thrSet     bool
+	policyLock bool
+	md         bool // 契约来自 .tool.md（source=md）
 }
 
-// toolAsyncMeta 取路由工具 _meta 的 async 默认族。
+// toolAsyncMeta 取路由工具 _meta 的策略默认族。
+//   - source=md（插件内嵌契约）：四模式（默认 auto）、timeout = 执行硬上限、async-threshold = 转异步阈值；
+//   - 其他（宿主内置/第三方旧契约）：同样按四模式处理（缺省 auto，未声明 timeout → 无执行硬上限）。
+//
+// 旧 `_meta.on_timeout` 已退役（2026-11-14 四模式重构）→ 读取忽略。
 func toolAsyncMeta(route *toolRoute) asyncDefaults {
 	d := asyncDefaults{mode: "auto"}
 	if route == nil || route.Tool == nil || route.Tool.Meta == nil {
 		return d
 	}
 	m := route.Tool.Meta
+	d.md = m["source"] == "md"
 	if v, ok := m["async"].(string); ok && v != "" {
-		d.mode = v
-	}
-	if v, ok := m["async-threshold"].(float64); ok {
-		d.thr = v
-		d.thrSet = true
+		d.mode = normalizeToolMode(v)
 	}
 	if v, ok := m["timeout"].(float64); ok {
 		d.timeout = v
 		d.timeoutSet = true
 	}
+	if v, ok := m["async-threshold"].(float64); ok {
+		d.thr = v
+		d.thrSet = true
+	}
+	if v, ok := m["policy_lock"].(bool); ok {
+		d.policyLock = v
+	}
 	return d
+}
+
+// normalizeToolMode 把契约/界面/调用级的枚举收敛到四模式 sync|async|auto|manual
+// （兼容旧别名 never→sync / always→async；非法值 → auto）。
+func normalizeToolMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "sync", "never":
+		return "sync"
+	case "async", "always":
+		return "async"
+	case "manual":
+		return "manual"
+	case "auto":
+		return "auto"
+	}
+	return "auto"
 }
 
 func strFrom(m map[string]any, key, def string) string {
@@ -1319,8 +1351,8 @@ func pendingResult(taskID string) map[string]any {
 	}
 }
 
-// awaitingResult 构造 manual/never 到达超时点后的**立即返回**（2026-11-06，统一异步执行
-// 专题稿 §10.4：不再阻塞等用户裁决）。structuredContent 字段只增不改（61 §5.2 形状冻结）：
+// awaitingResult 构造旧 manual/never 到达超时点后的**立即返回**（2026-11-06 历史；2026-11-15
+// manual 新语义已不再调用——仅保留函数形状供历史测试/兼容参考）。
 // {status:"awaiting", task_id, reason:"timeout", timeout_s, options}；不置 isError（非失败）。
 // 后续裁决（wait/detach/cancel）与终态结果均作为独立事件 / mcp-tasks-report 交付。
 func awaitingResult(taskID string, timeoutSec float64, options []string) map[string]any {

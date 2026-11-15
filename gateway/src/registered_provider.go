@@ -164,10 +164,10 @@ func turnContextPayload(ctx context.Context) map[string]string {
 	if v := DataDirFromContext(ctx); v != "" {
 		m["data_dir"] = v
 	}
-	// C1（2026-10-15）：本次调用的运行目的（doCall 剥离展示名前取出）——域工具 handler 读
-	// payload["context"]["purpose"]（如 subchat_open 取作子聊天 purpose）。
-	if v := PurposeFromContext(ctx); v != "" {
-		m["purpose"] = v
+	// display_name：本次调用的展示名（doCall 剥离 tool_call_display_name 前取出）——域工具
+	// handler 读 payload["context"]["display_name"]（如 subchat_open 取作子聊天标题）。
+	if v := DisplayNameFromContext(ctx); v != "" {
+		m["display_name"] = v
 	}
 	return m
 }

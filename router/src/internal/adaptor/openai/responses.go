@@ -105,6 +105,8 @@ func (a *ResponsesAdapter) Stream(ctx context.Context, spec canon.Spec, req cano
 	}
 
 	model := body.Model
+	payload := adaptor.MergeExtraParams(body, spec.ExtraParams)
+	headers := adaptor.MergeHeaders(authHeaders(spec.APIKey), spec.ExtraHeaders)
 	ex := adaptor.NewExchange(a.opts.HTTPClient, req.Options.ResponseTimeout, req.Options.StreamTimeout)
 	acc := adaptor.NewToolCallAccumulator()
 	idx := newResponsesIndex()
@@ -112,7 +114,7 @@ func (a *ResponsesAdapter) Stream(ctx context.Context, spec canon.Spec, req cano
 	var finish string
 	var usage *canon.Usage
 
-	err := ex.PostJSON(ctx, responsesEndpoint(spec.BaseURL), authHeaders(spec.APIKey), body, func(payload []byte) error {
+	err := ex.PostJSON(ctx, responsesEndpoint(spec.BaseURL), headers, payload, func(payload []byte) error {
 		if adaptor.IsDone(payload) {
 			// 文档明确 Responses 流无 `[DONE]`；兼容实现仍发 → 视作流结束（同 completed：stop），
 			// 并立即收尾（不等上游关连接）。

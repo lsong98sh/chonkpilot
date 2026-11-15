@@ -1,7 +1,8 @@
 // 单次 tools/call 的超时裁决外壳（统一异步执行专题稿 §4；P1 业务接入 pilot）。
-//
+// **2026-11-15：doCall 主路径已改为 awaitSync / awaitThreshold 直接 select；本文件仅保留
+// 历史测试用途（manual 新语义下不再产生 awaiting）。**
 // 用 taskx 表达「等待完成 / 解绑 / 到点」：action 阻塞在完成与解绑通道上并 Arm 超时点；
-// 到点由 OnTick 交回域层裁决（auto → 转后台；manual/never → 取消或 awaiting）。
+// 到点由 OnTick 交回域层裁决（历史：auto → 转后台；manual/never → 取消或 awaiting）。
 // 外壳保证「成功优先」（结果先到即交付真实结果；到点复核仍以终态优先）。
 // 取消阶梯 L0–L3、ExecPool、asyncReport、mcp-tasks-report 语义全部留在域层，不进外壳。
 package mcpgateway

@@ -100,10 +100,6 @@ func (c *Component) InboxAppend(cmd InboxAppendCmd) (string, error) {
 		return "", ErrInboxFull
 	}
 
-	key, err := newInboxKey(c.nowTime())
-	if err != nil {
-		return "", Err(CodeBackend, "生成 inbox 主键: %v", err)
-	}
 	rec := store.Record{
 		"session_id": cmd.SessionID,
 		"type":       cmd.Type,
@@ -132,10 +128,25 @@ func (c *Component) InboxAppend(cmd InboxAppendCmd) (string, error) {
 	if cmd.Source != "" {
 		rec["source"] = cmd.Source
 	}
-	if err := sdb.Table(inboxTable).Insert(key, rec); err != nil {
-		return "", Err(CodeBackend, "写收件箱: %v", err)
+	// 主键 = 时间（秒+微秒）+ 4 位随机；固定时钟 / 高并发下仍有极小概率碰撞 →
+	// 命中 store.ErrExists 时重试生成（同一 rec，不改语义）。
+	const keyAttempts = 8
+	var lastErr error
+	for attempt := 0; attempt < keyAttempts; attempt++ {
+		key, kerr := newInboxKey(c.nowTime())
+		if kerr != nil {
+			return "", Err(CodeBackend, "生成 inbox 主键: %v", kerr)
+		}
+		if err := sdb.Table(inboxTable).Insert(key, rec); err != nil {
+			if errors.Is(err, store.ErrExists) {
+				lastErr = err
+				continue
+			}
+			return "", Err(CodeBackend, "写收件箱: %v", err)
+		}
+		return key, nil
 	}
-	return key, nil
+	return "", Err(CodeBackend, "写收件箱: 主键冲突（重试 %d 次仍重复）: %v", keyAttempts, lastErr)
 }
 
 // newInboxKey 生成 inbox 主键：I + UTC 时间戳 + 微秒 + 4 位随机（与数据面同口径）。

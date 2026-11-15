@@ -6,8 +6,7 @@
 //	HistorySource  ← 会话历史 + turn_tokens + 本轮已落库消息（宿主 `BuildContextTokens` / `LoadMessages`）
 //	LayerSource    ← 系统提示词五层拼装 + 占位符替换（宿主 `turn.go`）
 //	GuideSource    ← 记忆 / 资产两条指引（宿主 `memory_guide.go`，宿主负责单轮缓存）
-//	PolicySource   ← 三段边界配置（宿主 `keep_full_max_turns` / `keep_full_max_tokens` /
-//	                 `compress_token_threshold` 三个键；**不新增配置键**）
+//	PolicySource   ← 旧三段边界配置（四步策略起宿主恒传 0；仅旧 `Composer.Build` 路径使用）
 //	ToolSource     ← 本轮下发工具面（宿主 `llmTools`；仅用于 schema token 估算）
 //	SnapshotStore  ← 会话快照读写（宿主 `SnapshotGet` / `SnapshotSet`）
 //	Summarizer     ← 摘要生成（宿主 `llmOnceMessages`）

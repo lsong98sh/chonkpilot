@@ -8,6 +8,7 @@ package router
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 )
 
@@ -61,7 +62,7 @@ func (r *Router) Reconcile(specs []Spec) (Report, error) {
 		case !ok:
 			r.specs[name] = desired[name]
 			report.Added = append(report.Added, name)
-		case cur == desired[name]:
+		case reflect.DeepEqual(cur, desired[name]):
 			report.Unchanged = append(report.Unchanged, name)
 		default:
 			r.specs[name] = desired[name]

@@ -81,6 +81,14 @@ type Spec struct {
 	BaseURL      string
 	APIKey       string // 敏感：Router 不落任何日志（对齐 llm 侧掩码口径）
 	DefaultModel string // Options.Model 为空时回落到此
+
+	// ExtraParams 是用户配置的「附加参数」（请求体额外字段）：适配器构造请求体后合并；
+	// 同名时以用户配置覆盖适配器生成值，但 **model/messages/input/tools/stream 等核心结构字段**
+	// 一律忽略（保持协议必需形状）。值可为 string / number / bool / object。
+	ExtraParams map[string]any
+	// ExtraHeaders 是用户配置的「头信息」：合并进出站 HTTP 头；同名（大小写不敏感）时
+	// **用户头优先于默认鉴权头**（如自定义 Authorization / x-api-key）。
+	ExtraHeaders map[string]string
 }
 
 // 协议名（Spec.Protocol 取值；Router 按此分派适配器）。
@@ -109,9 +117,9 @@ type CallOptions struct {
 	// RETRY-2（报文级重试；仅本层使用，不下发给适配器）：
 	// MaxRetries nil = 保持旧行为（仅 network 透明重发 1 次）；&0 = 不重试；&n = 重试 n 次（不含首次）。
 	MaxRetries *int
-	Budget     time.Duration  // 退避合计总预算（仅 MaxRetries 已设置时生效；0 = 默认 60s）
-	Policy     RetryPolicy    // nil = DefaultPolicy
-	Observer   RetryObserver  // nil = 不上报
+	Budget     time.Duration // 退避合计总预算（仅 MaxRetries 已设置时生效；0 = 默认 60s）
+	Policy     RetryPolicy   // nil = DefaultPolicy
+	Observer   RetryObserver // nil = 不上报
 	// NetworkReady 可选：**重试前**系统网络可用性检测（D-66 / ERR-002）。
 	// 返回 false = 本机网络不可用 → 不再退避重试，直接以 `network` 终态返回；
 	// nil = 不检测（既有行为不变）。仅对 `Kind: network` 的失败生效（其它错误与网络状态无关）。

@@ -514,3 +514,37 @@ func TestResponsesParallelFunctionCallItems(t *testing.T) {
 		t.Fatalf("done.FinishReason=%q want tool_calls", evs[3].FinishReason)
 	}
 }
+
+// TestResponsesExtraParamsAndHeadersMerge：Responses 适配器同样合并附加参数 / 头信息
+// （用户头覆盖默认 Authorization；核心字段 input 不被覆盖）。
+func TestResponsesExtraParamsAndHeadersMerge(t *testing.T) {
+	var got recordedRequest
+	srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+		playChunks(t, w, sse(`{"type":"response.completed","response":{"status":"completed"}}`))
+	})
+
+	spec := baseResponsesSpec(srv)
+	spec.ExtraParams = map[string]any{
+		"top_k": float64(3),
+		"input": "hijacked", // 核心字段 → 忽略
+	}
+	spec.ExtraHeaders = map[string]string{
+		"authorization": "Bearer r-custom",
+		"x-resp":        "yes",
+	}
+	if _, err := runResponsesStream(t, NewResponsesAdapter(Options{}), spec, userReq("q")); err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if got.body["top_k"] != float64(3) {
+		t.Fatalf("附加参数 top_k 未合并：%v", got.body["top_k"])
+	}
+	if _, ok := got.body["input"].([]any); !ok {
+		t.Fatalf("核心字段 input 不应被覆盖：%T", got.body["input"])
+	}
+	if got.auth != "Bearer r-custom" {
+		t.Fatalf("用户 Authorization 头未生效：%q", got.auth)
+	}
+	if got.header.Get("X-Resp") != "yes" {
+		t.Fatalf("自定义头未下发：%q", got.header.Get("X-Resp"))
+	}
+}

@@ -1,6 +1,11 @@
-// 三段投影 + reasoning 协议规则（纯函数；搬自 `src/lib/llm/server/assemble.go`，行为逐字不变）。
+// 投影 + reasoning 协议规则（纯函数）。
 //
-// 三段结构（2026-09-25 口径 X）：
+// 两条路径：
+//   - **四步压缩策略（2026-11-14，生产路径）**：2.1 全量（原文，`ModeFull`）、2.2 简化
+//     （`ProjectSimplified`：历史轮仅 text，当前轮恒完整）；
+//   - **旧三段投影（`Project`）**：完整区 / 简化区 / 摘要区，保留给既有调用 / 测试。
+//
+// 旧三段结构（2026-09-25 口径 X）：
 //   - 完整区（最近 `keepFullTurns` 轮 / `keepFullTokens` 内，**本轮恒保留**）→ 该 turn 的
 //     全部消息原文（用户提问 / 中间文本 / 带 tool_calls 的 assistant / role=tool 结果 / 思考）；
 //   - 简化区（再往前，brief token 累计 <= `briefBudget`）→ **【简化态原文】仅 text**
@@ -63,6 +68,61 @@ func TurnTokenCounts(turn []Message) (full, brief int) {
 	full = EstimateTokensOfMessages(raw)
 	brief = EstimateTokensOfMessages(BriefMessages(raw))
 	return full, brief
+}
+
+// HistoryAndCurrent 把「历史 + 当前轮」按轮边界切成两段（纯函数，四步策略 2.1/2.2 用）：
+//   - history = 首个轮边界之前的全部消息（system 提示词 / 摘要）+ 除最后一轮外的全部轮次；
+//   - current = **最后一轮**（当前进行中的 turn；恒保持完整原文）；
+//   - histTurns = history 中的轮数（不含 current）。
+//
+// ok=false = 没有任何 user 轮边界（无从区分历史 / 当前）。只返回新切片，不修改入参元素。
+func HistoryAndCurrent(msgs []Message) (history, current []Message, histTurns int, ok bool) {
+	first := FirstTurnBoundary(msgs)
+	if first < 0 {
+		return nil, nil, 0, false
+	}
+	turns := SplitTurns(msgs[first:])
+	histTurns = len(turns) - 1 // 最后一轮 = 当前轮
+	if histTurns < 0 {
+		histTurns = 0
+	}
+	history = append(history, msgs[:first]...)
+	for _, t := range turns[:histTurns] {
+		history = append(history, t...)
+	}
+	for _, t := range turns[histTurns:] {
+		current = append(current, t...)
+	}
+	if len(current) == 0 {
+		current = nil
+	}
+	return history, current, histTurns, true
+}
+
+// ProjectSimplified 按四步策略 2.2 投影：**历史轮**改为简化态（`BriefMessages`：去 reasoning /
+// tool_calls / tool 结果），**当前轮保持完整原文**；首个轮边界之前的 system 前缀原样保留。
+//
+// histTurns = 历史轮数（`HistoryAndCurrent` / `TurnGroups` 口径）。histTurns <= 0 → 原样返回。
+// 只返回新切片（不修改入参元素）。
+func ProjectSimplified(msgs []Message, histTurns int) []Message {
+	if len(msgs) == 0 || histTurns <= 0 {
+		return msgs
+	}
+	first := FirstTurnBoundary(msgs)
+	if first < 0 {
+		return msgs
+	}
+	turns := SplitTurns(msgs[first:])
+	out := make([]Message, 0, len(msgs))
+	out = append(out, msgs[:first]...)
+	for i, t := range turns {
+		if i >= histTurns {
+			out = append(out, t...) // 当前轮（及之后）：完整原文
+			continue
+		}
+		out = append(out, fromDataMessages(BriefMessages(toDataMessages(t)))...)
+	}
+	return out
 }
 
 // ApplyReasoningRule 按 DeepSeek 协议规则决定思维链回传（对最终请求消息列表生效）：

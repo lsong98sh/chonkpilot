@@ -2,9 +2,9 @@
 //
 // 断言三件事：
 //
-//	① 取值时机 = doCall 剥离**之前** → 值进 req.Context.Purpose（args 仍不传下游，剥离逻辑不变）；
-//	② 进程内通道 = withTurnContext → ctxKeyPurpose → PurposeFromContext；
-//	③ 域工具通道 = turnContextPayload 的 payload["context"]["purpose"]；协议 _meta 往返（memNode 包装）同源。
+//	① 取值时机 = doCall 剥离**之前** → 值进 req.Context.DisplayName（args 仍不传下游，剥离逻辑不变）；
+//	② 进程内通道 = withTurnContext → ctxKeyPurpose → DisplayNameFromContext；
+//	③ 域工具通道 = turnContextPayload 的 payload["context"]["display_name"]；协议 _meta 往返（memNode 包装）同源。
 package mcpgateway
 
 import (
@@ -15,22 +15,22 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// TestTurnContextPurpose 覆盖进程内通道（withTurnContext → PurposeFromContext）与
-// 域工具通道（turnContextPayload 的 "purpose" 键）：有值则带、无值则不带。
+// TestTurnContextPurpose 覆盖进程内通道（withTurnContext → DisplayNameFromContext）与
+// 域工具通道（turnContextPayload 的 "display_name" 键）：有值则带、无值则不带。
 func TestTurnContextPurpose(t *testing.T) {
-	ctx := withTurnContext(context.Background(), Context{Session: "s1", Purpose: "审查这次改动"})
-	if got := PurposeFromContext(ctx); got != "审查这次改动" {
-		t.Fatalf("PurposeFromContext = %q, want 审查这次改动", got)
+	ctx := withTurnContext(context.Background(), Context{Session: "s1", DisplayName: "审查这次改动"})
+	if got := DisplayNameFromContext(ctx); got != "审查这次改动" {
+		t.Fatalf("DisplayNameFromContext = %q, want 审查这次改动", got)
 	}
-	if payload := turnContextPayload(ctx); payload["purpose"] != "审查这次改动" {
-		t.Fatalf("turnContextPayload[purpose] = %q, want 审查这次改动（域工具 payload.context.purpose）", payload["purpose"])
+	if payload := turnContextPayload(ctx); payload["display_name"] != "审查这次改动" {
+		t.Fatalf("turnContextPayload[purpose] = %q, want 审查这次改动（域工具 payload.context.purpose）", payload["display_name"])
 	}
 	// 无 purpose → 不注入 ctx key / 不写 payload 键（保持既有形态）
 	empty := withTurnContext(context.Background(), Context{Session: "s1"})
-	if got := PurposeFromContext(empty); got != "" {
-		t.Fatalf("无 purpose 时 PurposeFromContext 应为空，got %q", got)
+	if got := DisplayNameFromContext(empty); got != "" {
+		t.Fatalf("无 purpose 时 DisplayNameFromContext 应为空，got %q", got)
 	}
-	if _, ok := turnContextPayload(empty)["purpose"]; ok {
+	if _, ok := turnContextPayload(empty)["display_name"]; ok {
 		t.Fatal("无 purpose 时 turnContextPayload 不应写 purpose 键")
 	}
 }
@@ -38,9 +38,9 @@ func TestTurnContextPurpose(t *testing.T) {
 // TestExecCtxFromMetaPurpose 覆盖协议 _meta 往返（memNode 包装：_meta.chonkpilot.purpose → ctx）。
 func TestExecCtxFromMetaPurpose(t *testing.T) {
 	ctx := execCtxFromMeta(context.Background(), mcp.Meta{"chonkpilot": map[string]any{
-		"instance_id": "ins-1", "purpose": "再来一次",
+		"instance_id": "ins-1", "display_name": "再来一次",
 	}})
-	if got := PurposeFromContext(ctx); got != "再来一次" {
+	if got := DisplayNameFromContext(ctx); got != "再来一次" {
 		t.Fatalf("execCtxFromMeta 未还原 purpose，got %q", got)
 	}
 }
@@ -62,7 +62,7 @@ func (p *purposeProbe) ListTools(context.Context) ([]*mcp.Tool, error) {
 }
 
 func (p *purposeProbe) Call(ctx context.Context, _ string, args map[string]any) (*mcp.CallToolResult, error) {
-	p.purpose = PurposeFromContext(ctx)
+	p.purpose = DisplayNameFromContext(ctx)
 	p.args = args
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
 }
@@ -72,7 +72,7 @@ func (p *purposeProbe) Terminate(context.Context, string, string) (bool, error) 
 func (p *purposeProbe) Close() error                                            { return nil }
 
 // TestDoCallInjectsPurposeBeforeStripping 断言 doCall：展示名在**剥离前**取出写入调用上下文
-// （下游经 PurposeFromContext 取到），同时 args 仍被剥离（不传下游）——「注入与剥离不冲突」。
+// （下游经 DisplayNameFromContext 取到），同时 args 仍被剥离（不传下游）——「注入与剥离不冲突」。
 func TestDoCallInjectsPurposeBeforeStripping(t *testing.T) {
 	_, g := newTestGW(t, 30*time.Second)
 	p := &purposeProbe{}
@@ -104,7 +104,7 @@ func TestDoCallInjectsPurposeBeforeStripping(t *testing.T) {
 		t.Fatalf("doCall 失败 code=%d msg=%s", code, msg)
 	}
 	if p.purpose != "审查这次改动" {
-		t.Fatalf("下游 PurposeFromContext = %q, want 审查这次改动（取值应在剥离前）", p.purpose)
+		t.Fatalf("下游 DisplayNameFromContext = %q, want 审查这次改动（取值应在剥离前）", p.purpose)
 	}
 	if _, exists := p.args["tool_call_display_name"]; exists {
 		t.Fatalf("args 仍含展示名（剥离逻辑被破坏）: %v", p.args)
