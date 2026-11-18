@@ -66,9 +66,6 @@ func TestManualThresholdKeepsWaitingThenCompletes(t *testing.T) {
 	if st := poolStatus(t, g, taskID); st["state"] != "running" {
 		t.Fatalf("到阈值后执行 state = %v, want running", st["state"])
 	}
-	if st := poolStatus(t, g, taskID); st["awaiting"] != nil {
-		t.Fatalf("manual 新语义不应进入 awaiting: %v", st)
-	}
 	if n := fk.callCount("slow"); n != 1 {
 		t.Fatalf("上游调用次数 = %d, want 1", n)
 	}
@@ -254,9 +251,7 @@ func TestTimeoutZeroCancelableNoTimeoutEvent(t *testing.T) {
 	}
 }
 
-// TestWaitOnlyInAwaiting：非待裁决态（timeout=0 在飞）调用 tools/wait → error（61 §5.1：
-// wait 仅用于撤销超时；manual 新语义已不进入 awaiting，任何在飞任务都不得被改成后台回报）。
-func TestWaitOnlyInAwaiting(t *testing.T) {
+func TestCancelSyncWithoutWaitMethod(t *testing.T) {
 	bus, g := newTestGW(t, 300*time.Millisecond)
 	fk := newFakeProvider("fk", OriginBuiltin)
 	addFakeProvider(t, g, fk, "slow")
@@ -267,9 +262,6 @@ func TestWaitOnlyInAwaiting(t *testing.T) {
 	})
 	time.Sleep(100 * time.Millisecond)
 	taskID := soleTaskID(t, g)
-	if err := gwCallErr(bus, "tools/wait", map[string]any{"task_id": taskID}); err == nil {
-		t.Fatal("非 awaiting 态的 tools/wait 应返回 error")
-	}
 	if ok, _ := g.CancelExec("ins-na", taskID); !ok {
 		t.Fatal("CancelExec 失败")
 	}

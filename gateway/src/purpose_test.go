@@ -92,7 +92,7 @@ func TestDoCallInjectsPurposeBeforeStripping(t *testing.T) {
 		t.Fatalf("registerProvider: %v", err)
 	}
 
-	_, code, msg := g.doCall(CallReq{
+	_, code, msg := g.doCall(context.Background(), CallReq{
 		Context: Context{InstanceID: "ins-1"},
 		Name:    "pp_ptool",
 		Arguments: map[string]any{

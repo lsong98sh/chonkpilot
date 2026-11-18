@@ -553,8 +553,18 @@ func TestEnsureSession(t *testing.T) {
 		t.Fatalf("主 session 被改: %+v", main)
 	}
 
-	// ④ 空 kind / 空属性 → 不落键（存量行形状不变）。
-	if _, err := c.EnsureSession(EnsureSessionCmd{DialogID: d.DialogID, SessionID: "plain"}); err != nil {
+	// ④ 已有主会话时再建根会话 → E_MAIN_LIMIT（不落第二行）。
+	if _, err := c.EnsureSession(EnsureSessionCmd{DialogID: d.DialogID, SessionID: "other-main"}); CodeOf(err) != CodeMainLimit {
+		t.Fatalf("第二个根会话应 E_MAIN_LIMIT: %v", err)
+	}
+	if _, ok := rawSessionRow(t, st, d.DialogID, "other-main"); ok {
+		t.Fatal("E_MAIN_LIMIT 不得落第二行")
+	}
+
+	// ⑤ 空 kind / 空属性 → 不落键（存量行形状不变；子会话父行必须存在）。
+	if _, err := c.EnsureSession(EnsureSessionCmd{
+		DialogID: d.DialogID, SessionID: "plain", ParentSessionID: d.SessionID,
+	}); err != nil {
 		t.Fatalf("EnsureSession(plain): %v", err)
 	}
 	prow, _ := rawSessionRow(t, st, d.DialogID, "plain")
@@ -567,7 +577,7 @@ func TestEnsureSession(t *testing.T) {
 		}
 	}
 
-	// ⑤ 对话库缺失 → 报错且**不建库**。
+	// ⑥ 对话库缺失 → 报错且**不建库**。
 	missing, _ := st.NewID()
 	if _, err := c.EnsureSession(EnsureSessionCmd{DialogID: missing, SessionID: "x"}); err == nil {
 		t.Fatal("对话库缺失应报错")
@@ -577,7 +587,7 @@ func TestEnsureSession(t *testing.T) {
 		t.Fatal("不得静默建空库")
 	}
 
-	// ⑥ 入参校验。
+	// ⑦ 入参校验。
 	if _, err := c.EnsureSession(EnsureSessionCmd{SessionID: "x"}); CodeOf(err) != CodeDialogRequired {
 		t.Fatalf("缺 dialog 应 E_DIALOG_REQUIRED: %v", err)
 	}
@@ -585,7 +595,7 @@ func TestEnsureSession(t *testing.T) {
 		t.Fatalf("缺 session 应 E_SESSION_NOT_FOUND: %v", err)
 	}
 
-	// ⑦ 组件不发事件（事件→MQ 映射归宿主）。
+	// ⑧ 组件不发事件（事件→MQ 映射归宿主）。
 	if evs := sink.take(); len(evs) != 0 {
 		t.Fatalf("EnsureSession 不应发组件事件: %+v", evs)
 	}

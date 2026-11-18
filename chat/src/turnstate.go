@@ -10,33 +10,27 @@ package chat
 import (
 	"encoding/json"
 	"fmt"
+
+	llmtypes "github.com/lsong98sh/chonkpilot-agent/types"
 )
 
 // TurnStateVersion 是 TurnState 快照结构版本（不兼容 → 收敛到终态并保留已落消息）。
 const TurnStateVersion = 1
 
-// TurnStatus 是 turn 状态。
-type TurnStatus string
+// TurnStatus 是 turn 状态：唯一词表来自 llmtypes（types/src/contracts.go），
+// chat 不再自持同义字符串；终态判定统一调用 llmtypes.TurnStatusTerminal。
+type TurnStatus = llmtypes.TurnStatus
 
 const (
-	TurnStatusPending      TurnStatus = "pending"       // 已受理、未开跑
-	TurnStatusRunning      TurnStatus = "running"       // 正在跑（LLM step / 帧内处理）
-	TurnStatusAwaitingTool TurnStatus = "awaiting_tool" // 等工具回执（含异步挂起）
-	TurnStatusAwaitingUser TurnStatus = "awaiting_user" // 等用户（ask_user）
-	TurnStatusCompleted    TurnStatus = "completed"
-	TurnStatusInterrupted  TurnStatus = "interrupted"
-	TurnStatusFailed       TurnStatus = "failed"
-	TurnStatusCanceled     TurnStatus = "canceled"
+	TurnStatusPending      TurnStatus = llmtypes.TurnStatusPending      // 已受理、未开跑
+	TurnStatusRunning      TurnStatus = llmtypes.TurnStatusRunning      // 正在跑（LLM step / 帧内处理）
+	TurnStatusAwaitingTool TurnStatus = llmtypes.TurnStatusAwaitingTool // 等工具回执（含异步挂起）
+	TurnStatusAwaitingUser TurnStatus = llmtypes.TurnStatusAwaitingUser // 等用户（ask_user）
+	TurnStatusComplete     TurnStatus = llmtypes.TurnStatusComplete     // 正常完成
+	TurnStatusIncomplete   TurnStatus = llmtypes.TurnStatusIncomplete   // 输出截断 / 未跑满（可续写）
+	TurnStatusError        TurnStatus = llmtypes.TurnStatusError        // 显式失败
+	TurnStatusInterrupted  TurnStatus = llmtypes.TurnStatusInterrupted  // 用户中断 / 重启遗留
 )
-
-// Terminal 报告是否终态（终态不可再推进，除清理 / 收敛）。
-func (s TurnStatus) Terminal() bool {
-	switch s {
-	case TurnStatusCompleted, TurnStatusInterrupted, TurnStatusFailed, TurnStatusCanceled:
-		return true
-	}
-	return false
-}
 
 // Inflight 是已派发、等回执的工具调用。
 type Inflight struct {
@@ -51,21 +45,19 @@ type FrameState struct {
 	ParentFrameID string       `json:"parent_frame_id,omitempty"`
 	Depth         int          `json:"depth"`
 	Stash         []ToolResult `json:"stash,omitempty"`
-	ResumeNote    string       `json:"resume_note,omitempty"`
 }
 
 // TurnState 是 turn 的可序列化状态（快照 / 恢复 / 重放）。
 type TurnState struct {
-	Version    int          `json:"version"`
-	SessionID  string       `json:"session_id"`
-	TurnID     string       `json:"turn_id"`
-	Status     TurnStatus   `json:"status"`
-	Seq        uint64       `json:"seq"`
-	Pending    []ToolCall   `json:"pending"`
-	Inflight   []Inflight   `json:"inflight"`
-	Frames     []FrameState `json:"frames"`
-	Stash      []ToolResult `json:"stash"`
-	ResumeNote string       `json:"resume_note"`
+	Version   int          `json:"version"`
+	SessionID string       `json:"session_id"`
+	TurnID    string       `json:"turn_id"`
+	Status    TurnStatus   `json:"status"`
+	Seq       uint64       `json:"seq"`
+	Pending   []ToolCall   `json:"pending"`
+	Inflight  []Inflight   `json:"inflight"`
+	Frames    []FrameState `json:"frames"`
+	Stash     []ToolResult `json:"stash"`
 }
 
 // NewTurnState 构造初始状态（pending；版本固定当前值）。
@@ -92,7 +84,6 @@ const (
 	TurnEventInboxInsert  TurnEventType = "inbox_insert"
 	TurnEventInboxConsume TurnEventType = "inbox_consume"
 	TurnEventContinue     TurnEventType = "continue"
-	TurnEventCancel       TurnEventType = "cancel"
 	TurnEventEnd          TurnEventType = "turn_end"
 )
 
@@ -104,11 +95,9 @@ type TurnStartPayload struct {
 	TurnID    string `json:"turn_id,omitempty"`
 }
 
-// StepDonePayload 是 step_done 的载荷（LLM 本轮请求的工具调用 + 是否进入等用户）。
+// StepDonePayload 是 step_done 的载荷（LLM 本轮请求的工具调用）。
 type StepDonePayload struct {
-	Pending      []ToolCall `json:"pending,omitempty"`
-	AwaitingUser bool       `json:"awaiting_user,omitempty"`
-	PendingTool  *ToolCall  `json:"pending_tool,omitempty"` // ask_user 一类（AwaitingUser=true 时）
+	Pending []ToolCall `json:"pending,omitempty"`
 }
 
 // ToolDispatchPayload 是 tool_dispatch 的载荷。
@@ -162,13 +151,13 @@ func Apply(state TurnState, ev TurnEvent) (TurnState, error) {
 		next.Status = TurnStatusRunning
 
 	case TurnEventStepStart:
-		if state.Status.Terminal() {
+		if llmtypes.TurnStatusTerminal(state.Status) {
 			return state, fmt.Errorf("turnstate: step_start in terminal status %q", state.Status)
 		}
 		next.Status = TurnStatusRunning
 
 	case TurnEventStepDone:
-		if state.Status.Terminal() {
+		if llmtypes.TurnStatusTerminal(state.Status) {
 			return state, fmt.Errorf("turnstate: step_done in terminal status %q", state.Status)
 		}
 		var p StepDonePayload
@@ -176,12 +165,9 @@ func Apply(state TurnState, ev TurnEvent) (TurnState, error) {
 			return state, err
 		}
 		next.Pending = cloneToolCalls(p.Pending)
-		switch {
-		case p.AwaitingUser:
-			next.Status = TurnStatusAwaitingUser
-		case len(next.Pending) > 0:
+		if len(next.Pending) > 0 {
 			next.Status = TurnStatusAwaitingTool
-		default:
+		} else {
 			next.Status = TurnStatusRunning
 		}
 
@@ -189,7 +175,7 @@ func Apply(state TurnState, ev TurnEvent) (TurnState, error) {
 		// 无状态变更（llm_delta 仅 verbose 记录；continue 仅标记输入来源）。
 
 	case TurnEventToolDispatch:
-		if state.Status.Terminal() {
+		if llmtypes.TurnStatusTerminal(state.Status) {
 			return state, fmt.Errorf("turnstate: tool_dispatch in terminal status %q", state.Status)
 		}
 		var p ToolDispatchPayload
@@ -201,6 +187,10 @@ func Apply(state TurnState, ev TurnEvent) (TurnState, error) {
 		next.Status = TurnStatusAwaitingTool
 
 	case TurnEventToolResult:
+		// 终态后的迟到回执：只推进 seq，不修改 Stash / Pending / Inflight（竞态常态，不报错）。
+		if llmtypes.TurnStatusTerminal(state.Status) {
+			break
+		}
 		var res ToolResult
 		if err := decodePayload(ev, &res); err != nil {
 			return state, err
@@ -208,11 +198,15 @@ func Apply(state TurnState, ev TurnEvent) (TurnState, error) {
 		next.Inflight = withoutInflight(state.Inflight, res.CallID)
 		next.Pending = withoutToolCall(next.Pending, res.CallID)
 		next.Stash = appendToolResult(state.Stash, res)
-		if !state.Status.Terminal() && len(next.Pending) == 0 && len(next.Inflight) == 0 {
+		if !llmtypes.TurnStatusTerminal(state.Status) && len(next.Pending) == 0 && len(next.Inflight) == 0 {
 			next.Status = TurnStatusRunning
 		}
 
 	case TurnEventInboxInsert:
+		// 终态后的迟到插话：只推进 seq，不修改 Frames（由宿主持久化为 next_turn）。
+		if llmtypes.TurnStatusTerminal(state.Status) {
+			break
+		}
 		var f FrameState
 		if err := decodePayload(ev, &f); err != nil {
 			return state, err
@@ -221,11 +215,15 @@ func Apply(state TurnState, ev TurnEvent) (TurnState, error) {
 			return state, fmt.Errorf("turnstate: inbox_insert frame_id required")
 		}
 		next.Frames = appendFrame(state.Frames, f)
-		if !state.Status.Terminal() {
+		if !llmtypes.TurnStatusTerminal(state.Status) {
 			next.Status = TurnStatusRunning
 		}
 
 	case TurnEventInboxConsume:
+		// 终态后的迟到出栈：只推进 seq，不修改 Frames（不校验 LIFO，避免收尾期噪声报错）。
+		if llmtypes.TurnStatusTerminal(state.Status) {
+			break
+		}
 		var p InboxConsumePayload
 		if err := decodePayload(ev, &p); err != nil {
 			return state, err
@@ -236,16 +234,20 @@ func Apply(state TurnState, ev TurnEvent) (TurnState, error) {
 		}
 		next.Frames = frames
 
-	case TurnEventCancel:
-		next.Status = TurnStatusCanceled
-
 	case TurnEventEnd:
 		var p TurnEndPayload
 		if err := decodePayload(ev, &p); err != nil {
 			return state, err
 		}
-		if !p.Status.Terminal() {
+		if !llmtypes.TurnStatusTerminal(p.Status) {
 			return state, fmt.Errorf("turnstate: turn_end status %q is not terminal", p.Status)
+		}
+		// 终态只写一次：同状态重复 turn_end → 幂等（仅推进 seq）；不同状态 → 显式失败。
+		if llmtypes.TurnStatusTerminal(state.Status) {
+			if p.Status != state.Status {
+				return state, fmt.Errorf("turnstate: turn_end %q after terminal status %q", p.Status, state.Status)
+			}
+			break
 		}
 		next.Status = p.Status
 

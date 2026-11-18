@@ -28,10 +28,9 @@ type (
 	RetryPolicy   = canon.RetryPolicy
 	RetryObserver = canon.RetryObserver
 	DefaultPolicy = canon.DefaultPolicy
-	// EventType / ToolCallDelta / Event：流式事件。
-	EventType     = canon.EventType
-	ToolCallDelta = canon.ToolCallDelta
-	Event         = canon.Event
+	// EventType / Event：流式事件。
+	EventType = canon.EventType
+	Event     = canon.Event
 )
 
 // 角色常量（Role 取值）。
@@ -63,12 +62,11 @@ const (
 	PhaseStream    = canon.PhaseStream
 )
 
-// 事件类型（EventType 取值；LR-5 七类，terminal = done / error）。
+// 事件类型（EventType 取值；LR-5，terminal = done / error）。
 // 语义收口（D-32）：`*_delta` 只表示增量；`tool_call` 表示完整的一次工具调用。
 const (
 	EvTextDelta      = canon.EvTextDelta
 	EvReasoningDelta = canon.EvReasoningDelta
-	EvToolCallDelta  = canon.EvToolCallDelta
 	EvToolCall       = canon.EvToolCall
 	EvUsage          = canon.EvUsage
 	EvDone           = canon.EvDone

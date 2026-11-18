@@ -11,19 +11,26 @@ package mcpgateway
 import (
 	"context"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	llmtypes "github.com/lsong98sh/chonkpilot-agent/types"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// cancelLadderBudget 是取消阶梯（onDone 后的 provider CancelCall/Terminate 串行执行）
+// 的**总预算**：取消动作必须离开调用方线程异步执行，但不能无限占用后台协程——
+// 到点后停止剩余阶梯并记日志（未终止的任务由后续调用/Stop 的收口兜底）。
+const cancelLadderBudget = 5 * time.Second
 
 // ExecTask 是异步执行运行态（网关执行池所有权的权威状态）。
 type ExecTask struct {
 	ID            string              `json:"task_id"`
 	Tool          string              `json:"tool"`
-	State         string              `json:"state"` // pending / running / done / error / cancelled
+	State         llmtypes.TaskState  `json:"state"` // llmtypes.TaskState*（pending / running / done / error / cancelled）
 	OwnerInstance string              `json:"instance_id,omitempty"`
 	Session       string              `json:"session,omitempty"`
 	Turn          string              `json:"turn,omitempty"`
@@ -43,20 +50,16 @@ type ExecTask struct {
 	cancel      context.CancelFunc
 
 	// 任务化同步裁决内部状态（不序列化到任何消息）：
-	asyncReport bool          // 终态是否经 onDone 回报 mcp-tasks-report（always / 转异步 / awaiting 恒 true）
+	asyncReport bool          // 终态是否经 onDone 回报 mcp-tasks-report（async / 转异步恒 true）
 	reported    bool          // 终态是否已回报（cancel 与执行 goroutine 竞态时保证**恰好一次**）
 	detached    bool          // 是否已解绑转后台
 	allowDetach bool          // 是否允许 detach（manual/auto；sync/async = false → options 无 detach）
-	allowWait   bool          // 是否允许 wait（sync；manual/auto/async = false → options 无 wait）
 	doneCh      chan struct{} // 终态信号（无上限同步等待据此醒来）
 	detachCh    chan struct{} // 解绑信号（tools/background 或 auto 阈值）
 	doneOnce    sync.Once
-
-	// 2026-11-15：manual 到阈值不再进入 awaiting（继续同步等待）；本组字段仅保留给升级前
-	// 遗留任务 / 状态快照兼容，新路径不再写入。裁决（wait/detach/cancel）或任务终态后清空。
-	awaiting         bool
-	awaitingTimeoutS float64
-	awaitingOptions  []string
+	// detachReported = 「解绑」执行态（ExecPhaseDetached）已上报（锁内去重：DetachExec 与
+	// 等待侧的 awaitThreshold 都可能观察到同一解绑，同一解绑只发一次）。
+	detachReported bool
 }
 
 // ── 执行态上报（P3-①：gateway 执行态纳入任务层）────────────────────────────
@@ -65,20 +68,19 @@ type ExecTask struct {
 // （61 消息面零变更，见 chonkpilot-task/exec.go · 21 §9.3 P3）。未注入 sink（库内 / 单测 /
 // gateway 单体 exe）→ 全部 no-op，行为与引入前逐字节等价。
 
-// 执行态上报点（phase）。
+// 执行态上报点（phase）：取值统一来自 llmtypes.TaskState*（单一来源）。
 const (
-	ExecPhaseStarted   = "started"   // doCall spawn 后（执行启动）
-	ExecPhaseDetached  = "detached"  // 转后台（auto 阈值命中 / manual tools/background）
-	ExecPhaseAwaiting  = "awaiting"  // 超时待用户裁决
-	ExecPhaseDone      = "done"      // 终态：成功（不经本通道；保留常量供层侧同名映射）
-	ExecPhaseError     = "error"     // 异常：上游调用失败 / 取消后 respawn 失败（带简短 message）
-	ExecPhaseCancelled = "cancelled" // 终态：取消（不经本通道；保留常量供层侧同名映射）
+	ExecPhaseStarted   = llmtypes.TaskStateStarted   // doCall spawn 后（执行启动）
+	ExecPhaseDetached  = llmtypes.TaskStateDetached  // 转后台（auto 阈值命中 / manual tools/background）
+	ExecPhaseDone      = llmtypes.TaskStateDone      // 终态：成功（不经本通道；保留常量供层侧同名映射）
+	ExecPhaseError     = llmtypes.TaskStateError     // 异常：上游调用失败 / 取消后 respawn 失败（带简短 message）
+	ExecPhaseCancelled = llmtypes.TaskStateCancelled // 终态：取消（不经本通道；保留常量供层侧同名映射）
 )
 
 // ExecState 是 gateway → 任务层的**执行态**载荷（层内直调，不走 MQ）：
 // `gw_task_id` = gateway 执行 id；`state` = gateway 执行池状态；`workdir` / `provider_key` = 隔离键
 // 来源与归属 provider；`message` = 异常摘要（error 路径，简短、不含堆栈）；`detail` = 上报点明细
-// （detached 的 trigger/threshold_s、awaiting 的 timeout_s/options）→ 层写入 `exec_json`。
+// （detached 的 trigger/threshold_s）→ 层写入 `exec_json`。
 type ExecState struct {
 	GWTaskID    string         `json:"gw_task_id"`
 	InstanceID  string         `json:"instance_id,omitempty"`
@@ -117,14 +119,6 @@ type ExecSink interface {
 // markDone 关闭终态信号（幂等；无上限同步等待据此醒来）。
 func (t *ExecTask) markDone() { t.doneOnce.Do(func() { close(t.doneCh) }) }
 
-// clearAwaiting 清除「超时待裁决」标记（须在 ep.mu 内调用）：裁决（wait/detach/cancel）或
-// 任务终态后调用。
-func clearAwaiting(t *ExecTask) {
-	t.awaiting = false
-	t.awaitingTimeoutS = 0
-	t.awaitingOptions = nil
-}
-
 // execPool 管理全部异步执行。
 // 定位（2026-08-30 §9.9）：gateway 为纯执行层——只负责执行控制
 // （超时三层判定 / pending / 后台 goroutine / 取消），完成回报回调仅服务 server：
@@ -132,18 +126,23 @@ func clearAwaiting(t *ExecTask) {
 // 不对前端广播任务事件（任务树/级联/状态事件由 server 编排，21-llm-server）。
 //
 // 2026-09-19（实例隔离第二批，缺口 2）：执行池**按 instance 分桶**（`execs[instance_id][exec_id]`），
-// `max` 成为「**每 instance** 上限」；所有读写路径（spawn / locate / detach / wait / awaiting /
-// cancel / status / 执行态上报）一律带 instance 归属，仅在本 instance 桶内定位。
-// **兼容**：instance 为空 → 空键桶，等价于引入 instance 维度前的「单池」（desktop 单体
-// 1 进程 1 instance 行为不变；gw 执行 id 仍**全局唯一**，`ex-%04d` 不受分桶影响）。
+// `max` 成为「**每 instance** 上限」；所有读写路径（spawn / locate / detach / cancel /
+// 执行态上报）一律带 instance 归属，仅在本 instance 桶内定位；instance 为空 → 明确错误。
 type execPool struct {
 	mu       sync.Mutex
-	execs    map[string]map[string]*ExecTask // instance_id → (exec_id → ExecTask)；instance 空 = 旧单池
+	execs    map[string]map[string]*ExecTask // instance_id → (exec_id → ExecTask)
 	max      int
 	seq      int
 	onDone   func(*ExecTask) // tasks.done 完成回报（仅 server 订阅）
 	onCancel func(*ExecTask) // 取消后置钩子（gateway：作废/重建归属 provider）
 	onExec   func(ExecState) // 执行态上报（P3-①；nil = 未注入 = no-op）
+
+	// wg 跟踪全部执行 goroutine（spawn 时在 ep.mu 内 Add，退出时 Done）：Stop 用它等待
+	// 在飞执行收口，避免进程退出后仍有 goroutine 触碰已关闭的 provider。
+	wg sync.WaitGroup
+	// shuttingDown 由 execPool.close 置位：此后拒绝 spawn、取消路径抑制 onDone/onCancel
+	// （Stop 不制造「停止后又回报完成」的自相矛盾事件）。
+	shuttingDown bool
 }
 
 func newExecPool(max int, onDone, onCancel func(*ExecTask), onExec func(ExecState)) *execPool {
@@ -153,7 +152,7 @@ func newExecPool(max int, onDone, onCancel func(*ExecTask), onExec func(ExecStat
 	return &execPool{execs: map[string]map[string]*ExecTask{}, max: max, onDone: onDone, onCancel: onCancel, onExec: onExec}
 }
 
-// taskOf 在指定 instance 桶内按 exec id 直取（须在 ep.mu 内调用；instance 空 = 旧单池键）。
+// taskOf 在指定 instance 桶内按 exec id 直取（须在 ep.mu 内调用）。
 func (ep *execPool) taskOf(instance, id string) (*ExecTask, bool) {
 	b := ep.execs[instance]
 	if b == nil {
@@ -176,8 +175,7 @@ func (ep *execPool) pruneTerminal(instance string) {
 	}
 	var term []*ExecTask
 	for _, t := range b {
-		switch t.State {
-		case "done", "error", "cancelled":
+		if llmtypes.TaskStateTerminal(t.State) {
 			term = append(term, t)
 		}
 	}
@@ -194,11 +192,11 @@ func (ep *execPool) pruneTerminal(instance string) {
 
 // execStateOf 构造执行态上报载荷（须在 ep.mu 内调用：快照执行字段，避免与执行 goroutine 写竞争）。
 // error 路径附**简短摘要**（`message` = 执行错误，不含堆栈）。
-func execStateOf(t *ExecTask, phase string, detail map[string]any) ExecState {
+func execStateOf(t *ExecTask, phase llmtypes.TaskState, detail map[string]any) ExecState {
 	ev := ExecState{
 		GWTaskID: t.ID, InstanceID: t.OwnerInstance, TopSession: t.TopSession,
 		Tool: t.Tool, ToolCallID: t.ToolCallID, WorkDir: t.WorkDir, ProviderKey: t.ProviderKey,
-		Phase: phase, State: t.State, Detail: detail, At: time.Now().UTC().Format(time.RFC3339),
+		Phase: string(phase), State: string(t.State), Detail: detail, At: time.Now().UTC().Format(time.RFC3339),
 	}
 	if phase == ExecPhaseError {
 		ev.Message = t.Error
@@ -214,7 +212,7 @@ func (ep *execPool) notifyExec(ev ExecState) {
 }
 
 // emitExec 按 (instance, exec id) 上报执行态（锁内取快照 → 锁外上报；未注入 / 未命中 → no-op）。
-func (ep *execPool) emitExec(instance, id, phase string, detail map[string]any) {
+func (ep *execPool) emitExec(instance, id string, phase llmtypes.TaskState, detail map[string]any) {
 	if ep.onExec == nil {
 		return
 	}
@@ -266,11 +264,10 @@ type taskSpec struct {
 	callID      string // 本次调用的调用 id（per-call 池键 / CancelCall 定位 / progressToken）
 	asyncReport bool   // 终态是否经 onDone 回报 mcp-tasks-report
 	allowDetach bool   // 允许 detach（manual/auto）
-	allowWait   bool   // 允许 wait（sync）
 }
 
 // start 创建后台执行并立即回报终态（always 路径）。
-func (ep *execPool) start(ctx context.Context, spec taskSpec, run func(ctx context.Context) (*mcp.CallToolResult, error)) (*ExecTask, error) {
+func (ep *execPool) start(ctx context.Context, spec taskSpec, run func(ctx context.Context, t *ExecTask) (*mcp.CallToolResult, error)) (*ExecTask, error) {
 	spec.asyncReport = true
 	return ep.spawn(ctx, spec, run)
 }
@@ -278,12 +275,20 @@ func (ep *execPool) start(ctx context.Context, spec taskSpec, run func(ctx conte
 // spawn 创建执行并后台运行 run；asyncReport 决定终态是否经 onDone 回报
 // （async 恒 true；sync/auto/manual 初始 false；detach 后置 true；cancel 立即回报）。
 // 上限 `max` 为**每 instance 上限**（缺口 2）：只统计本 instance 桶内的活跃（pending/running）执行。
-func (ep *execPool) spawn(ctx context.Context, spec taskSpec, run func(ctx context.Context) (*mcp.CallToolResult, error)) (*ExecTask, error) {
+// run 接收本任务指针（供 provider 实际 call_id 回写 ExecTask.CallID，取消定位与 progressToken 共用）。
+func (ep *execPool) spawn(ctx context.Context, spec taskSpec, run func(ctx context.Context, t *ExecTask) (*mcp.CallToolResult, error)) (*ExecTask, error) {
+	if strings.TrimSpace(spec.instanceID) == "" {
+		return nil, fmt.Errorf("gateway: instance_id is required for exec")
+	}
 	ep.mu.Lock()
-	bucket := ep.execs[spec.instanceID] // 只统计本 instance 桶（instance 空 = 旧单池键）
+	if ep.shuttingDown {
+		ep.mu.Unlock()
+		return nil, fmt.Errorf("gateway: shutting down, refusing new exec")
+	}
+	bucket := ep.execs[spec.instanceID] // 只统计本 instance 桶
 	active := 0
 	for _, t := range bucket {
-		if t.State == "pending" || t.State == "running" {
+		if llmtypes.TaskStateActive(t.State) {
 			active++
 		}
 	}
@@ -295,11 +300,11 @@ func (ep *execPool) spawn(ctx context.Context, spec taskSpec, run func(ctx conte
 	id := fmt.Sprintf("ex-%04d", ep.seq) // gw 执行 id 全局唯一（跨 instance 不冲突）
 	ctx2, cancel := context.WithCancel(ctx)
 	t := &ExecTask{
-		ID: id, Tool: spec.tool, State: "pending",
+		ID: id, Tool: spec.tool, State: llmtypes.TaskStatePending,
 		OwnerInstance: spec.instanceID, Session: spec.session, Turn: spec.turn, WorkDir: spec.workDir,
 		ToolCallID: spec.toolCallID, TopSession: spec.topSession, Parent: spec.parent,
 		ProviderKey: spec.providerKey, CallID: spec.callID, CreatedAt: time.Now(), cancel: cancel,
-		asyncReport: spec.asyncReport, allowDetach: spec.allowDetach, allowWait: spec.allowWait,
+		asyncReport: spec.asyncReport, allowDetach: spec.allowDetach,
 		doneCh:   make(chan struct{}),
 		detachCh: make(chan struct{}),
 	}
@@ -308,36 +313,39 @@ func (ep *execPool) spawn(ctx context.Context, spec taskSpec, run func(ctx conte
 		ep.execs[spec.instanceID] = bucket
 	}
 	bucket[id] = t
+	// wg.Add 必须在锁内、go 之前完成：否则 close 的 Wait 可能在 Add 之前返回，
+	// 漏掉刚启动的执行 goroutine。
+	ep.wg.Add(1)
 	ep.mu.Unlock()
 
 	go func() {
-		ep.setState(t, "running")
-		res, err := run(ctx2)
+		defer ep.wg.Done()
+		ep.setState(t, llmtypes.TaskStateRunning)
+		res, err := run(ctx2, t)
 		ep.mu.Lock()
-		if ctx2.Err() == context.Canceled && t.State != "done" {
+		if ctx2.Err() == context.Canceled && t.State != llmtypes.TaskStateDone {
 			// 连带取消（L7 cancelCascade）已置 State=cancelled 且写入 slot_killed 错误 →
 			// 保留该终态与错误（不得改写成笼统的 "cancelled"，不假装干净）。
-			if t.State != "cancelled" {
-				t.State = "cancelled"
+			if t.State != llmtypes.TaskStateCancelled {
+				t.State = llmtypes.TaskStateCancelled
 			}
 			if t.Error == "" {
 				t.Error = "cancelled"
 			}
 		} else if err != nil {
-			t.State = "error"
+			t.State = llmtypes.TaskStateError
 			t.Error = err.Error()
 		} else {
-			t.State = "done"
+			t.State = llmtypes.TaskStateDone
 			t.Result = res
 		}
 		t.DoneAt = time.Now()
-		clearAwaiting(t)
 		// 终态回收：淘汰更旧的终态，桶满则删 instance 键（保留终态查询能力的同时有界）。
 		ep.pruneTerminal(t.OwnerInstance)
 		// 执行态上报（P3-① 上报点 ⑤-异常）：仅**失败**路径走层内上报（带简短 message → 层记
 		// exec.error）；done / cancelled 终态**不经本通道**（仍走既有 mcp-tasks-report → 层
 		// applyReport），避免造出第二条终态通道。
-		reportError := t.State == "error"
+		reportError := t.State == llmtypes.TaskStateError
 		var execEv ExecState
 		if reportError {
 			execEv = execStateOf(t, ExecPhaseError, nil)
@@ -359,10 +367,20 @@ func (ep *execPool) spawn(ctx context.Context, spec taskSpec, run func(ctx conte
 	return t, nil
 }
 
-// locate 在**指定 instance 桶内**按 exec_id 或 tool_call_id 定位执行（须在锁内调用）。
-// 只扫本 instance 桶 → 跨实例执行互不可见（缺口 2）；instance 空 = 旧单池键（旧语义等价）。
+// baseCallID 返回 call_id 的基名（provider 注册冲突时会加 `#n` 后缀：同一 tool_call_id 并发）。
+func baseCallID(id string) string {
+	if i := strings.LastIndex(id, "#"); i > 0 {
+		return id[:i]
+	}
+	return id
+}
+
+// locate 在**指定 instance 桶内**按 exec_id、实际 call_id 或 tool_call_id 定位执行（须在锁内调用）。
+// 全名优先：exec_id / 实际 call_id / tool_call_id 精确命中先于基名（`base#n` 去掉后缀）匹配；
+// 基名匹配按 (CreatedAt, CallID) 取最早者，保证 map 遍历顺序不影响结果。
+// 只扫本 instance 桶 → 跨实例执行互不可见（缺口 2）；instance 空 → 不命中。
 func (ep *execPool) locate(instance, idOrCall string) *ExecTask {
-	if idOrCall == "" {
+	if strings.TrimSpace(instance) == "" || idOrCall == "" {
 		return nil
 	}
 	b := ep.execs[instance]
@@ -373,16 +391,32 @@ func (ep *execPool) locate(instance, idOrCall string) *ExecTask {
 		return t
 	}
 	for _, cand := range b {
+		if cand.CallID != "" && cand.CallID == idOrCall {
+			return cand
+		}
+	}
+	for _, cand := range b {
 		if cand.ToolCallID != "" && cand.ToolCallID == idOrCall {
 			return cand
 		}
 	}
-	return nil
+	base := baseCallID(idOrCall)
+	var best *ExecTask
+	for _, cand := range b {
+		if cand.CallID == "" || baseCallID(cand.CallID) != base {
+			continue
+		}
+		if best == nil || cand.CreatedAt.Before(best.CreatedAt) ||
+			(cand.CreatedAt.Equal(best.CreatedAt) && cand.CallID < best.CallID) {
+			best = cand
+		}
+	}
+	return best
 }
 
 // detach 把在飞的 manual/auto 执行解绑转后台（`Gateway.DetachExec`；原 tools/background）：
 // 命中非终态执行 → 置解绑标记（终态回报 + 结果异步交付）并唤醒等待方。
-// never（options 无 detach）→ 拒绝。返回执行 id；未命中 / 已终态 / 已解绑 → error。
+// sync（options 无 detach）→ 拒绝。返回执行 id；未命中 / 已终态 / 已解绑 → error。
 // instance 归属：只在本 instance 桶内定位（跨实例不可见）。
 func (ep *execPool) detach(instance, idOrCall string) (string, error) {
 	ep.mu.Lock()
@@ -391,8 +425,7 @@ func (ep *execPool) detach(instance, idOrCall string) (string, error) {
 	if t == nil {
 		return "", fmt.Errorf("task for %s not found", idOrCall)
 	}
-	switch t.State {
-	case "done", "error", "cancelled":
+	if llmtypes.TaskStateTerminal(t.State) {
 		return "", fmt.Errorf("task %s is not running (state: %s)", t.ID, t.State)
 	}
 	if !t.allowDetach {
@@ -403,7 +436,6 @@ func (ep *execPool) detach(instance, idOrCall string) (string, error) {
 	}
 	t.detached = true
 	t.asyncReport = true
-	clearAwaiting(t) // 用户已裁决（detach）：清除待裁决标记
 	close(t.detachCh)
 	return t.ID, nil
 }
@@ -413,8 +445,7 @@ func (ep *execPool) detach(instance, idOrCall string) (string, error) {
 func (ep *execPool) autoDetach(t *ExecTask) error {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
-	switch t.State {
-	case "done", "error", "cancelled":
+	if llmtypes.TaskStateTerminal(t.State) {
 		return fmt.Errorf("task %s already terminal (%s)", t.ID, t.State)
 	}
 	if t.detached {
@@ -425,34 +456,8 @@ func (ep *execPool) autoDetach(t *ExecTask) error {
 	return nil
 }
 
-// wait 确认「继续等待」（mcp-tools-wait：历史接口，仅兼容升级前遗留 awaiting）。
-// 2026-11-15：manual 到阈值继续同步等待、不进入 awaiting → 新调用下本方法实际不可用；
-// 非 awaiting / sync 的 allowWait 但未置 awaiting → error。最终结果仍由原调用 / report 交付。
-// instance 归属：只在本 instance 桶内定位。
-func (ep *execPool) wait(instance, idOrCall string) (string, error) {
-	ep.mu.Lock()
-	defer ep.mu.Unlock()
-	t := ep.locate(instance, idOrCall)
-	if t == nil {
-		return "", fmt.Errorf("task for %s not found", idOrCall)
-	}
-	switch t.State {
-	case "done", "error", "cancelled":
-		return "", fmt.Errorf("task %s already terminal (%s)", t.ID, t.State)
-	}
-	if !t.allowWait {
-		return "", fmt.Errorf("task %s does not allow wait", t.ID)
-	}
-	if !t.awaiting {
-		return "", fmt.Errorf("task %s is not awaiting a decision", t.ID)
-	}
-	clearAwaiting(t)     // 用户已裁决（wait）：清除待裁决标记
-	t.asyncReport = true // 终态仍由执行 goroutine 经 onDone 回报（唯一交付通道）
-	return t.ID, nil
-}
-
 // thresholdNoticeState 在 manual 阈值点做一次**原子复核**（2026-11-15 新语义）：
-// 只判定任务是否仍可通知，**不置 awaiting、不改 asyncReport**：
+// 只判定任务是否仍可通知，**不改 asyncReport**：
 //   - 已终态 → "terminal"（调用方交付真实结果，成功优先）；
 //   - 已解绑 → "detached"（调用方返回 pending，不重复上报 detached）；
 //   - 否则 → "waiting"（调用方发「可转异步」通知后**继续同步等待**）。
@@ -462,47 +467,17 @@ func (ep *execPool) thresholdNoticeState(t *ExecTask) string {
 	if t == nil {
 		return "terminal"
 	}
-	switch t.State {
-	case "done", "error", "cancelled":
+	if llmtypes.TaskStateTerminal(t.State) {
 		return "terminal"
 	}
 	if t.detached {
-		return "detached"
+		return string(llmtypes.TaskStateDetached)
 	}
 	return "waiting"
 }
 
-// enterAwaitingDecision 在超时点做一次**原子复核**并进入待裁决态（2026-11-06；manual 新语义下
-// 已不再调用——manual 阈值后继续同步等待，仅保留给历史路径/测试，勿在新代码中使用）：
-// 顺序必须是「终态 > 已解绑 > awaiting」——同一时刻完成/解绑/到点竞态下：
-//   - 已终态 → "terminal"（调用方交付真实结果，成功优先；不覆盖终态）；
-//   - 已解绑 → "detached"（调用方返回 pending，不重复上报 detached）；
-//   - 否则置 awaiting + **asyncReport=true**（否则执行 goroutine 不回报，结果会丢）→ "awaiting"。
-//
-// 复核与置位在同一临界区内完成；doneCh 关闭前必先写入终态（markDone 在锁内终态之后），
-// 故按 State 判定不会漏掉已关闭的 doneCh。须在 ep.mu 内完成全部字段读写（调用后锁外发事件）。
-func (ep *execPool) enterAwaitingDecision(t *ExecTask, timeoutSec float64, options []string) string {
-	ep.mu.Lock()
-	defer ep.mu.Unlock()
-	if t == nil {
-		return "terminal"
-	}
-	switch t.State {
-	case "done", "error", "cancelled":
-		return "terminal"
-	}
-	if t.detached {
-		return "detached"
-	}
-	t.awaiting = true
-	t.awaitingTimeoutS = timeoutSec
-	t.awaitingOptions = append([]string(nil), options...)
-	t.asyncReport = true
-	return "awaiting"
-}
-
 // currentState 返回执行状态（锁内读取；doCall 计时交付判定「硬上限取消」vs「真实完成」用）。
-func (ep *execPool) currentState(t *ExecTask) string {
+func (ep *execPool) currentState(t *ExecTask) llmtypes.TaskState {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
 	if t == nil {
@@ -536,8 +511,8 @@ func (ep *execPool) statusMap(instance, id string) (map[string]any, bool) {
 // （kill stdio 子进程 + respawn），使取消真实打断在飞调用。
 //
 // 终态回报（**恰好一次**）：取消路径在此立即回报 mcp-tasks-report{state:cancelled}
-// （携带 tool_call_id 供 server 定位未登记 gwTaskID 的节点）——包括已 detached / awaiting 的
-// 执行，避免执行体不响应取消时终态迟迟不到（2026-11-06：awaiting 置 asyncReport=true，
+// （携带 tool_call_id 供 server 定位未登记 gwTaskID 的节点）——包括已 detached 的
+// 执行，避免执行体不响应取消时终态迟迟不到（
 // 若仍只等执行 goroutine，取消回报可能被不消费 ctx 的执行体拖到看门狗超时）。
 // 执行 goroutine 随后按 `reported` 标志跳过重复回报（先完成者胜：执行 goroutine 先拿到锁且
 // 已终态 → 本方法直接拒绝，真实结果优先）。
@@ -549,27 +524,17 @@ func (ep *execPool) cancel(instance, id string) error {
 		ep.mu.Unlock()
 		return fmt.Errorf("task %s not found", id)
 	}
-	switch t.State {
-	case "done", "error", "cancelled":
+	if llmtypes.TaskStateTerminal(t.State) {
 		ep.mu.Unlock()
 		return fmt.Errorf("cannot cancel task in terminal state: %s", t.State)
 	}
 	if t.cancel != nil {
 		t.cancel()
 	}
-	t.State = "cancelled"
-	if t.Error == "" {
-		t.Error = "cancelled" // 终态摘要（result_summary 取此值）
-	}
-	t.DoneAt = time.Now()
-	clearAwaiting(t)           // 用户已裁决（cancel）：清除待裁决标记
+	// 锁内终态化 + 回报权占用（与 cancelRefAsync / cancelTurn 共用同一助手，
+	// 保证 report 恰好一次）。
+	report := ep.terminalizeCancelLocked(t)
 	ep.pruneTerminal(instance) // 取消终态回收：有界保留终态，桶满则删 instance 键
-	// 终态 cancelled **不经执行态上报通道**（层由 mcp-tasks-report 推进为 cancelled）。
-	// 取消由本路径立即回报；执行 goroutine 终态时按 reported 跳过（恰好一次）。
-	report := !t.reported
-	if report {
-		t.reported = true
-	}
 	done := ep.onDone
 	t.markDone()
 	onCancel := ep.onCancel
@@ -581,6 +546,52 @@ func (ep *execPool) cancel(instance, id string) error {
 		onCancel(t)
 	}
 	return nil
+}
+
+// execIDFor 在指定 instance 桶内把任意引用（exec id / 实际 call_id / tool_call_id）归一为
+// gateway 执行 id（未命中 → ""）。层权威查询（ExecStateOf）只接受 gw exec id。
+func (ep *execPool) execIDFor(instance, idOrCall string) string {
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	if t := ep.locate(instance, idOrCall); t != nil {
+		return t.ID
+	}
+	return ""
+}
+
+// setCallID 把 provider 实际登记的 call_id（冲突时带 `#n`）写回任务：取消定位 / progressToken
+// 与该实际 id 保持一致（锁内写入，onTaskCancel 锁内快照读取）。
+func (ep *execPool) setCallID(t *ExecTask, callID string) {
+	if t == nil || callID == "" {
+		return
+	}
+	ep.mu.Lock()
+	t.CallID = callID
+	ep.mu.Unlock()
+}
+
+// claimDetachReportLocked 占用一次「解绑执行态上报」权（须在 ep.mu 内调用）；
+// 返回 false = 同一解绑已上报（幂等去重）。
+func claimDetachReportLocked(t *ExecTask) bool {
+	if t == nil || t.detachReported {
+		return false
+	}
+	t.detachReported = true
+	return true
+}
+
+// claimDetachReport 按任务指针占用解绑上报权（awaitThreshold 等待侧用）。
+func (ep *execPool) claimDetachReport(t *ExecTask) bool {
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	return claimDetachReportLocked(t)
+}
+
+// claimDetachReportByID 按 (instance, exec id) 占用解绑上报权（DetachExec 用）。
+func (ep *execPool) claimDetachReportByID(instance, id string) bool {
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	return claimDetachReportLocked(ep.locate(instance, id))
 }
 
 // cancelRef 在**指定 instance 桶内**按 exec_id **或** LLM tool-call id 取消（前者直取；后者
@@ -599,6 +610,189 @@ func (ep *execPool) cancelRef(instance, idOrCall string) error {
 	return ep.cancel(instance, id)
 }
 
+// cancelRefAsync 是 cancelRef 的**调用方等待窗口**变体：终态置位仍在锁内同步完成（调用方
+// 立刻能取到 cancelled 结果），但 onDone / 取消阶梯（provider CancelCall/Terminate）交给
+// 后台协程串行执行 —— 发布线程（MQ 同步派发）不得被阶梯的 grace/杀进程阻塞。
+func (ep *execPool) cancelRefAsync(instance, idOrCall string) error {
+	ep.mu.Lock()
+	t := ep.locate(instance, idOrCall)
+	if t == nil {
+		ep.mu.Unlock()
+		return fmt.Errorf("task %s not found", idOrCall)
+	}
+	if llmtypes.TaskStateTerminal(t.State) {
+		ep.mu.Unlock()
+		return fmt.Errorf("cannot cancel task in terminal state: %s", t.State)
+	}
+	report := ep.terminalizeCancelLocked(t)
+	ep.pruneTerminal(t.OwnerInstance)
+	done, onCancel := ep.onDone, ep.onCancel
+	shuttingDown := ep.shuttingDown
+	ep.mu.Unlock()
+	ep.finishCancel(t, report, done, onCancel, shuttingDown)
+	return nil
+}
+
+// terminalizeCancelledLocked 把任务转为 cancelled 终态（状态/摘要/DoneAt/裁决标记），
+// 不占用回报权 —— 供「终态由执行 goroutine 回报」的 cancelCascade 使用。须在 ep.mu 内调用。
+func terminalizeCancelledLocked(t *ExecTask, msg string) {
+	t.State = llmtypes.TaskStateCancelled
+	if msg != "" {
+		t.Error = msg
+	} else if t.Error == "" {
+		t.Error = "cancelled" // 终态摘要（result_summary 取此值）
+	}
+	t.DoneAt = time.Now()
+}
+
+// terminalizeCancelLocked 把任务转为 cancelled 终态并返回「是否需要经 onDone 回报」
+// （按 reported 恰好一次语义）。cancel / cancelRefAsync / cancelTurn 共用。
+// 须在 ep.mu 内调用。
+func (ep *execPool) terminalizeCancelLocked(t *ExecTask) bool {
+	terminalizeCancelledLocked(t, "")
+	report := !t.reported
+	if report {
+		t.reported = true
+	}
+	return report
+}
+
+// finishCancel 在锁外完成取消的「快动作」（cancel ctx + 唤醒等待方），随后把 onDone 与
+// 取消阶梯交给后台协程。shuttingDown = Stop 已置位 → 跳过回报与阶梯（不制造停止后完成）。
+func (ep *execPool) finishCancel(t *ExecTask, report bool, done, onCancel func(*ExecTask), shuttingDown bool) {
+	if t.cancel != nil {
+		t.cancel()
+	}
+	t.markDone()
+	if shuttingDown {
+		return
+	}
+	var reports, ladder []*ExecTask
+	if report {
+		reports = append(reports, t)
+	}
+	ladder = append(ladder, t)
+	go ep.runCancelLadder(reports, ladder, done, onCancel)
+}
+
+// runCancelLadder 在后台串行执行取消收尾：先 onDone（若需回报），再逐项调用 onCancel
+// （provider 取消阶梯）。总预算 cancelLadderBudget，超时停止剩余阶梯并记录数量。
+// onDone 可能被 server 重入 gateway（Hooks 回调）→ 必须在后台，不得阻塞发布线程。
+func (ep *execPool) runCancelLadder(reports, ladder []*ExecTask, done, onCancel func(*ExecTask)) {
+	deadline := time.Now().Add(cancelLadderBudget)
+	for _, t := range reports {
+		if done != nil {
+			done(t)
+		}
+	}
+	for i, t := range ladder {
+		if time.Now().After(deadline) {
+			log.Printf("[gateway] cancel ladder budget %s exhausted, %d exec(s) left un-terminated", cancelLadderBudget, len(ladder)-i)
+			return
+		}
+		if onCancel != nil {
+			onCancel(t)
+		}
+	}
+}
+
+// cancelTurn 取消 **(instance, turn)** 的全部在飞执行（pending/running，**含已 detached /
+// detached 的后台任务**）：sync/async/auto/manual 一律，取消是 turn 级权威通道。
+//
+// 锁内只做终态迁移与收集（很快）；锁外同步 cancel ctx + markDone 唤醒等待方，onDone /
+// provider 取消阶梯交给后台协程（CancelTurn 必须立即返回，不阻塞 UI 发布线程）。
+// instance 为空 → 跨全部 instance 桶匹配（turn 可能由多实例共享）；返回本次真正从非终态
+// 转为 cancelled 的数量。
+type execRef struct {
+	instance, id string
+}
+
+// activeRefsForTurn 返回匹配 (instance, turn) 的**活跃**执行引用快照（按创建顺序；同刻按 id）。
+// 调用方（Gateway.CancelTurn）据此先归一成 gw exec id 查层权威状态，再回传 cancelRefs。
+func (ep *execPool) activeRefsForTurn(instance, turn string) []execRef {
+	if turn == "" {
+		return nil
+	}
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	var tasks []*ExecTask
+	for _, bucket := range ep.execs {
+		for _, t := range bucket {
+			if t.Turn != turn {
+				continue
+			}
+			if instance != "" && t.OwnerInstance != instance {
+				continue
+			}
+			if !llmtypes.TaskStateActive(t.State) {
+				continue
+			}
+			tasks = append(tasks, t)
+		}
+	}
+	// 按创建顺序（同刻按 id）稳定排序：onDone / 取消阶梯按「任务顺序」串行执行，
+	// 避免 map 遍历顺序导致阶梯次序随机。
+	sort.SliceStable(tasks, func(i, j int) bool {
+		if tasks[i].CreatedAt.Equal(tasks[j].CreatedAt) {
+			return tasks[i].ID < tasks[j].ID
+		}
+		return tasks[i].CreatedAt.Before(tasks[j].CreatedAt)
+	})
+	refs := make([]execRef, 0, len(tasks))
+	for _, t := range tasks {
+		refs = append(refs, execRef{instance: t.OwnerInstance, id: t.ID})
+	}
+	return refs
+}
+
+// cancelRefs 批量取消**已选定且仍活跃**的执行（锁内只做终态迁移与收集；锁外同步 cancel ctx +
+// markDone 唤醒等待方，onDone / provider 取消阶梯交给后台协程）。返回本次真正转为 cancelled 的数量。
+func (ep *execPool) cancelRefs(refs []execRef) int {
+	if len(refs) == 0 {
+		return 0
+	}
+	ep.mu.Lock()
+	var tasks []*ExecTask
+	for _, ref := range refs {
+		t, ok := ep.taskOf(ref.instance, ref.id)
+		if !ok || !llmtypes.TaskStateActive(t.State) {
+			continue
+		}
+		tasks = append(tasks, t)
+	}
+	var reports []*ExecTask
+	for _, t := range tasks {
+		if ep.terminalizeCancelLocked(t) {
+			reports = append(reports, t)
+		}
+	}
+	for _, t := range tasks {
+		ep.pruneTerminal(t.OwnerInstance) // 取消终态回收：有界保留终态，桶满则删 instance 键
+	}
+	done, onCancel := ep.onDone, ep.onCancel
+	shuttingDown := ep.shuttingDown
+	ep.mu.Unlock()
+
+	for _, t := range tasks {
+		if t.cancel != nil {
+			t.cancel()
+		}
+		t.markDone()
+	}
+	if len(tasks) > 0 && !shuttingDown {
+		go ep.runCancelLadder(reports, tasks, done, onCancel)
+	}
+	return len(tasks)
+}
+
+// cancelTurn 取消 **(instance, turn)** 的全部在飞执行（pending/running，**含已 detached /
+// detached 的后台任务**）：sync/async/auto/manual 一律，取消是 turn 级权威通道。
+// instance 为空 → 跨全部 instance 桶匹配（turn 可能由多实例共享）；返回本次真正从非终态
+// 转为 cancelled 的数量。层权威过滤由 Gateway.CancelTurn 在选定 refs 前完成。
+func (ep *execPool) cancelTurn(instance, turn string) int {
+	return ep.cancelRefs(ep.activeRefsForTurn(instance, turn))
+}
+
 // cancelCascade 把**同槽被连带打断**的执行（call_id 命中 callIDs）置为取消终态，错误摘要为
 // `slot_killed: aborted with cancelled call <cause> (affected call_id: …)`（L7 cascade-report：
 // 显式报告、不假装干净）。不触发 onCancel（避免对同一 provider 重复执行取消阶梯）；
@@ -607,16 +801,12 @@ func (ep *execPool) cancelCascade(cause string, callIDs []string) int {
 	if len(callIDs) == 0 {
 		return 0
 	}
-	// call_id 冲突时 provider 侧会加 `#n` 后缀（同一 tool_call_id 并发），任务侧按基名匹配。
-	baseID := func(id string) string {
-		if i := strings.LastIndex(id, "#"); i > 0 {
-			return id[:i]
-		}
-		return id
-	}
-	want := make(map[string]struct{}, len(callIDs))
+	// 全名优先：实际 call_id 精确命中先于基名（provider 冲突时会加 `#n` 后缀）。
+	wantFull := make(map[string]struct{}, len(callIDs))
+	wantBase := make(map[string]struct{}, len(callIDs))
 	for _, id := range callIDs {
-		want[baseID(id)] = struct{}{}
+		wantFull[id] = struct{}{}
+		wantBase[baseCallID(id)] = struct{}{}
 	}
 	ep.mu.Lock()
 	var victims []*ExecTask
@@ -625,10 +815,12 @@ func (ep *execPool) cancelCascade(cause string, callIDs []string) int {
 			if t.CallID == "" {
 				continue
 			}
-			if _, hit := want[baseID(t.CallID)]; !hit {
-				continue
+			if _, hit := wantFull[t.CallID]; !hit {
+				if _, hit := wantBase[baseCallID(t.CallID)]; !hit {
+					continue
+				}
 			}
-			if t.State != "pending" && t.State != "running" {
+			if !llmtypes.TaskStateActive(t.State) {
 				continue
 			}
 			victims = append(victims, t)
@@ -637,10 +829,8 @@ func (ep *execPool) cancelCascade(cause string, callIDs []string) int {
 	msg := fmt.Sprintf("%s: aborted with cancelled call %s (affected call_id: %s)",
 		ErrKindSlotKilled, cause, strings.Join(callIDs, ", "))
 	for _, t := range victims {
-		t.State = "cancelled"
-		t.Error = msg
-		t.DoneAt = time.Now()
-		clearAwaiting(t)
+		// 终态由各自执行 goroutine 按既有路径回报（cancelCascade 不占用 reported 权）。
+		terminalizeCancelledLocked(t, msg)
 	}
 	for _, t := range victims {
 		ep.pruneTerminal(t.OwnerInstance)
@@ -655,17 +845,83 @@ func (ep *execPool) cancelCascade(cause string, callIDs []string) int {
 	return len(victims)
 }
 
-func (ep *execPool) setState(t *ExecTask, s string) {
+func (ep *execPool) setState(t *ExecTask, s llmtypes.TaskState) {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
 	// 终态守卫：cancel 可在执行 goroutine 起手前把任务置为 cancelled（终态）；
-	// 此时执行 goroutine 的 setState("running") 不得把状态翻回 running。
-	switch t.State {
-	case "done", "error", "cancelled":
+	// 此时执行 goroutine 的 setState(running) 不得把状态翻回 running。
+	if llmtypes.TaskStateTerminal(t.State) {
 		return
 	}
 	t.State = s
-	if s == "running" && t.StartedAt.IsZero() {
+	if s == llmtypes.TaskStateRunning && t.StartedAt.IsZero() {
 		t.StartedAt = time.Now()
 	}
+}
+
+// isShuttingDown 报告执行池是否已进入 Stop 收口（onTaskCancel 等钩子据此短路）。
+func (ep *execPool) isShuttingDown() bool {
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	return ep.shuttingDown
+}
+
+// close 是 Stop 的执行池收口：置 shuttingDown（拒绝新 spawn）→ 快照全部非终态执行
+// → 逐个 cancel ctx + markDone（**不调用 onDone / onCancel**：Stop 抑制回报，也不在
+// 关停期执行 provider 重建阶梯）→ 用 ctx 等待全部执行 goroutine 退出。
+// 返回 ctx 到期时仍未收口的执行数量（0 = 全部收口）。
+//
+// 锁内同时把 victims 标记 reported，使执行 goroutine 的终态路径跳过回报——
+// 否则会出现「进程/服务停止后又收到 mcp-tasks-report 完成」的矛盾事件。
+func (ep *execPool) close(ctx context.Context) (int, error) {
+	ep.mu.Lock()
+	ep.shuttingDown = true
+	var victims []*ExecTask
+	for _, bucket := range ep.execs {
+		for _, t := range bucket {
+			if !llmtypes.TaskStateActive(t.State) {
+				continue
+			}
+			t.reported = true // 抑制执行 goroutine 的终态回报
+			victims = append(victims, t)
+		}
+	}
+	ep.mu.Unlock()
+
+	for _, t := range victims {
+		if t.cancel != nil {
+			t.cancel()
+		}
+	}
+	for _, t := range victims {
+		t.markDone()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		ep.wg.Wait()
+		close(done)
+	}()
+	var err error
+	if ctx != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	} else {
+		<-done
+	}
+
+	ep.mu.Lock()
+	remaining := 0
+	for _, bucket := range ep.execs {
+		for _, t := range bucket {
+			if llmtypes.TaskStateActive(t.State) {
+				remaining++
+			}
+		}
+	}
+	ep.mu.Unlock()
+	return remaining, err
 }

@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	llmtypes "github.com/lsong98sh/chonkpilot-agent/types"
 )
 
 func mkEvent(t *testing.T, seq uint64, typ TurnEventType, payload any) TurnEvent {
@@ -41,11 +43,10 @@ func TestTurnStateJSONRoundTrip(t *testing.T) {
 		Pending:  []ToolCall{{ID: "c1", Name: "f", Arguments: `{}`}},
 		Inflight: []Inflight{{OpID: "op1", CallID: "c2", Async: true}},
 		Frames: []FrameState{{
-			FrameID: "inbox-1", ParentFrameID: "", Depth: 1, ResumeNote: "note",
+			FrameID: "inbox-1", ParentFrameID: "", Depth: 1,
 			Stash: []ToolResult{{CallID: "c3", Content: "ok"}},
 		}},
-		Stash:      []ToolResult{{CallID: "c4", Content: "done"}},
-		ResumeNote: "外层续接",
+		Stash: []ToolResult{{CallID: "c4", Content: "done"}},
 	}
 	raw, err := json.Marshal(st)
 	if err != nil {
@@ -108,21 +109,10 @@ func TestTurnStateHappyPath(t *testing.T) {
 
 	st = applyAll(t, st,
 		mkEvent(t, 8, TurnEventStepDone, StepDonePayload{}),
-		mkEvent(t, 9, TurnEventEnd, TurnEndPayload{Status: TurnStatusCompleted}),
+		mkEvent(t, 9, TurnEventEnd, TurnEndPayload{Status: TurnStatusComplete}),
 	)
-	if st.Status != TurnStatusCompleted || !st.Status.Terminal() || st.Seq != 9 {
+	if st.Status != TurnStatusComplete || !llmtypes.TurnStatusTerminal(st.Status) || st.Seq != 9 {
 		t.Fatalf("turn_end → %+v", st)
-	}
-}
-
-// TestTurnStateAwaitingUser：ask_user 一类 → awaiting_user。
-func TestTurnStateAwaitingUser(t *testing.T) {
-	st := applyAll(t, NewTurnState("s", "t"),
-		mkEvent(t, 1, TurnEventStart, nil),
-		mkEvent(t, 2, TurnEventStepDone, StepDonePayload{AwaitingUser: true}),
-	)
-	if st.Status != TurnStatusAwaitingUser {
-		t.Fatalf("status=%q want awaiting_user", st.Status)
 	}
 }
 
@@ -179,17 +169,13 @@ func TestTurnStateSeqAndUnknown(t *testing.T) {
 func TestTurnStateTerminalGuards(t *testing.T) {
 	st := applyAll(t, NewTurnState("s", "t"),
 		mkEvent(t, 1, TurnEventStart, nil),
-		mkEvent(t, 2, TurnEventEnd, TurnEndPayload{Status: TurnStatusFailed}),
+		mkEvent(t, 2, TurnEventEnd, TurnEndPayload{Status: TurnStatusError}),
 	)
 	if _, err := Apply(st, mkEvent(t, 3, TurnEventStepStart, nil)); err == nil {
 		t.Fatal("终态后 step_start 应失败")
 	}
 	if _, err := Apply(st, mkEvent(t, 3, TurnEventToolDispatch, ToolDispatchPayload{CallID: "c"})); err == nil {
 		t.Fatal("终态后 tool_dispatch 应失败")
-	}
-	// cancel 可在任意状态落终态（含已终态外的 awaiting 等；重复 cancel 由 Seq 与状态语义共同保证）。
-	if st2, err := Apply(st, mkEvent(t, 3, TurnEventCancel, nil)); err != nil || st2.Status != TurnStatusCanceled {
-		t.Fatalf("cancel: %+v err=%v", st2, err)
 	}
 }
 

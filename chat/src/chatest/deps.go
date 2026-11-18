@@ -43,16 +43,16 @@ func NewDeps(instanceID, sessionID, systemPrompt string, messages []chat.Message
 // 轮次身份经 Params(turnID) 传入 RunTurn（批次 3：Deps 不含身份）。
 func (d *Deps) Engine(cfg chat.RuntimeConfig) *chat.Engine {
 	return chat.NewForTurn(chat.Deps{
-		Context:    d.Context,
-		Store:      d.Store,
-		Sink:       d.Sink,
-		Tools:      d.Tools,
-		Catalog:    d.Catalog,
-		LLM:        d.LLM,
-		Clock:      d.Clock,
-		Inbox:      d.Inbox,
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Config:     cfg,
+		Context: d.Context,
+		Store:   d.Store,
+		Sink:    d.Sink,
+		Tools:   d.Tools,
+		Catalog: d.Catalog,
+		LLM:     d.LLM,
+		Clock:   d.Clock,
+		Inbox:   d.Inbox,
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Config:  cfg,
 	}, d.InstanceID, d.SessionID)
 }
 

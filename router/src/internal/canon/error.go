@@ -1,12 +1,12 @@
-// 统一错误分类与退避值（LR-1 类型；LR-8 的判定口径在此固化）。
+// 统一错误分类与退避判决（LR-1 类型；LR-8 的判定口径在此固化）。
 //
-// 归属：**判定与退避值归 router（本包 + 根包 `RetryWait`），执行重试循环归 llm**（llm 保留
+// 归属：**判定与退避判决归 router（本包 `DefaultPolicy`），执行重试循环归 router/llm**（llm 保留
 // TCP 预检 probeBeforeRetry 与取消感知 sleepCtx，避免双层重试放大）。
 //
 // 落位：类型 / 常量 / 构造与分类函数定义在本包（`internal/canon`），根包以别名（`Error`、
 // `ErrorXxx`）与转发（`newError` / `kindFromStatus` / `newStatusError` / `toError` /
-// `retryableFor`）再导出 —— 对外签名与既有调用点逐字不变；退避值计算 `RetryWait` 按 LR-8
-// 归属留根包。
+// `retryableFor`）再导出 —— 对外签名与既有调用点逐字不变。**退避值唯一实现 = `DefaultPolicy`**
+// （`RetryWait` 并行实现已删除）。
 package canon
 
 import (

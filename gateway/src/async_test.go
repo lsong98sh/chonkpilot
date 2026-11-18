@@ -9,6 +9,7 @@ package mcpgateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	llmtypes "github.com/lsong98sh/chonkpilot-agent/types"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -236,6 +238,11 @@ func gwSubj(method string) string { return "mcp-" + strings.ReplaceAll(method, "
 
 func gwCall(t *testing.T, tr *testTransport, method string, payload map[string]any) map[string]any {
 	t.Helper()
+	if method == "tools/call" {
+		if _, ok := payload["instance_id"]; !ok {
+			payload["instance_id"] = "ins-test"
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	raw, err := tr.Call(ctx, Op(gwSubj(method)), mustJSON(t, payload))
@@ -251,6 +258,11 @@ func gwCall(t *testing.T, tr *testTransport, method string, payload map[string]a
 
 // gwCallErr 返回方法错误（不 Fatal）。
 func gwCallErr(tr *testTransport, method string, payload map[string]any) error {
+	if method == "tools/call" {
+		if _, ok := payload["instance_id"]; !ok {
+			payload["instance_id"] = "ins-test"
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	raw, err := json.Marshal(payload)
@@ -268,6 +280,11 @@ type gwOutcome struct {
 }
 
 func gwCallAsync(tr *testTransport, method string, payload map[string]any) <-chan gwOutcome {
+	if method == "tools/call" {
+		if _, ok := payload["instance_id"]; !ok {
+			payload["instance_id"] = "ins-test"
+		}
+	}
 	ch := make(chan gwOutcome, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -431,7 +448,7 @@ func TestTimeoutZeroMeansNoLimit(t *testing.T) {
 	bus, g := newTestGW(t, 300*time.Millisecond) // CallTimeout 小 → 若无上限未生效会很快发裁决
 	fk := newFakeProvider("fk", OriginBuiltin)
 	addFakeProvider(t, g, fk, "slow")
-	setToolMeta(t, g, "fk_slow", map[string]any{"async": "never", "timeout": float64(0)})
+	setToolMeta(t, g, "fk_slow", map[string]any{"async": "sync", "timeout": float64(0)})
 	evCh := subTimeout(t, bus)
 
 	out := gwCallAsync(bus, "tools/call", map[string]any{
@@ -466,7 +483,7 @@ func TestTimeoutNoLimitAbsoluteNotOverridable(t *testing.T) {
 	bus, g := newTestGW(t, 300*time.Millisecond) // CallTimeout 小 → 若无上限未生效会很快发裁决
 	fk := newFakeProvider("fk", OriginBuiltin)
 	addFakeProvider(t, g, fk, "slow")
-	setToolMeta(t, g, "fk_slow", map[string]any{"async": "never", "timeout": float64(0)})
+	setToolMeta(t, g, "fk_slow", map[string]any{"async": "sync", "timeout": float64(0)})
 	evCh := subTimeout(t, bus)
 
 	out := gwCallAsync(bus, "tools/call", map[string]any{
@@ -560,9 +577,9 @@ func TestSyncHardLimitCancels(t *testing.T) {
 	}
 }
 
-// TestManualThresholdNotAwaitingInPool：manual 到阈值 → 池快照**不含 awaiting**（新语义：
-// 继续同步等待，只发可转异步通知）；任务仍 running，转异步后消失（detach 成功）。
-func TestManualThresholdNotAwaitingInPool(t *testing.T) {
+// TestManualThresholdKeepsRunningInPool：manual 到阈值 → 继续同步等待（只发可转异步通知）；
+// 任务仍 running，转异步后解绑（detach 成功）。
+func TestManualThresholdKeepsRunningInPool(t *testing.T) {
 	bus, g := newTestGW(t, 5*time.Second)
 	fk := newFakeProvider("fk", OriginBuiltin)
 	addFakeProvider(t, g, fk, "slow")
@@ -577,15 +594,12 @@ func TestManualThresholdNotAwaitingInPool(t *testing.T) {
 	}
 
 	st := poolStatus(t, g, taskID)
-	if _, ok := st["awaiting"]; ok {
-		t.Fatalf("manual 新语义不应进入 awaiting: %v", st)
-	}
 	if st["state"] != "running" {
 		t.Fatalf("池快照 state = %v, want running", st["state"])
 	}
 
 	// 转异步（detach）→ 原调用返回 pending。
-	if _, err := g.DetachExec("", "call-aw"); err != nil {
+	if _, err := g.DetachExec("ins-test", "call-aw"); err != nil {
 		t.Fatalf("DetachExec: %v", err)
 	}
 	select {
@@ -628,31 +642,24 @@ func TestManualTimeoutDetach(t *testing.T) {
 	}
 	taskID, _ := ev["task_id"].(string)
 
-	// 阈值后仍在同步等待（不得提前返回、不得进入 awaiting）。
+	// 阈值后仍在同步等待（不得提前返回）。
 	select {
 	case o := <-out:
 		t.Fatalf("manual 到阈值后不应返回，却收到: %v", o.res)
 	case <-time.After(250 * time.Millisecond):
 	}
 	st0 := poolStatus(t, g, taskID)
-	if _, ok := st0["awaiting"]; ok {
-		t.Fatalf("manual 新语义不应进入 awaiting: %v", st0)
-	}
 	if st0["state"] != "running" {
 		t.Fatalf("阈值后 state = %v, want running", st0["state"])
 	}
 
 	// 转后台（2026-09-18：`tools/background` 方法面移除 → 进程内 DetachExec）
-	bgTaskID, err := g.DetachExec("", "call-manual")
+	bgTaskID, err := g.DetachExec("ins-test", "call-manual")
 	if err != nil {
 		t.Fatalf("DetachExec: %v", err)
 	}
 	if bgTaskID != taskID {
 		t.Fatalf("DetachExec task_id = %q, want %q", bgTaskID, taskID)
-	}
-	// detach 裁决后 awaiting 消失
-	if st := poolStatus(t, g, taskID); st["awaiting"] != nil {
-		t.Fatalf("detach 裁决后 awaiting 未清除: %v", st)
 	}
 	select {
 	case out := <-out:
@@ -703,7 +710,7 @@ func TestManualThresholdCancel(t *testing.T) {
 	}
 
 	// 取消（2026-09-18：`tasks/cancel` 方法面移除 → 进程内 CancelExec）
-	ok, err := g.CancelExec("", taskID)
+	ok, err := g.CancelExec("ins-test", taskID)
 	if err != nil || !ok {
 		t.Fatalf("CancelExec: ok=%v err=%v", ok, err)
 	}
@@ -799,7 +806,7 @@ func TestDetachedTaskCancelable(t *testing.T) {
 	ev := waitTimeoutEvent(t, evCh)
 	taskID, _ := ev["task_id"].(string)
 	// detach → 转后台
-	if bgTaskID, err := g.DetachExec("", "call-bg"); err != nil || bgTaskID != taskID {
+	if bgTaskID, err := g.DetachExec("ins-test", "call-bg"); err != nil || bgTaskID != taskID {
 		t.Fatalf("DetachExec: task=%q err=%v（want %q）", bgTaskID, err, taskID)
 	}
 	select {
@@ -808,7 +815,7 @@ func TestDetachedTaskCancelable(t *testing.T) {
 		t.Fatalf("detach 后同步调用未返回")
 	}
 	// 后台运行中取消
-	if ok, err := g.CancelExec("", taskID); err != nil || !ok {
+	if ok, err := g.CancelExec("ins-test", taskID); err != nil || !ok {
 		t.Fatalf("后台任务 CancelExec: ok=%v err=%v", ok, err)
 	}
 	if st := awaitTerminal(t, g, taskID); st["state"] != "cancelled" {
@@ -864,7 +871,7 @@ func TestTimeoutNotCountedAsBreakerFailure(t *testing.T) {
 		t.Fatalf("到阈值后熔断器应为 closed（超时不计失败），got %s", st)
 	}
 	// 收尾：detach 转后台，验证正常完成仍 closed
-	if _, err := g.DetachExec("", "call-to"); err != nil {
+	if _, err := g.DetachExec("ins-test", "call-to"); err != nil {
 		t.Fatalf("DetachExec: %v", err)
 	}
 	<-out
@@ -877,8 +884,8 @@ func TestTimeoutNotCountedAsBreakerFailure(t *testing.T) {
 	}
 }
 
-// TestThirdPartyDefaultAuto：第三方（Origin=user）工具未声明 async → 缺省 auto（不再软缺省
-// never）；到 async-threshold 自动转后台（不发裁决）。调用级 async=async 可覆盖。
+// TestThirdPartyDefaultAuto：第三方（Origin=user）工具未声明 async → 缺省 auto；
+// 到 async-threshold 自动转后台。调用级 async=async 可覆盖。
 func TestThirdPartyDefaultAuto(t *testing.T) {
 	bus, g := newTestGW(t, 300*time.Millisecond)
 	fk := newFakeProvider("ext", OriginUser)
@@ -922,22 +929,22 @@ func TestThirdPartyDefaultAuto(t *testing.T) {
 	}
 }
 
-// TestContractNeverOverridableByCallAlways（INBOX Q1，2026-10-18）：契约显式 async=never
-// **可被调用级 `async=always` 覆盖** → 立即 pending（不再等超时裁决）——中途插话要求
+// TestContractNeverOverridableByCallAlways（INBOX Q1，2026-10-18）：契约显式 async=sync
+// **可被调用级 `async=async` 覆盖** → 立即 pending（不再等超时裁决）——中途插话要求
 // 执行层全量强制异步，否则插话不成立。
 func TestContractNeverOverridableByCallAlways(t *testing.T) {
 	bus, g := newTestGW(t, 5*time.Second)
 	fk := newFakeProvider("fk", OriginBuiltin)
 	addFakeProvider(t, g, fk, "slow")
-	// 契约显式 never（builtin，非第三方缺省）
+	// 契约显式 sync（builtin，非第三方缺省）
 	setToolMeta(t, g, "fk_slow", map[string]any{"async": "manual", "async-threshold": 0.1})
 	res := gwCall(t, bus, "tools/call", map[string]any{
-		"name": "fk_slow", "tool_call_id": "call-lock", "arguments": map[string]any{"async": "always"},
+		"name": "fk_slow", "tool_call_id": "call-lock", "arguments": map[string]any{"async": "async"},
 	})
 	taskID := gwPendingTaskID(t, res)
 	close(fk.release)
 	if st := awaitTerminal(t, g, taskID); st["state"] != "done" {
-		t.Fatalf("调用级 always 覆盖后任务 state = %v, want done", st["state"])
+		t.Fatalf("调用级 async 覆盖后任务 state = %v, want done", st["state"])
 	}
 }
 
@@ -1075,7 +1082,9 @@ func TestProxyProviderInvalidateRespawns(t *testing.T) {
 	}
 	p, err := newProxyProvider(&ServerEntry{
 		ID: "h", Runtime: exe, Transport: "stdio", Origin: OriginBuiltin,
-		Env: []string{"GATEWAY_STDIO_HELPER=1"},
+		// 本用例只验证 Invalidate 的 kill+respawn（单共享槽）；隔离维度关闭，避免要求 work_dir。
+		Isolate: boolPtr(false),
+		Env:     []string{"GATEWAY_STDIO_HELPER=1"},
 	}, 5*time.Second, 0, t.Logf, nil)
 	if err != nil {
 		t.Fatalf("newProxyProvider: %v", err)
@@ -1191,4 +1200,237 @@ func callPID(t *testing.T, p *proxyProvider) string {
 		t.Fatalf("pid 内容类型 = %T", res.Content[0])
 	}
 	return strings.TrimSpace(tc.Text)
+}
+
+// actualCallIDProvider 模拟「实际登记 call_id 带 #n 后缀」的 provider：
+// 在调用开始即回调实际 id（执行池写入 ExecTask.CallID）。
+type actualCallIDProvider struct {
+	*fakeProvider
+	actual string
+}
+
+func (p *actualCallIDProvider) CallWithID(ctx context.Context, tool string, args map[string]any, onRegistered func(string)) (*mcp.CallToolResult, string, error) {
+	if onRegistered != nil {
+		onRegistered(p.actual)
+	}
+	res, err := p.fakeProvider.Call(ctx, tool, args)
+	return res, p.actual, err
+}
+
+// TestExecTaskCallIDUsesActualRegisteredID：provider 冲突加 `#n` 后，ExecTask.CallID 写回实际 id
+// （取消阶梯 / CancelCall 用同一标识）。
+func TestExecTaskCallIDUsesActualRegisteredID(t *testing.T) {
+	bus, g := newTestGW(t, 5*time.Second)
+	fk := newFakeProvider("idp", OriginBuiltin)
+	fk.tools = []*mcp.Tool{{Name: "run", Description: "run", InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}}}
+	prov := &actualCallIDProvider{fakeProvider: fk, actual: "call-x#2"}
+	ps := &providerState{
+		key:    provKey("proxied", scopeGlobal, "idp"),
+		entry:  &ServerEntry{ID: "idp", Name: "idp", Enabled: true, Origin: OriginBuiltin},
+		prov:   prov,
+		status: "connected",
+		cb:     newBreaker(1, 30*time.Second, false),
+		scope:  scopeGlobal,
+	}
+	if err := g.reg.registerProvider(ps, fk.tools, ""); err != nil {
+		t.Fatalf("registerProvider: %v", err)
+	}
+	setToolMeta(t, g, "idp_run", map[string]any{"async": "async"})
+
+	res := gwCall(t, bus, "tools/call", map[string]any{
+		"name": "idp_run", "tool_call_id": "call-x",
+	})
+	taskID := gwPendingTaskID(t, res)
+	select {
+	case <-fk.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("async 任务未启动")
+	}
+	g.tm.mu.Lock()
+	got := ""
+	for _, b := range g.tm.execs {
+		if tk, ok := b[taskID]; ok {
+			got = tk.CallID
+		}
+	}
+	g.tm.mu.Unlock()
+	if got != "call-x#2" {
+		t.Fatalf("ExecTask.CallID = %q，want 实际登记 id call-x#2", got)
+	}
+	close(fk.release)
+	if st := awaitTerminal(t, g, taskID); st["state"] != "done" {
+		t.Fatalf("task state = %v，want done", st["state"])
+	}
+}
+
+// ─── P0：方法面错误码（非法 schema / 未知方法） ───
+
+func TestHandleRejectsInvalidToolSchema(t *testing.T) {
+	_, g := newTestGW(t, 5*time.Second)
+	raw := mustJSON(t, map[string]any{
+		"name": "bad", "handler_subject": "noop", "schema": `{"type":"object"`,
+	})
+	_, err := g.Handle(context.Background(), "tools/register", raw)
+	var me *MethodError
+	if !errors.As(err, &me) || me.Code != -32602 {
+		t.Fatalf("非法 schema 应返回 -32602，got %v", err)
+	}
+	if _, ok := g.reg.find("bad"); ok {
+		t.Fatalf("非法 schema 的工具不得注册")
+	}
+}
+
+func TestHandleUnknownMethodReturns32601(t *testing.T) {
+	_, g := newTestGW(t, 5*time.Second)
+	_, err := g.Handle(context.Background(), "tools/unknown", []byte(`{}`))
+	var me *MethodError
+	if !errors.As(err, &me) || me.Code != -32601 {
+		t.Fatalf("未知方法应返回 -32601，got %v", err)
+	}
+}
+
+// ─── P0：异步回报携带完整 content + structuredContent ───
+
+func TestReportTaskDoneCarriesFullResultShape(t *testing.T) {
+	bus, g := newTestGW(t, 5*time.Second)
+	ch := make(chan map[string]any, 1)
+	bus.on(eventTaskReport, func(m map[string]any) { ch <- m })
+
+	g.reportTaskDone(&ExecTask{
+		ID: "ex-full", Tool: "t", State: llmtypes.TaskStateDone,
+		Result: &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "first"},
+				&mcp.TextContent{Text: "second"},
+			},
+			StructuredContent: map[string]any{"k": "v"},
+		},
+	})
+	select {
+	case r := <-ch:
+		content, ok := r["content"].([]any)
+		if !ok || len(content) != 2 {
+			t.Fatalf("report.content 应为完整 2 段数组，got %v", r["content"])
+		}
+		first, _ := content[0].(map[string]any)
+		if first["text"] != "first" {
+			t.Fatalf("content[0] = %v", content[0])
+		}
+		sc, _ := r["structuredContent"].(map[string]any)
+		if sc == nil || sc["k"] != "v" {
+			t.Fatalf("report.structuredContent 丢失：%v", r)
+		}
+		if r["resultType"] != "complete" {
+			t.Fatalf("resultType = %v，want complete", r["resultType"])
+		}
+		if r["result_summary"] != "first" {
+			t.Fatalf("result_summary = %v，want first（既有字段兼容）", r["result_summary"])
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("未收到 task report")
+	}
+}
+
+// ─── 批次3：调用级旧键 _async/_timeout 退役（普通参数透传） ───
+
+type argCaptureProvider struct {
+	*fakeProvider
+	mu   sync.Mutex
+	last map[string]any
+}
+
+func (p *argCaptureProvider) Call(ctx context.Context, tool string, args map[string]any) (*mcp.CallToolResult, error) {
+	cp := make(map[string]any, len(args))
+	for k, v := range args {
+		cp[k] = v
+	}
+	p.mu.Lock()
+	p.last = cp
+	p.mu.Unlock()
+	return p.fakeProvider.Call(ctx, tool, args)
+}
+
+func (p *argCaptureProvider) lastArgs() map[string]any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.last
+}
+
+// TestLegacyCallKeysPassThroughAsArgs：`_async` / `_timeout` 不再被读取/剥离，
+// 作为普通工具参数原样透传（也不改变 sync 模式与执行硬上限）。
+func TestLegacyCallKeysPassThroughAsArgs(t *testing.T) {
+	bus, g := newTestGW(t, 5*time.Second)
+	fk := newFakeProvider("argp", OriginBuiltin)
+	fk.tools = []*mcp.Tool{{Name: "run", Description: "run", InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}}}
+	prov := &argCaptureProvider{fakeProvider: fk}
+	ps := &providerState{
+		key:    provKey("proxied", scopeGlobal, "argp"),
+		entry:  &ServerEntry{ID: "argp", Name: "argp", Enabled: true, Origin: OriginBuiltin},
+		prov:   prov,
+		status: "connected",
+		cb:     newBreaker(1, 30*time.Second, false),
+		scope:  scopeGlobal,
+	}
+	if err := g.reg.registerProvider(ps, fk.tools, ""); err != nil {
+		t.Fatalf("registerProvider: %v", err)
+	}
+	setToolMeta(t, g, "argp_run", map[string]any{"async": "sync", "timeout": float64(0)})
+
+	out := gwCallAsync(bus, "tools/call", map[string]any{
+		"name": "argp_run",
+		"arguments": map[string]any{
+			"_async":   "async", // 旧键：不得改变 mode（仍 sync 阻塞）
+			"_timeout": 0.001,   // 旧键：不得成为执行硬上限
+			"x":        1,
+		},
+	})
+	select {
+	case <-fk.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sync 任务未启动")
+	}
+	got := prov.lastArgs()
+	for _, k := range []string{"_async", "_timeout", "x"} {
+		if _, ok := got[k]; !ok {
+			t.Fatalf("旧键/普通参数 %q 应原样透传下游，args=%v", k, got)
+		}
+	}
+	if got["_async"] != "async" || got["_timeout"] != 0.001 {
+		t.Fatalf("旧键值被改写：%v", got)
+	}
+	// 仍处于 sync 等待（未被 _async 切到异步、未被 _timeout 取消）。
+	select {
+	case o := <-out:
+		t.Fatalf("sync 调用不应在放行前返回：%v", o)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(fk.release)
+	select {
+	case o := <-out:
+		if o.err != nil {
+			t.Fatalf("call err: %v", o.err)
+		}
+		if o.res["isError"] == true {
+			t.Fatalf("_timeout 不应作为硬上限触发超时：%v", o.res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("放行后 sync 调用未返回")
+	}
+}
+
+// ─── 批次3：servers/register 只接受 mcp_server 规格 ───
+
+func TestServersRegisterRequiresMCPServerSpec(t *testing.T) {
+	_, g := newTestGW(t, 5*time.Second)
+	raw := mustJSON(t, map[string]any{
+		"name": "legacy", "url": "http://127.0.0.1:1/mcp", "transport": "http",
+	})
+	_, err := g.Handle(context.Background(), "servers/register", raw)
+	var me *MethodError
+	if !errors.As(err, &me) || me.Code != -32602 {
+		t.Fatalf("无 mcp_server 的 servers/register 应返回 -32602，got %v", err)
+	}
+	if _, ok := g.reg.provider(provKey("proxied", scopeGlobal, "legacy")); ok {
+		t.Fatalf("非法注册不得留下 provider")
+	}
 }

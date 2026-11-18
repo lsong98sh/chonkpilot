@@ -2,8 +2,9 @@
 //
 // 口径与数据面 `InboxAppend` / `InboxList` / `InboxCommit` / `InboxUpdate` 与
 // `SessionNextRun*` **逐字等价**：
-//   - 追加：单次流式扫描同时做「幂等键命中」与「pending 计数」，命中即返回既有主键；
-//     每会话 pending 上限 50；主键 = `I` + UTC 时间 + 微秒 + 4 位随机（同数据面口径）；
+//   - 追加：**单事务**内「幂等键命中 + pending 计数 + 插入」（并发 append 不会突破 50 上限 /
+//     幂等键竞态）；命中即返回既有主键；每会话 pending 上限 50；主键 = `I` + UTC 时间 +
+//     微秒 + 4 位随机（同数据面口径）；
 //   - 消费：**单事务**内「幂等插入消息（键 = `M-INBOX-<inbox_id>`）+ 置 consumed」；
 //     discarded 拒绝；会话 id 缺省取 inbox 行；
 //   - 列表：返回原始行（DTO 整形留门面）；排序 created_at 升序；
@@ -16,6 +17,8 @@ import (
 	"fmt"
 	"sort"
 	"time"
+
+	llmtypes "github.com/lsong98sh/chonkpilot-agent/types"
 
 	"github.com/lsong98sh/chonkpilot-agent/session/store"
 	"github.com/lsong98sh/chonkpilot-util/jsonval"
@@ -62,6 +65,11 @@ type InboxAppendCmd struct {
 }
 
 // InboxAppend 追加（幂等键命中 → 返回既有主键；pending 满 → ErrInboxFull）。
+//
+// 原子性（2026-11-16 inbox 架构整理）：幂等键扫描、pending 计数与插入在**同一写事务**内完成。
+// 此前 ForEach 与 Insert 分属两个事务，并发 append 可同时看到 pending=49 而双双写入（突破 50
+// 上限 / 幂等键竞态）；单事务把「查重 + 计上限 + 写入」串行化。主键碰撞仍按 store.ErrExists
+// 在同一事务内换键重试。
 func (c *Component) InboxAppend(cmd InboxAppendCmd) (string, error) {
 	if cmd.DialogID == "" {
 		return "", Err(CodeDialogRequired, "dialog_id required")
@@ -69,84 +77,99 @@ func (c *Component) InboxAppend(cmd InboxAppendCmd) (string, error) {
 	if cmd.SessionID == "" {
 		return "", Err(CodeInvalid, "session_id required")
 	}
+	if !llmtypes.InboxTypeDurable(llmtypes.InboxType(cmd.Type)) {
+		return "", Err(CodeInvalid, "inbox type 非法: %q（insert|next_turn）", cmd.Type)
+	}
 	sdb, release, err := c.store.ExistingDialog(cmd.DialogID)
 	if err != nil {
 		return "", c.mapOpenErr(err, cmd.DialogID)
 	}
 	defer release()
 
-	pending := 0
-	idemHit := ""
-	err = sdb.Table(inboxTable).ForEach(func(k string, rec store.Record) error {
-		if sval(rec["session_id"]) != cmd.SessionID {
+	id := ""
+	err = sdb.Update(func(tx store.Tx) error {
+		pending := 0
+		idemHit := ""
+		scanErr := tx.ForEach(inboxTable, func(k string, rec store.Record) error {
+			if sval(rec["session_id"]) != cmd.SessionID {
+				return nil
+			}
+			if cmd.IdempotencyKey != "" && sval(rec["idempotency_key"]) == cmd.IdempotencyKey {
+				idemHit = k
+				return errInboxScanHit
+			}
+			if sval(rec["status"]) == llmtypes.InboxStatusPending {
+				pending++
+			}
+			return nil
+		})
+		if scanErr != nil && !errors.Is(scanErr, errInboxScanHit) {
+			return fmt.Errorf("扫描收件箱: %w", scanErr)
+		}
+		if idemHit != "" {
+			id = idemHit
 			return nil
 		}
-		if cmd.IdempotencyKey != "" && sval(rec["idempotency_key"]) == cmd.IdempotencyKey {
-			idemHit = k
-			return errInboxScanHit
+		if pending >= inboxMaxPending {
+			return ErrInboxFull
 		}
-		if sval(rec["status"]) == "pending" {
-			pending++
+
+		rec := store.Record{
+			"session_id": cmd.SessionID,
+			"type":       cmd.Type,
+			"content":    cmd.Content,
+			"status":     llmtypes.InboxStatusPending,
+			"created_at": c.nowStr(),
 		}
-		return nil
+		if cmd.TurnID != "" {
+			rec["turn_id"] = cmd.TurnID
+		}
+		if cmd.LLM != "" {
+			rec["llm"] = cmd.LLM
+		}
+		if cmd.Think != nil {
+			rec["think"] = cmd.Think
+		}
+		if cmd.Effort != nil {
+			rec["effort"] = cmd.Effort
+		}
+		if cmd.ScenarioID != "" {
+			rec["scenario_id"] = cmd.ScenarioID
+		}
+		if cmd.IdempotencyKey != "" {
+			rec["idempotency_key"] = cmd.IdempotencyKey
+		}
+		if cmd.Source != "" {
+			rec["source"] = cmd.Source
+		}
+		// 主键 = 时间（秒+微秒）+ 4 位随机；固定时钟 / 高并发下仍有极小概率碰撞 →
+		// 命中 store.ErrExists 时在同一事务内换键重试（同一 rec，不改语义）。
+		const keyAttempts = 8
+		var lastErr error
+		for attempt := 0; attempt < keyAttempts; attempt++ {
+			key, kerr := newInboxKey(c.nowTime())
+			if kerr != nil {
+				return fmt.Errorf("生成 inbox 主键: %w", kerr)
+			}
+			if ierr := tx.Insert(inboxTable, key, rec); ierr != nil {
+				if errors.Is(ierr, store.ErrExists) {
+					lastErr = ierr
+					continue
+				}
+				return fmt.Errorf("写收件箱: %w", ierr)
+			}
+			id = key
+			return nil
+		}
+		return fmt.Errorf("写收件箱: 主键冲突（重试 %d 次仍重复）: %w", keyAttempts, lastErr)
 	})
-	if err != nil && !errors.Is(err, errInboxScanHit) {
-		return "", Err(CodeBackend, "扫描收件箱: %v", err)
-	}
-	if idemHit != "" {
-		return idemHit, nil
-	}
-	if pending >= inboxMaxPending {
+	if errors.Is(err, ErrInboxFull) {
 		return "", ErrInboxFull
 	}
-
-	rec := store.Record{
-		"session_id": cmd.SessionID,
-		"type":       cmd.Type,
-		"content":    cmd.Content,
-		"status":     "pending",
-		"created_at": c.nowStr(),
+	if err != nil {
+		return "", Err(CodeBackend, "%v", err)
 	}
-	if cmd.TurnID != "" {
-		rec["turn_id"] = cmd.TurnID
-	}
-	if cmd.LLM != "" {
-		rec["llm"] = cmd.LLM
-	}
-	if cmd.Think != nil {
-		rec["think"] = cmd.Think
-	}
-	if cmd.Effort != nil {
-		rec["effort"] = cmd.Effort
-	}
-	if cmd.ScenarioID != "" {
-		rec["scenario_id"] = cmd.ScenarioID
-	}
-	if cmd.IdempotencyKey != "" {
-		rec["idempotency_key"] = cmd.IdempotencyKey
-	}
-	if cmd.Source != "" {
-		rec["source"] = cmd.Source
-	}
-	// 主键 = 时间（秒+微秒）+ 4 位随机；固定时钟 / 高并发下仍有极小概率碰撞 →
-	// 命中 store.ErrExists 时重试生成（同一 rec，不改语义）。
-	const keyAttempts = 8
-	var lastErr error
-	for attempt := 0; attempt < keyAttempts; attempt++ {
-		key, kerr := newInboxKey(c.nowTime())
-		if kerr != nil {
-			return "", Err(CodeBackend, "生成 inbox 主键: %v", kerr)
-		}
-		if err := sdb.Table(inboxTable).Insert(key, rec); err != nil {
-			if errors.Is(err, store.ErrExists) {
-				lastErr = err
-				continue
-			}
-			return "", Err(CodeBackend, "写收件箱: %v", err)
-		}
-		return key, nil
-	}
-	return "", Err(CodeBackend, "写收件箱: 主键冲突（重试 %d 次仍重复）: %v", keyAttempts, lastErr)
+	return id, nil
 }
 
 // newInboxKey 生成 inbox 主键：I + UTC 时间戳 + 微秒 + 4 位随机（与数据面同口径）。
@@ -183,7 +206,7 @@ func (c *Component) InboxList(cmd InboxListCmd) ([]store.Record, error) {
 	defer release()
 	status := cmd.Status
 	if status == "" {
-		status = "pending"
+		status = llmtypes.InboxStatusPending
 	}
 	where := store.Record{"session_id": cmd.SessionID}
 	if status != "all" {
@@ -211,6 +234,9 @@ type InboxCommitCmd struct {
 }
 
 // InboxCommit 同事务「幂等插入消息 + 置 consumed」，返回消息主键。
+//
+// 只使用 inbox 行的 `session_id`；调用方给的 session_id / turn_id 与行不一致 → E_INVALID。
+// 仅 pending 可消费：consumed 幂等返回消息主键（不重复落库），discarded 拒绝。
 func (c *Component) InboxCommit(cmd InboxCommitCmd) (string, error) {
 	if cmd.DialogID == "" {
 		return "", Err(CodeDialogRequired, "dialog_id required")
@@ -228,7 +254,6 @@ func (c *Component) InboxCommit(cmd InboxCommitCmd) (string, error) {
 	defer release()
 	key := "M-INBOX-" + cmd.InboxID
 	now := c.nowStr()
-	sessionID := cmd.SessionID
 	err = sdb.Update(func(tx store.Tx) error {
 		var inbox store.Record
 		ok, err := tx.Get(inboxTable, cmd.InboxID, &inbox)
@@ -238,11 +263,22 @@ func (c *Component) InboxCommit(cmd InboxCommitCmd) (string, error) {
 		if !ok {
 			return ErrInboxNotFound
 		}
-		if sval(inbox["status"]) == "discarded" {
-			return ErrInboxDiscarded
+		rowSession := sval(inbox["session_id"])
+		if cmd.SessionID != "" && cmd.SessionID != rowSession {
+			return Err(CodeInvalid, "session_id 与 inbox 行不一致（行=%s 请求=%s）", rowSession, cmd.SessionID)
 		}
-		if sessionID == "" {
-			sessionID = sval(inbox["session_id"])
+		if rowTurn := sval(inbox["turn_id"]); rowTurn != "" && rowTurn != cmd.TurnID {
+			return Err(CodeInvalid, "turn_id 与 inbox 行不一致（行=%s 请求=%s）", rowTurn, cmd.TurnID)
+		}
+		switch llmtypes.InboxStatus(sval(inbox["status"])) {
+		case llmtypes.InboxStatusDiscarded:
+			return ErrInboxDiscarded
+		case llmtypes.InboxStatusConsumed:
+			return nil // 幂等：消息已在首次消费时落库
+		case llmtypes.InboxStatusPending:
+			// 继续消费
+		default:
+			return Err(CodeInvalid, "inbox status 非法: %q", sval(inbox["status"]))
 		}
 		if _, ok, err := getRow(tx, "messages", key); err != nil {
 			return err
@@ -251,7 +287,7 @@ func (c *Component) InboxCommit(cmd InboxCommitCmd) (string, error) {
 			for k, v := range cmd.Message {
 				rec[k] = v
 			}
-			rec["session_id"] = sessionID
+			rec["session_id"] = rowSession
 			rec["turn_id"] = cmd.TurnID
 			rec["inbox_id"] = cmd.InboxID
 			if _, has := rec["created_at"]; !has {
@@ -261,20 +297,22 @@ func (c *Component) InboxCommit(cmd InboxCommitCmd) (string, error) {
 				return err
 			}
 		}
-		if sval(inbox["status"]) != "consumed" {
-			inbox["status"] = "consumed"
-			inbox["updated_at"] = now
-			return tx.Put(inboxTable, cmd.InboxID, inbox)
-		}
-		return nil
+		inbox["status"] = llmtypes.InboxStatusConsumed
+		inbox["updated_at"] = now
+		return tx.Put(inboxTable, cmd.InboxID, inbox)
 	})
-	if err != nil {
+	switch {
+	case errors.Is(err, ErrInboxNotFound), errors.Is(err, ErrInboxDiscarded):
 		return "", err
+	case CodeOf(err) != "":
+		return "", err
+	case err != nil:
+		return "", Err(CodeBackend, "消费收件箱: %v", err)
 	}
 	return key, nil
 }
 
-// ── 更新（不含字段校验：门面已按白名单拒绝非法值）────────────────
+// ── 更新（状态迁移与类型仍按本组件白名单校验）──────────────────────
 
 // InboxUpdateCmd 更新 inbox 行（空字段 = 不改）。
 type InboxUpdateCmd struct {
@@ -286,7 +324,10 @@ type InboxUpdateCmd struct {
 	Content  string
 }
 
-// InboxUpdate 单事务 RMW（行不存在 → 静默放弃）。
+// InboxUpdate 单事务 RMW：行不存在 → E_TURN_NOT_FOUND（沿用现有码，不静默成功）。
+//
+// 状态迁移只允许 pending → consumed / discarded；其它迁移 → E_INVALID。
+// 非状态的字段更新（type / turn_id / content）仍允许。
 func (c *Component) InboxUpdate(cmd InboxUpdateCmd) error {
 	if cmd.DialogID == "" {
 		return Err(CodeDialogRequired, "dialog_id required")
@@ -294,17 +335,32 @@ func (c *Component) InboxUpdate(cmd InboxUpdateCmd) error {
 	if cmd.ID == "" {
 		return Err(CodeInvalid, "inbox_id required")
 	}
+	if cmd.Type != "" && !llmtypes.InboxTypeDurable(llmtypes.InboxType(cmd.Type)) {
+		return Err(CodeInvalid, "inbox type 非法: %q（insert|next_turn）", cmd.Type)
+	}
 	sdb, release, err := c.store.ExistingDialog(cmd.DialogID)
 	if err != nil {
 		return c.mapOpenErr(err, cmd.DialogID)
 	}
 	defer release()
 	now := c.nowStr()
+	found, invalid := false, false
+	invalidMsg := ""
 	if err := sdb.Table(inboxTable).UpdateIn(cmd.ID, func(cur store.Record) store.Record {
 		if len(cur) == 0 {
 			return nil
 		}
+		found = true
 		if cmd.Status != "" {
+			target := llmtypes.InboxStatus(cmd.Status)
+			if target != llmtypes.InboxStatusConsumed && target != llmtypes.InboxStatusDiscarded {
+				invalid, invalidMsg = true, fmt.Sprintf("inbox status 非法: %q（consumed|discarded）", cmd.Status)
+				return nil
+			}
+			if llmtypes.InboxStatus(sval(cur["status"])) != llmtypes.InboxStatusPending {
+				invalid, invalidMsg = true, fmt.Sprintf("inbox 状态不可迁移: %s → %s", sval(cur["status"]), cmd.Status)
+				return nil
+			}
 			cur["status"] = cmd.Status
 		}
 		if cmd.Type != "" {
@@ -320,6 +376,12 @@ func (c *Component) InboxUpdate(cmd InboxUpdateCmd) error {
 		return cur
 	}); err != nil {
 		return Err(CodeBackend, "更新收件箱: %v", err)
+	}
+	if !found {
+		return Err(CodeTurnNotFound, "inbox 行不存在: %s", cmd.ID)
+	}
+	if invalid {
+		return Err(CodeInvalid, "%s", invalidMsg)
 	}
 	return nil
 }

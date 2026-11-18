@@ -79,7 +79,7 @@ type TurnResult struct {
 	FinalText string // 完整最终文本
 	Messages  []Message
 	ToolCalls []ToolCallRecord
-	Finish    string // stop | length | error | canceled
+	Finish    string // stop | length | error | interrupted
 	Usage     Usage
 	Frames    int // 插入帧数
 }
@@ -108,7 +108,7 @@ type StepResult struct {
 	Text      string
 	Reasoning string
 	ToolCalls []ToolCall
-	Finish    string // stop | length | tool_calls | error | canceled
+	Finish    string // stop | length | tool_calls | error | interrupted
 	Usage     Usage
 	Err       error
 }

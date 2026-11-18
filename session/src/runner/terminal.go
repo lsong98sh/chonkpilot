@@ -1,6 +1,10 @@
 package runner
 
-import "strings"
+import (
+	"strings"
+
+	llmtypes "github.com/lsong98sh/chonkpilot-agent/types"
+)
 
 // TerminalAction 是轮次终态判定的动作类别（纯决策，不含任何 IO）。
 type TerminalAction string
@@ -31,10 +35,10 @@ type TerminalInput struct {
 // TerminalDecision 是终态判定结果（宿主据此发 llm-complete / 中断提示并关轮）。
 type TerminalDecision struct {
 	Action  TerminalAction
-	Status  string // complete / incomplete / error（Silent 时为空）
-	Finish  string // 透传给 llm-complete 的 finish_reason
-	Code    string // error 终态的 code
-	Message string // error 终态的固定文案（可空 = 宿主按上下文补）
+	Status  llmtypes.TurnStatus // complete / incomplete / error（Silent 时为空）
+	Finish  string              // 透传给 llm-complete 的 finish_reason
+	Code    string              // error 终态的 code
+	Message string              // error 终态的固定文案（可空 = 宿主按上下文补）
 	// Retryable / WithRetryableField：error 终态是否携带 retryable 字段及其取值。
 	// 61 口径：该字段**可选**，nil 表示不带；正常完成 / 取消不带。
 	Retryable          bool
@@ -59,12 +63,12 @@ func DecideTerminal(in TerminalInput) TerminalDecision {
 		}
 		if in.MaxSteps {
 			return TerminalDecision{
-				Action: TerminalError, Status: "error", Code: "TOOL_LOOP_LIMIT",
+				Action: TerminalError, Status: llmtypes.TurnStatusError, Code: "TOOL_LOOP_LIMIT",
 				Message: "工具调用次数超限", WithRetryableField: true, Retryable: false,
 			}
 		}
 		return TerminalDecision{
-			Action: TerminalError, Status: "error", Code: "LLM_REQUEST_FAILED",
+			Action: TerminalError, Status: llmtypes.TurnStatusError, Code: "LLM_REQUEST_FAILED",
 			WithRetryableField: true, Retryable: in.Retryable,
 		}
 	}
@@ -81,15 +85,15 @@ func DecideTerminal(in TerminalInput) TerminalDecision {
 	// 空回复（stop 但无内容）：不落库，直接 error 终态（提示 + 手动继续，不静默续写）。
 	if strings.TrimSpace(in.Text) == "" && finish != "length" {
 		return TerminalDecision{
-			Action: TerminalError, Status: "error", Code: "EMPTY_REPLY",
+			Action: TerminalError, Status: llmtypes.TurnStatusError, Code: "EMPTY_REPLY",
 			Message: "LLM 返回空回复", WithRetryableField: true, Retryable: false,
 		}
 	}
 	if finish == "length" {
 		return TerminalDecision{
-			Action: TerminalIncomplete, Status: "incomplete", Finish: finish,
+			Action: TerminalIncomplete, Status: llmtypes.TurnStatusIncomplete, Finish: finish,
 			NotifyInterrupted: !in.AutoContinue && in.Text != "",
 		}
 	}
-	return TerminalDecision{Action: TerminalComplete, Status: "complete", Finish: finish}
+	return TerminalDecision{Action: TerminalComplete, Status: llmtypes.TurnStatusComplete, Finish: finish}
 }

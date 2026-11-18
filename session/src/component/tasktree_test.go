@@ -73,7 +73,7 @@ func TestTasktreeUpsertAndList(t *testing.T) {
 	// 合并写：二次 upsert 未携带 exec_json/state → 保留旧值；携带 closed=true → 置位。
 	if err := c.TasktreeUpsert(TasktreeUpsertCmd{
 		DialogID: dialogID, ID: "root",
-		Rec: store.Record{"node_id": "root", "top_session": "top", "status": "running", "exec_json": `{"a":1}`, "state": "awaiting"},
+		Rec: store.Record{"node_id": "root", "top_session": "top", "status": "running", "exec_json": `{"a":1}`, "state": "detached"},
 	}); err != nil {
 		t.Fatalf("upsert merge: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestTasktreeUpsertAndList(t *testing.T) {
 		t.Fatalf("upsert 2: %v", err)
 	}
 	rec, _ := tasktreeRow(t, st, dialogID, "tasktree", "root")
-	if sval(rec["exec_json"]) != `{"a":1}` || sval(rec["state"]) != "awaiting" {
+	if sval(rec["exec_json"]) != `{"a":1}` || sval(rec["state"]) != "detached" {
 		t.Fatalf("未携带列应保留旧值：%v", rec)
 	}
 	if err := c.TasktreeUpsert(TasktreeUpsertCmd{

@@ -150,7 +150,7 @@ func (k *keyPool) removeIdleLocked(s *connSlot) {
 
 // acquireInstance 取得该键上的一个实例（占用）：空闲实例 → 直接复用；未达上限 → spawn；
 // 已达上限 → 入**该键**的等待队列（排队超时 → pool_timeout；键关闭 / ctx 取消 → 立即返回）。
-func (p *proxyProvider) acquireInstance(ctx context.Context, wd, inst string) (*connSlot, *keyPool, error) {
+func (p *proxyProvider) acquireInstance(ctx context.Context, wd string) (*connSlot, *keyPool, error) {
 	k := p.keyPool(wd)
 	var expired <-chan time.Time
 	if p.queueTimeout > 0 {
@@ -183,7 +183,7 @@ func (p *proxyProvider) acquireInstance(ctx context.Context, wd, inst string) (*
 		if k.activeLocked() < k.max {
 			k.building++
 			k.mu.Unlock()
-			s, err := p.spawnInstance(ctx, k, wd, inst)
+			s, err := p.spawnInstance(ctx, k, wd)
 			if err != nil {
 				return nil, k, err
 			}
@@ -236,8 +236,8 @@ func (p *proxyProvider) abandonWaiter(k *keyPool, w *poolWaiter) {
 }
 
 // spawnInstance 新建一个实例（建连在键锁外进行），并计入该键的活跃数。
-func (p *proxyProvider) spawnInstance(ctx context.Context, k *keyPool, wd, inst string) (*connSlot, error) {
-	s, err := buildSlot(p.entry, p.sandboxOn, wd, inst, p.logf, p.clientHooks)
+func (p *proxyProvider) spawnInstance(ctx context.Context, k *keyPool, wd string) (*connSlot, error) {
+	s, err := buildSlot(p.entry, p.sandboxOn, wd, p.logf, p.clientHooks)
 	if err == nil {
 		err = s.connect(ctx, p.endpoint)
 	}
@@ -400,8 +400,8 @@ func (p *proxyProvider) closeKey(k *keyPool, reason string) {
 // → **立即移出**该键并记日志（不重试；下一次调用重新 spawn）。
 func (p *proxyProvider) watchInstance(k *keyPool, s *connSlot) {
 	handle := func(what string, err error) {
-		if s.destroyed.Load() || s.closing.Load() || p.closing.Load() {
-			return // 主动关闭路径，静默
+		if s.destroyed.Load() || s.closing.Load() || p.closing.Load() || p.closed() {
+			return // 主动关闭路径（Close/Stop）/ 重建窗口，静默
 		}
 		p.warn("[gateway] %s: instance for work_dir %q ended (%s: %v), removed from pool", p.name, k.workdir, what, err)
 		p.cascadeSlot(s, "") // 同实例在飞调用收口（slot_killed）

@@ -19,6 +19,9 @@ import (
 
 const turnEventTable = "turn_events"
 
+// errTurnEventTypeMismatch 是「同 seq 已存在但 type 不一致」的内部哨兵。
+var errTurnEventTypeMismatch = errors.New("turn event: type mismatch")
+
 // turnEventKey 生成事件主键（turn 内按 seq 字典序 = 数值序）。
 func turnEventKey(turnID string, seq uint64) string {
 	return fmt.Sprintf("%s/%012d", turnID, seq)
@@ -55,16 +58,6 @@ func (c *Component) TurnEventAppend(cmd TurnEventAppendCmd) error {
 	defer release()
 
 	key := turnEventKey(cmd.TurnID, cmd.Seq)
-	var existing store.Record
-	if ok, err := cat.Table(turnEventTable).Get(key, &existing); err != nil {
-		return Err(CodeBackend, "读事件: %v", err)
-	} else if ok {
-		if got := sval(existing["type"]); got != cmd.Type {
-			return Err(CodeInvalid, "seq %d already used by %q (want %q)", cmd.Seq, got, cmd.Type)
-		}
-		return nil // 幂等
-	}
-
 	at := cmd.At
 	if at == "" {
 		at = c.nowTime().Format(time.RFC3339Nano)
@@ -79,7 +72,26 @@ func (c *Component) TurnEventAppend(cmd TurnEventAppendCmd) error {
 	if len(cmd.Payload) > 0 {
 		rec["payload"] = cmd.Payload
 	}
-	if err := cat.Table(turnEventTable).Insert(key, rec); err != nil {
+	conflict := ""
+	// 「存在则幂等比较 / 不存在则插入」在同一写事务内：并发 append 不会互相顶成 E_BACKEND。
+	if err := cat.Update(func(tx store.Tx) error {
+		var existing store.Record
+		ok, err := tx.Get(turnEventTable, key, &existing)
+		if err != nil {
+			return err
+		}
+		if ok {
+			if got := sval(existing["type"]); got != cmd.Type {
+				conflict = got
+				return errTurnEventTypeMismatch
+			}
+			return nil // 幂等
+		}
+		return tx.Insert(turnEventTable, key, rec)
+	}); err != nil {
+		if errors.Is(err, errTurnEventTypeMismatch) {
+			return Err(CodeInvalid, "seq %d already used by %q (want %q)", cmd.Seq, conflict, cmd.Type)
+		}
 		return Err(CodeBackend, "写事件: %v", err)
 	}
 	return nil
@@ -91,6 +103,9 @@ type TurnEventCleanupCmd struct {
 }
 
 // TurnEventCleanup 单事务批删；返回删除条数（要么全删、要么一条不删）。
+//
+// ForEach + Delete 在同一 Update 内完成（扫描与删除之间不会被并发 append 插入）。
+// ErrNotFound 不计数（行已被并发清理）。
 func (c *Component) TurnEventCleanup(cmd TurnEventCleanupCmd) (int, error) {
 	if len(cmd.OldTurnIDs) == 0 {
 		return 0, nil
@@ -100,19 +115,22 @@ func (c *Component) TurnEventCleanup(cmd TurnEventCleanupCmd) (int, error) {
 		return 0, Err(CodeBackend, "打开目录库: %v", err)
 	}
 	defer release()
-	var keys []string
-	if err := cat.Table(turnEventTable).ForEach(func(k string, rec store.Record) error {
-		if cmd.OldTurnIDs[sval(rec["turn_id"])] {
-			keys = append(keys, k)
-		}
-		return nil
-	}); err != nil {
-		return 0, Err(CodeBackend, "扫描事件: %v", err)
-	}
 	deleted := 0
 	if err := cat.Update(func(tx store.Tx) error {
+		var keys []string
+		if err := tx.ForEach(turnEventTable, func(k string, rec store.Record) error {
+			if cmd.OldTurnIDs[sval(rec["turn_id"])] {
+				keys = append(keys, k)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 		for _, k := range keys {
-			if err := tx.Delete(turnEventTable, k); err != nil && !errors.Is(err, store.ErrNotFound) {
+			if err := tx.Delete(turnEventTable, k); err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					continue
+				}
 				return err
 			}
 			deleted++

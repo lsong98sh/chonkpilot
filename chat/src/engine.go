@@ -9,7 +9,7 @@
 //
 // 本阶段（M6f-1 / M6f-2 / M6f-3）：step/工具循环 + 事件发射 + 事件日志 + 影子记录 +
 // 生命周期钩子 + 插话帧栈（`Inbox` 的 `insert` 项 → LIFO 插入帧 + 一次性续接说明）+
-// 异步工具回执续轮（`Inbox` 的 `tool_result` 项 → 轮内等待 / 超时失败占位 / 期间可插话）+
+// 异步工具回执续轮（`Inbox` 的 `tool_result` 项 → 轮内等待（无超时，取消是唯一出口）/ 期间可插话）+
 // 自动续写编排（`finish_reason=length` / 已产生文本后断流 → `session_interrupted` +
 // 宽限期无用户输入则同一 turn 内追加「继续」）；子会话/群聊注入仍待迁入。
 package chat
@@ -23,9 +23,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	llmtypes "github.com/lsong98sh/chonkpilot-agent/types"
 )
 
-// ErrMaxSteps 表示 turn 超过最大 step 数（防死循环；收敛为 failed）。
+// ErrMaxSteps 表示 turn 超过最大 step 数（防死循环；收敛为 error）。
 var ErrMaxSteps = errors.New("chat: max steps exceeded")
 
 const defaultMaxSteps = 32
@@ -53,18 +55,12 @@ type RuntimeConfig struct {
 	// 重试判定与退避归 router；引擎只把 OnRetry 折成 EventLLMRetry（可见重试）。
 	RetryCount  *int
 	RetryBudget time.Duration
-	// PendingWait 是异步工具回执的轮内等待上限：0 = 旧行为（Pending 立即返回）；
-	// >0 = 在轮内等待 Inbox 的 tool_result（超时 → 失败占位结果续轮，不终结整轮）。
-	PendingWait time.Duration
 	// PendingPlaceholder 是「等待回执期间」该 tool_call 在上下文里的占位 tool 消息内容
 	// （生产同形：assistant.tool_calls 之后必须紧跟 tool 行，插话帧的请求才合法）。
-	// 空 = 不插占位（旧行为：消息列表在回执到达后直接追加一条 tool）。
+	// 空 = 不插占位（消息列表在回执到达后直接追加一条 tool）。
 	PendingPlaceholder string
-	// PollInterval 仅为兼容保留：引擎的轮内等待已改为事件驱动（InboxWaiter.Wait），
-	// 主路径不再读取本字段，也不存在任何按间隔重试。
-	PollInterval time.Duration
 	// AutoContinue 是 RETRY-2 语义级续写开关：false（零值）= 关闭（旧行为）——
-	// 断流 → failed、length → completed，且不发 session_interrupted。
+	// 断流 → error、length → complete，且不发 session_interrupted。
 	AutoContinue bool
 	// AutoContinueDelay 是中断后的宽限期（<=0 → 600s）：期间无用户输入才自动续写。
 	AutoContinueDelay time.Duration
@@ -87,7 +83,6 @@ type Deps struct {
 	Logger    *slog.Logger
 	Lifecycle Lifecycle
 	Config    RuntimeConfig
-	Shadow    *Recorder // 非 nil = 影子记录 StepRequest（只记录，不接管）
 	// Inbox 是 turn 中途输入端口；nil = 无中途输入（行为与 M6e 及之前逐字节一致）。
 	Inbox Inbox
 }
@@ -132,7 +127,7 @@ type Runtime struct {
 	// 由父帧下一次请求临时携带（不落库、不进 messages / 快照）。
 	resumeNotes map[string]string
 	// heldResults 是轮内等待期间收到的、CallID 不匹配当前等待项的回执（同一 step 多路异步时
-	// 后发先至）——留到下一次等待循环，避免被丢弃后该调用只能走超时占位。
+	// 后发先至）——留到下一次等待循环，避免被丢弃后该调用只能一直等到自己的回执。
 	heldResults []ToolResult
 	// heldInserts 是嵌套帧（skipInbox）等待自身回执期间取到的插话——按序暂存，交回外层循环
 	// 建帧消费（嵌套帧不在自身等待里消费插话，也不丢弃）。
@@ -204,7 +199,7 @@ func mergeDeps(d, base Deps) Deps {
 }
 
 // RunTurnParamsWith 是**单例 Engine + 每轮端口**入口（TURNRUN-1 批次 6）：
-// 端口（Context/Store/Sink/Tools/Catalog/LLM/Inbox/Shadow）可逐轮不同，Engine 自身无轮内状态。
+// 端口（Context/Store/Sink/Tools/Catalog/LLM/Inbox）可逐轮不同，Engine 自身无轮内状态。
 func (e *Engine) RunTurnParamsWith(ctx context.Context, p TurnParams, deps Deps) (TurnResult, error) {
 	return e.runTurnWith(ctx, p, withDepsDefaults(mergeDeps(deps, e.deps)))
 }
@@ -223,16 +218,16 @@ func (e *Engine) setLast(st TurnState) {
 	e.mu.Unlock()
 }
 
-// NewForTurn 是过渡构造函数：等价于 New(deps) + 设定过渡入口的轮次身份。
-// 新代码请直接用 New + RunTurnParams（每轮显式传身份，可并发）。
+// NewForTurn 是单例便捷构造函数：等价于 New(deps) + 设定过渡入口的轮次身份。
+// 仅测试 / 单例场景使用；生产请用 New + RunTurnParamsWith（每轮显式传身份，可并发）。
 func NewForTurn(deps Deps, instanceID, sessionID string) *Engine {
 	e := New(deps)
 	e.p = TurnParams{InstanceID: instanceID, SessionID: sessionID}
 	return e
 }
 
-// RunTurn 跑一轮会话 turn（过渡入口：沿用 NewForTurn 设定的身份，仅覆盖 turnID）。
-// 并发场景请用 RunTurnParams（本入口的 Engine 级身份不可并发复用）。
+// RunTurn 跑一轮会话 turn（单例便捷入口：沿用 NewForTurn 设定的身份，仅覆盖 turnID）。
+// 仅测试 / 单例场景使用；生产请用 RunTurnParamsWith（本入口的 Engine 级身份不可并发复用）。
 func (e *Engine) RunTurn(ctx context.Context, turnID string) (TurnResult, error) {
 	p := e.p
 	p.TurnID = turnID
@@ -363,14 +358,14 @@ func (rt *Runtime) run(ctx context.Context, o runOpts) (TurnResult, error) {
 	// 1) 生命周期：BeforeTurn（插入帧规则由 Lifecycle 保证；本处恒主帧）。
 	act, err := rt.deps.Lifecycle.BeforeTurn(ctx, frame, info)
 	if err != nil {
-		rt.recordQuiet(ctx, o, TurnEventEnd, TurnEndPayload{Status: TurnStatusFailed})
-		rt.emitComplete(ctx, o, TurnStatusFailed, "")
+		rt.recordQuiet(ctx, o, TurnEventEnd, TurnEndPayload{Status: TurnStatusError})
+		rt.emitComplete(ctx, o, TurnStatusError, "")
 		return rt.result(o, "", o.messages, nil, Usage{}, "error"), err
 	}
 	if act == ActionDrop {
-		rt.recordQuiet(ctx, o, TurnEventEnd, TurnEndPayload{Status: TurnStatusCanceled})
-		rt.emitComplete(ctx, o, TurnStatusCanceled, "")
-		return rt.result(o, "", o.messages, nil, Usage{}, "canceled"), nil
+		rt.recordQuiet(ctx, o, TurnEventEnd, TurnEndPayload{Status: TurnStatusInterrupted})
+		rt.emitComplete(ctx, o, TurnStatusInterrupted, "")
+		return rt.result(o, "", o.messages, nil, Usage{}, "interrupted"), nil
 	}
 
 	// 2) turn_start 入日志（状态机起点）。
@@ -388,8 +383,8 @@ func (rt *Runtime) run(ctx context.Context, o runOpts) (TurnResult, error) {
 	}
 
 	// 主帧用尽全局 step 额度：显式失败（不静默）。
-	rt.recordQuiet(ctx, o, TurnEventEnd, TurnEndPayload{Status: TurnStatusFailed})
-	rt.emitComplete(ctx, o, TurnStatusFailed, fr.final.String())
+	rt.recordQuiet(ctx, o, TurnEventEnd, TurnEndPayload{Status: TurnStatusError})
+	rt.emitComplete(ctx, o, TurnStatusError, fr.final.String())
 	return rt.result(o, fr.final.String(), fr.messages, fr.records, fr.usage, "error"), ErrMaxSteps
 }
 
@@ -441,7 +436,7 @@ func (rt *Runtime) runFrame(ctx context.Context, o runOpts, depth int, frameID s
 			return TurnResult{}, false, err
 		}
 		if act == ActionDrop {
-			res, ferr := rt.finish(ctx, o, TurnStatusCanceled, "canceled", fr.final.String(), fr.messages, fr.records, fr.usage)
+			res, ferr := rt.finish(ctx, o, TurnStatusInterrupted, "interrupted", fr.final.String(), fr.messages, fr.records, fr.usage)
 			return res, true, ferr
 		}
 
@@ -454,9 +449,6 @@ func (rt *Runtime) runFrame(ctx context.Context, o runOpts, depth int, frameID s
 		req := StepRequest{
 			InstanceID: rt.p.InstanceID, SessionID: rt.p.SessionID, TurnID: o.turnID,
 			Messages: stepMsgs, Tools: o.tools,
-		}
-		if rt.deps.Shadow != nil {
-			rt.deps.Shadow.RecordStep(req)
 		}
 		cfg := rt.deps.Config
 		ch, err := rt.deps.LLM.Step(ctx, req, StepOptions{
@@ -473,11 +465,31 @@ func (rt *Runtime) runFrame(ctx context.Context, o runOpts, depth int, frameID s
 			},
 		})
 		if err != nil {
+			// 取消语义统一：Step 因 ctx 取消而失败同样按中断收口（不走 failed）。
+			if ctx.Err() != nil {
+				res, ferr := rt.finish(context.WithoutCancel(ctx), o, TurnStatusInterrupted, "interrupted",
+					fr.final.String(), fr.messages, fr.records, fr.usage)
+				return res, true, ferr
+			}
 			return TurnResult{}, false, fmt.Errorf("chat: llm step: %w", err)
 		}
-		text, reasoning, calls, done := consumeStep(ch, func(delta string) {
+		text, reasoning, calls, done := consumeStep(ctx, ch, func(delta string) {
 			rt.emit(ctx, o, Event{Type: EventLLMDelta, Text: delta})
 		})
+		fr.usage.PromptTokens += done.Usage.PromptTokens
+		fr.usage.CompletionTokens += done.Usage.CompletionTokens
+		fr.usage.TotalTokens += done.Usage.TotalTokens
+		fr.final.WriteString(text)
+
+		// 取消语义统一：consumeStep 后 ctx 已取消 = 用户中断（唯一外部出口）。
+		// 不进入 failed、不走 AutoContinue、不发 session_interrupted；直接用未取消的 ctx
+		// 以 interrupted 收口，保证终态事件可落库。
+		if ctx.Err() != nil {
+			res, ferr := rt.finish(context.WithoutCancel(ctx), o, TurnStatusInterrupted, "interrupted",
+				fr.final.String(), fr.messages, fr.records, fr.usage)
+			return res, true, ferr
+		}
+
 		// RETRY-2 语义级中断判定（M6f-3）：
 		//   - 已产生文本后断流（`done.Err`）→ 已连接后中断（不进入 failed）；
 		//   - `finish_reason=length` → 输出被截断（同样视为中断）；
@@ -491,10 +503,6 @@ func (rt *Runtime) runFrame(ctx context.Context, o runOpts, depth int, frameID s
 		} else if done.Finish == "length" {
 			interrupted = true
 		}
-		fr.usage.PromptTokens += done.Usage.PromptTokens
-		fr.usage.CompletionTokens += done.Usage.CompletionTokens
-		fr.usage.TotalTokens += done.Usage.TotalTokens
-		fr.final.WriteString(text)
 
 		assistant := Message{Role: "assistant", Content: text, Reasoning: reasoning, ToolCalls: calls}
 		if text != "" || len(calls) > 0 {
@@ -520,7 +528,9 @@ func (rt *Runtime) runFrame(ctx context.Context, o runOpts, depth int, frameID s
 
 		// 5b) 语义级中断（M6f-3）：部分文本已按上面路径落库；AutoContinue 开启 →
 		//     `session_interrupted` + 宽限期等待（期间用户输入即取消）→ 到期追加「继续」后续 step；
-		//     关闭 / 次数用尽 → 按既有语义收口（length → completed，断流 → failed）。
+		//     关闭 / 次数用尽 → 按既有语义收口（length → incomplete，断流 → error）。
+		//     与宿主 session/runner.DecideTerminal 对齐：length 的持久化终态是 incomplete，
+		//     内存状态必须同词表，避免 chat 与落库状态不一致。
 		if interrupted {
 			if rt.deps.Config.AutoContinue {
 				// 中断事件字段（对齐宿主 `session-interrupted`）：code = 截断 / 断流；
@@ -549,14 +559,14 @@ func (rt *Runtime) runFrame(ctx context.Context, o runOpts, depth int, frameID s
 				return TurnResult{}, false, fmt.Errorf("chat: llm step: %w", done.Err)
 			}
 			if depth == 0 {
-				res, ferr := rt.finish(ctx, o, TurnStatusCompleted, finishOf(done.Finish), fr.final.String(), fr.messages, fr.records, fr.usage)
+				res, ferr := rt.finish(ctx, o, turnStatusForFinish(done.Finish), finishOf(done.Finish), fr.final.String(), fr.messages, fr.records, fr.usage)
 				return res, true, ferr
 			}
 			break
 		}
-		// 6) 工具循环：同步 → 直接回填；Pending（异步）→ 按 `PendingWait` 决定「旧行为挂起」或
-		//    「轮内等待回执」。一次只等一个 Pending（其余调用在本循环内按既有顺序继续处理；
-		//    生产侧多路并发在飞 + 统一闸门的语义留生产切换时对齐）。
+		// 6) 工具循环：同步 → 直接回填；Pending（异步）→ 有 Inbox 则「轮内无限等待回执」
+		//    （唯一出口是 ctx 取消），无 Inbox 则旧行为挂起。一次只等一个 Pending（其余调用
+		//    在本循环内按既有顺序继续处理；生产侧多路并发在飞 + 统一闸门的语义留生产切换时对齐）。
 		for _, call := range calls {
 			act, err := rt.deps.Lifecycle.BeforeTool(ctx, frame, &call)
 			if err != nil {
@@ -564,6 +574,7 @@ func (rt *Runtime) runFrame(ctx context.Context, o runOpts, depth int, frameID s
 			}
 			var res ToolResult
 			placeholder := -1
+			var perr error
 			switch {
 			case act == ActionDrop:
 				res = ToolResult{CallID: call.ID, Content: "[skipped by extension hook]", IsError: true}
@@ -577,11 +588,17 @@ func (rt *Runtime) runFrame(ctx context.Context, o runOpts, depth int, frameID s
 				switch {
 				case derr != nil:
 					res = ToolResult{CallID: call.ID, Content: derr.Error(), IsError: true}
-				case outcome.Pending && rt.canAwaitPending():
+				case outcome.Pending && o.persist && rt.canAwaitPending():
 					// M6f-2：轮内等待宿主回填（不重复 Dispatch）；期间可处理插话。
+					// 非持久轮次（o.persist=false）没有可恢复的 Inbox / 回执落库 → 保持
+					// 旧 pending 返回，避免无超时后在这里永久阻塞。
 					// 等待期间该调用先以占位 tool 消息进入上下文（生产同形：否则插入帧的
 					// assistant.tool_calls 后没有 tool 行，请求是非法协议序列）。
-					placeholder = rt.appendPendingPlaceholder(fr, call)
+					placeholder, perr = rt.appendPendingPlaceholder(ctx, o, fr, call)
+					if perr != nil {
+						// 与其它 SaveMessage 失败同口径：本轮直接 error 收口（不静默丢占位）。
+						return TurnResult{}, false, perr
+					}
 					out, werr := rt.awaitPendingResult(ctx, o, depth, fr, call)
 					if werr != nil {
 						return TurnResult{}, false, werr
@@ -591,7 +608,7 @@ func (rt *Runtime) runFrame(ctx context.Context, o runOpts, depth int, frameID s
 					}
 					res = out.Result
 				case outcome.Pending:
-					// 旧行为（PendingWait<=0 / 无 Inbox）：本轮到此挂起，宿主回填后重建实例继续。
+					// 旧行为（无 Inbox）：本轮到此挂起，宿主回填后重建实例继续。
 					pending := rt.result(o, fr.final.String(), fr.messages, fr.records, fr.usage, "pending")
 					pending.Frames = len(rt.state.Frames)
 					return pending, true, nil
@@ -620,7 +637,7 @@ func (rt *Runtime) runFrame(ctx context.Context, o runOpts, depth int, frameID s
 
 		if len(calls) == 0 {
 			if depth == 0 {
-				res, ferr := rt.finish(ctx, o, TurnStatusCompleted, finishOf(done.Finish), fr.final.String(), fr.messages, fr.records, fr.usage)
+				res, ferr := rt.finish(ctx, o, turnStatusForFinish(done.Finish), finishOf(done.Finish), fr.final.String(), fr.messages, fr.records, fr.usage)
 				return res, true, ferr
 			}
 			break
@@ -639,7 +656,7 @@ func (rt *Runtime) runFrame(ctx context.Context, o runOpts, depth int, frameID s
 
 // deliverToolResult 按同步结果路径回填一次工具结果：tool 消息落库 → 进 messages / records →
 // 发 tool_result 事件 → AfterTool 钩子 → 记 tool_result 事件日志。
-// 同步结果、轮内等待到的异步回执、超时失败占位共用此路径（事件顺序一致）。
+// 同步结果与轮内等待到的异步回执共用此路径（事件顺序一致）。
 // placeholder >= 0 表示 fr.messages[placeholder] 是该调用等待期间插入的占位 tool 消息 →
 // 就地回填（不追加第二条），否则追加一条新的 tool 消息。
 func (rt *Runtime) deliverToolResult(ctx context.Context, o runOpts, frame *ExecContext, fr *frameRun, call ToolCall, res ToolResult, placeholder int) error {
@@ -668,19 +685,31 @@ func (rt *Runtime) deliverToolResult(ctx context.Context, o runOpts, frame *Exec
 
 // appendPendingPlaceholder 在轮内等待异步回执之前，为该调用插入一条占位 tool 消息
 // （Content = RuntimeConfig.PendingPlaceholder；空 → 不插，返回 -1 保持旧行为）。
-func (rt *Runtime) appendPendingPlaceholder(fr *frameRun, call ToolCall) int {
+//
+// 持久化契约：本轮 persist 时先经 TurnStore.SavePendingTool 落库占位再进内存；
+// 落库失败返回 error（本轮 error 收口，不静默丢）。
+//
+// 说明：生产宿主在 dispatchToolCall 已落 running 行，因此宿主侧 SavePendingTool 是幂等
+// no-op；本方法保证独立使用 chat（无宿主 running 行）时 assistant.tool_calls 之后也有
+// 对应 tool 占位行。
+func (rt *Runtime) appendPendingPlaceholder(ctx context.Context, o runOpts, fr *frameRun, call ToolCall) (int, error) {
 	text := rt.deps.Config.PendingPlaceholder
 	if text == "" {
-		return -1
+		return -1, nil
+	}
+	if o.persist {
+		if err := rt.deps.Store.SavePendingTool(ctx, call, text); err != nil {
+			return -1, fmt.Errorf("chat: save pending tool message: %w", err)
+		}
 	}
 	fr.messages = append(fr.messages, Message{Role: "tool", ToolCallID: call.ID, Content: text})
-	return len(fr.messages) - 1
+	return len(fr.messages) - 1, nil
 }
 
-// canAwaitPending 报告是否在轮内等待异步回执（M6f-2）：
-// `PendingWait <= 0` 或无 Inbox → 旧行为（Pending 立即返回）。
+// canAwaitPending 报告是否在轮内等待异步回执（M6f-2）：有 Inbox 就等待（无超时）；
+// 无 Inbox → 旧行为（Pending 立即返回）。
 func (rt *Runtime) canAwaitPending() bool {
-	return rt.deps.Config.PendingWait > 0 && rt.deps.Inbox != nil
+	return rt.deps.Inbox != nil
 }
 
 // awaitAutoContinue 在自动续写宽限期内等待（RETRY-2 / M6f-3）：
@@ -688,9 +717,9 @@ func (rt *Runtime) canAwaitPending() bool {
 //     `insert` 先走 M6f-1 插话路径（CommitInbox + 插入帧），`tool_result` 因本步已结束、
 //     无待回填调用而无法按 M6f-2 回填（不重复 Dispatch），仅留痕；
 //   - 宽限期到期且无输入 → 追加一条 user 续写消息（落库 + 内存 + `continue` 事件日志）；
-//   - ctx 取消 → 整轮 canceled（用未取消的 ctx 收尾，保证终态可落库）。
+//   - ctx 取消 → 整轮 interrupted（用未取消的 ctx 收尾，保证终态可落库）。
 //
-// 等待 = 单个宽限期 timer + `InboxWaiter.Wait`（事件驱动）；不再按 PollInterval 轮询。
+// 等待 = 单个宽限期 timer + `Inbox.Wait`（事件驱动）。
 //
 // 返回 terminal=true 表示整轮已终结（res 有效）；否则调用方回到本帧循环跑下一次 step。
 func (rt *Runtime) awaitAutoContinue(ctx context.Context, o runOpts, depth int, fr *frameRun) (TurnResult, bool, error) {
@@ -749,7 +778,7 @@ func (rt *Runtime) awaitAutoContinue(ctx context.Context, o runOpts, depth int, 
 			return TurnResult{}, false, nil
 		}
 		if !ok {
-			res, err := rt.finish(context.WithoutCancel(ctx), o, TurnStatusCanceled, "canceled",
+			res, err := rt.finish(context.WithoutCancel(ctx), o, TurnStatusInterrupted, "interrupted",
 				fr.final.String(), fr.messages, fr.records, fr.usage)
 			return res, true, err
 		}
@@ -803,31 +832,20 @@ type pendingOutcome struct {
 //     不匹配 → 暂存（heldResults）并继续等（同一 step 的另一个异步调用随后取用）；
 //     无载荷 → 忽略并继续等；
 //   - `insert` → 走 M6f-1 插话路径（CommitInbox + 插入帧），跑完后**继续等**原回执；
-//   - 超时 → 失败占位结果（不终结整轮）；
-//   - ctx 取消 → 整轮 canceled。
+//   - ctx 取消 → 整轮 interrupted。
 //
-// 等待 = 单个 PendingWait timer + `InboxWaiter.Wait`（事件驱动）；不再按 PollInterval 轮询。
+// **chat 层不存在等待回执超时**：等待到回执到达或 ctx 取消为止；工具强制取消只由宿主的
+// 执行硬上限（gateway `_meta.timeout` / 界面 hard_timeout）负责。
+// 等待 = 非阻塞 `pollForResult` + `Inbox.Wait`（事件驱动，无轮询间隔）。
 // 等待期间**不重复 Dispatch** 同一调用（Dispatch 已在工具循环内完成一次）。
 func (rt *Runtime) awaitPendingResult(ctx context.Context, o runOpts, depth int, fr *frameRun, call ToolCall) (pendingOutcome, error) {
 	// 同一 step 的多个异步调用按顺序等待：后发先至的回执已在上一次等待里暂存 → 直接取用。
 	if res, ok := rt.takeHeldResult(call.ID); ok {
 		return pendingOutcome{Result: res}, nil
 	}
-	wait := rt.deps.Config.PendingWait
-	timeout := rt.deps.Clock.After(wait)
-
-	timeoutOutcome := func() pendingOutcome {
-		rt.deps.Logger.Warn("chat: tool result timeout; resume with failed placeholder",
-			slog.String("turn_id", o.turnID), slog.String("call_id", call.ID), slog.Duration("wait", wait))
-		return pendingOutcome{Result: ToolResult{
-			CallID:  call.ID,
-			Content: "错误: 工具执行超时（等待回执 " + wait.String() + "）",
-			IsError: true,
-		}}
-	}
-	canceled := func() (pendingOutcome, error) {
-		// 取消语义：整轮收敛到 canceled（用未取消的 ctx 收尾，保证终态可落库）。
-		res, err := rt.finish(context.WithoutCancel(ctx), o, TurnStatusCanceled, "canceled",
+	interrupted := func() (pendingOutcome, error) {
+		// 取消语义：整轮收敛到 interrupted（用未取消的 ctx 收尾，保证终态可落库）。
+		res, err := rt.finish(context.WithoutCancel(ctx), o, TurnStatusInterrupted, "interrupted",
 			fr.final.String(), fr.messages, fr.records, fr.usage)
 		return pendingOutcome{Terminal: true, Res: res}, err
 	}
@@ -844,30 +862,20 @@ func (rt *Runtime) awaitPendingResult(ctx context.Context, o runOpts, depth int,
 			continue
 		}
 
-		// 超时优先于阻塞等待（与既有语义一致：不随机选择）。
-		select {
-		case <-timeout:
-			return timeoutOutcome(), nil
-		default:
-		}
-
-		var item InboxItem
-		var ok, timedOut bool
-		if rt.canReadInbox(o) {
-			item, ok, timedOut = rt.waitInboxItem(ctx, o.turnID, timeout)
-		} else {
-			// 非持久轮次 / 无 Inbox：本帧不取中途输入，只等超时 / 取消。
-			select {
-			case <-timeout:
-				timedOut = true
-			case <-ctx.Done():
+		item, ok, err := rt.deps.Inbox.Wait(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return interrupted()
 			}
-		}
-		if timedOut {
-			return timeoutOutcome(), nil
+			// Wait 失败（非取消）→ 本轮显式失败（不忙循环）。
+			return pendingOutcome{}, fmt.Errorf("chat: wait tool result: %w", err)
 		}
 		if !ok {
-			return canceled()
+			if ctx.Err() != nil {
+				return interrupted()
+			}
+			// 无法继续等待（ok=false, err=nil）→ 本轮显式失败，不忙循环。
+			return pendingOutcome{}, errors.New("chat: inbox wait stopped without input")
 		}
 		// 嵌套帧（skipInbox）等待自身回执期间取到的插话 → 暂存交回外层消费，继续等本帧回执。
 		if o.skipInbox && item.Type == InboxTypeInsert {
@@ -934,7 +942,7 @@ func (rt *Runtime) canReadTurnInput(o runOpts) bool {
 	return !o.skipInbox && rt.canReadInbox(o)
 }
 
-// inboxWaitResult 是 Wait 的一次返回值（缓冲 channel 转发，避免超时后 goroutine 泄漏）。
+// inboxWaitResult 是 Wait 的一次返回值（缓冲 channel 转发，避免取消后 goroutine 泄漏）。
 type inboxWaitResult struct {
 	item InboxItem
 	ok   bool
@@ -942,36 +950,48 @@ type inboxWaitResult struct {
 }
 
 // waitInboxItem 阻塞等待一条中途输入（事件驱动）：
-//   - timer 到点 → timedOut=true；
-//   - ctx 结束 → ok=false（调用方按取消收尾）；
+//   - timer 到点 → timedOut=true；但若 Wait 同时已出队一条输入，则按输入返回（不丢项）；
+//   - ctx 结束 → ok=false（调用方按取消收尾）；同上，已出队输入优先返回；
 //   - 输入到达 → (item, true, false)。
 //
-// `InboxWaiter` 未实现时退回「只等 timer / ctx」：不轮询，也不丢已有队列项（调用方已先 Poll）。
+// 依赖 Inbox.Wait（必选方法）；空队列等待不轮询、不丢已有队列项（调用方已先 Poll）。
 func (rt *Runtime) waitInboxItem(ctx context.Context, turnID string, timer <-chan time.Time) (InboxItem, bool, bool) {
-	w, hasWait := rt.deps.Inbox.(InboxWaiter)
-	if !hasWait {
-		select {
-		case <-timer:
-			return InboxItem{}, false, true
-		case <-ctx.Done():
-			return InboxItem{}, false, false
-		}
-	}
 	// 派生 ctx：timer / 取消先到时唤醒 Wait 并让其退出（结果写回缓冲 channel 后 goroutine 结束）。
+	// timer / ctx 先命中时必须 cancel 后**等 Wait goroutine 返回**（一定会写一次 ch）：
+	// Wait 可能已把一条输入出队，不能把已出队项丢掉；返回 ok=true 的 item 按输入优先。
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ch := make(chan inboxWaitResult, 1)
 	go func() {
-		item, ok, err := w.Wait(waitCtx)
+		item, ok, err := rt.deps.Inbox.Wait(waitCtx)
 		ch <- inboxWaitResult{item: item, ok: ok, err: err}
 	}()
 	select {
 	case <-timer:
+		cancel()
+		if r := <-ch; r.err == nil && r.ok {
+			return r.item, true, false
+		}
 		return InboxItem{}, false, true
 	case <-ctx.Done():
+		cancel()
+		if r := <-ch; r.err == nil && r.ok {
+			// Wait 已出队但本轮已取消：放回队首，避免用户插话丢失。
+			if err := rt.deps.Inbox.Requeue(context.WithoutCancel(ctx), r.item); err != nil {
+				rt.deps.Logger.Warn("chat: requeue inbox item failed",
+					slog.String("turn_id", turnID), slog.String("inbox_id", r.item.ID), slog.String("err", err.Error()))
+			}
+		}
 		return InboxItem{}, false, false
 	case r := <-ch:
 		if r.err == nil && r.ok {
+			if ctx.Err() != nil {
+				if err := rt.deps.Inbox.Requeue(context.WithoutCancel(ctx), r.item); err != nil {
+					rt.deps.Logger.Warn("chat: requeue inbox item failed",
+						slog.String("turn_id", turnID), slog.String("inbox_id", r.item.ID), slog.String("err", err.Error()))
+				}
+				return InboxItem{}, false, false
+			}
 			return r.item, true, false
 		}
 		if ctx.Err() != nil {
@@ -1071,7 +1091,7 @@ func (rt *Runtime) pollInboxRaw(ctx context.Context, o runOpts) (InboxItem, bool
 }
 
 // pollForResult 是「等待异步回执」期间的取件：**skipInbox 帧同样取件**（嵌套插入帧自身的
-// 工具结果也经 Inbox 回填，完全不取件只能等超时）；途中取到的 insert 按序暂存
+// 工具结果也经 Inbox 回填，完全不取件只能一直等到自己的回执 / 取消）；途中取到的 insert 按序暂存
 // （heldInserts），不在此建帧 —— 交回外层循环按既有语义消费。
 func (rt *Runtime) pollForResult(ctx context.Context, o runOpts) (InboxItem, bool) {
 	if !o.persist || rt.deps.Inbox == nil {
@@ -1191,31 +1211,45 @@ func (rt *Runtime) takeResumeNote(frameID string) string {
 
 // consumeStep 聚合一次 step 的流（文本 / 推理 / 工具调用 / 终态）。
 // onDelta 非 nil 时逐段回调（宿主据此发光标事件）；流未以 Done 结束 → 显式错误。
-func consumeStep(ch <-chan StepEvent, onDelta func(string)) (text, reasoning string, calls []ToolCall, done StepEvent) {
+//
+// ctx 取消是唯一的外部出口：router 异常不关 channel 时不得让整轮永久挂起（2026-11-17）。
+func consumeStep(ctx context.Context, ch <-chan StepEvent, onDelta func(string)) (text, reasoning string, calls []ToolCall, done StepEvent) {
 	var b, r strings.Builder
 	sawDone := false
-	for ev := range ch {
-		switch ev.Type {
-		case StepEventDelta:
-			b.WriteString(ev.Text)
-			if onDelta != nil && ev.Text != "" {
-				onDelta(ev.Text)
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			if !sawDone {
+				done.Err = ctx.Err()
 			}
-		case StepEventReasoning:
-			r.WriteString(ev.Text)
-		case StepEventToolCall:
-			if ev.ToolCall != nil {
-				calls = appendToolCall(calls, *ev.ToolCall)
+			break loop
+		case ev, ok := <-ch:
+			if !ok {
+				break loop
 			}
-		case StepEventDone:
-			done = ev
-			sawDone = true
+			switch ev.Type {
+			case StepEventDelta:
+				b.WriteString(ev.Text)
+				if onDelta != nil && ev.Text != "" {
+					onDelta(ev.Text)
+				}
+			case StepEventReasoning:
+				r.WriteString(ev.Text)
+			case StepEventToolCall:
+				if ev.ToolCall != nil {
+					calls = appendToolCall(calls, *ev.ToolCall)
+				}
+			case StepEventDone:
+				done = ev
+				sawDone = true
+			}
 		}
 	}
 	for _, c := range done.ToolCalls {
 		calls = appendToolCall(calls, c)
 	}
-	if !sawDone {
+	if !sawDone && done.Err == nil {
 		done.Err = errors.New("chat: llm stream ended without done")
 	}
 	return b.String(), r.String(), calls, done
@@ -1242,8 +1276,23 @@ func finishOf(s string) string {
 	return s
 }
 
+// turnStatusForFinish 把 finish_reason 映射为 chat 终态：
+//   - `length`（输出被截断、未自动续写）→ incomplete（与宿主 session/runner.DecideTerminal 一致，
+//     内存状态与持久化状态同词表）；
+//   - 其余 → complete。
+func turnStatusForFinish(finish string) TurnStatus {
+	if finish == "length" {
+		return TurnStatusIncomplete
+	}
+	return TurnStatusComplete
+}
+
 // finish 落 turn_end + AfterTurn + turn_complete，返回终态结果。
+// 终态只写一次：已终态 → 直接返回结果（不重复 record / AfterTurn / emitComplete）。
 func (rt *Runtime) finish(ctx context.Context, o runOpts, status TurnStatus, finish, text string, msgs []Message, records []ToolCallRecord, usage Usage) (TurnResult, error) {
+	if llmtypes.TurnStatusTerminal(rt.state.Status) {
+		return rt.result(o, text, msgs, records, usage, finish), nil
+	}
 	if err := rt.record(ctx, o, TurnEventEnd, TurnEndPayload{Status: status}); err != nil {
 		return rt.result(o, text, msgs, records, usage, finish), err
 	}
@@ -1256,10 +1305,13 @@ func (rt *Runtime) finish(ctx context.Context, o runOpts, status TurnStatus, fin
 	return res, nil
 }
 
-// fail 记录 failed 终态并返回错误。
+// fail 记录 error 终态并返回错误。已终态 → 短路（不重复 record / emitComplete）。
 func (rt *Runtime) fail(ctx context.Context, o runOpts, err error) (TurnResult, error) {
-	rt.recordQuiet(ctx, o, TurnEventEnd, TurnEndPayload{Status: TurnStatusFailed})
-	rt.emitComplete(ctx, o, TurnStatusFailed, "")
+	if llmtypes.TurnStatusTerminal(rt.state.Status) {
+		return rt.result(o, "", nil, nil, Usage{}, "error"), err
+	}
+	rt.recordQuiet(ctx, o, TurnEventEnd, TurnEndPayload{Status: TurnStatusError})
+	rt.emitComplete(ctx, o, TurnStatusError, "")
 	return rt.result(o, "", nil, nil, Usage{}, "error"), err
 }
 
@@ -1273,9 +1325,12 @@ func (rt *Runtime) result(o runOpts, text string, msgs []Message, records []Tool
 }
 
 // record 推进状态机并写事件日志（受 turnEventLog 分级控制）。
+//
+// 提交顺序：先用 Seq=rt.seq+1 的事件 Apply 得到 next → AppendEvent 成功 → 才提交
+// `rt.state = next; rt.seq = next.Seq`。AppendEvent 失败（或 marshal / Apply 失败）时
+// **不得推进内存状态 / seq**——否则日志与内存分叉，重放会丢步。
 func (rt *Runtime) record(ctx context.Context, o runOpts, typ TurnEventType, payload any) error {
-	rt.seq++
-	ev := TurnEvent{Seq: rt.seq, Type: typ, At: rt.deps.Clock.Now()}
+	ev := TurnEvent{Seq: rt.seq + 1, Type: typ, At: rt.deps.Clock.Now()}
 	if payload != nil {
 		b, err := json.Marshal(payload)
 		if err != nil {
@@ -1287,18 +1342,22 @@ func (rt *Runtime) record(ctx context.Context, o runOpts, typ TurnEventType, pay
 	if err != nil {
 		return err
 	}
-	rt.state = next
 	if o.persist && rt.deps.Config.EventLogLevel.Records(typ) {
 		if err := rt.deps.Store.AppendEvent(ctx, ev); err != nil {
 			return fmt.Errorf("chat: append event %s: %w", typ, err)
 		}
 	}
+	rt.state = next
+	rt.seq = next.Seq
 	return nil
 }
 
-// recordQuiet 是崩溃路径的收尾（错误忽略，仅尽力推进状态）。
+// recordQuiet 是崩溃路径的收尾（best-effort：不返回错误，但失败必须留 warn，不静默）。
 func (rt *Runtime) recordQuiet(ctx context.Context, o runOpts, typ TurnEventType, payload any) {
-	_ = rt.record(ctx, o, typ, payload)
+	if err := rt.record(ctx, o, typ, payload); err != nil {
+		rt.deps.Logger.Warn("chat: record event failed (best-effort)",
+			slog.String("turn_id", o.turnID), slog.String("event", string(typ)), slog.String("err", err.Error()))
+	}
 }
 
 // emit 发对外事件（非阻塞由 EventSink 实现保证；emit=false 时不发）。

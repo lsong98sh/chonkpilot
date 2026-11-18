@@ -33,16 +33,13 @@ type Options struct {
 	Sink Sink
 	// Clock 时间源（nil = time.Now）。
 	Clock Clock
-	// Dispatcher 是投递策略（nil = PersistOnly；P2 提供 Relay / Fanout / Record）。
-	Dispatcher Dispatcher
 }
 
 // Component 是 Session 组件的存储侧门面（对话 / 会话树 / 轮次 / 消息 / 快照）。
 type Component struct {
-	store      store.Store
-	sink       Sink
-	clock      Clock
-	dispatcher Dispatcher
+	store store.Store
+	sink  Sink
+	clock Clock
 }
 
 // New 构造组件（不打开任何库；调用按需短开）。
@@ -51,10 +48,9 @@ func New(opts Options) (*Component, error) {
 		return nil, errors.New("component: store required（Persist Provider 未注入）")
 	}
 	return &Component{
-		store:      opts.Store,
-		sink:       opts.Sink,
-		clock:      opts.Clock,
-		dispatcher: opts.Dispatcher,
+		store: opts.Store,
+		sink:  opts.Sink,
+		clock: opts.Clock,
 	}, nil
 }
 

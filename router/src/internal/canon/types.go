@@ -33,8 +33,11 @@ const (
 
 // Message 是 canonical 消息。
 type Message struct {
-	Role       Role
-	Kind       string     // 透传语义（"text"/"notify"/"continue"…）；Router 不解释，仅随协议映射
+	Role Role
+	// Kind 是宿主的消息来源标记（"text" / "notify" / "continue" / "resume" …；"Synthetic" 等合成
+	// 语义由宿主在数据模型侧自持）。**Router 不解释 Kind**：OpenAI 兼容编码器原样透传为 wire
+	// `kind` 字段，Responses / Anthropic 无对应字段 → 不落 wire。本轮不做 Kind/Synthetic 迁移。
+	Kind       string
 	Content    []Part     // 统一内容块；纯文本 = 单个 TextPart
 	ToolCalls  []ToolCall // role=assistant 发起
 	ToolCallID string     // role=tool 时配对
@@ -206,38 +209,29 @@ type Request struct {
 	Options  CallOptions
 }
 
-// EventType 是统一流式事件类型（LR-5：七类，terminal = done / error）。
+// EventType 是统一流式事件类型（LR-5；terminal = done / error）。
 //
-// 语义收口（D-32）：**带 `_delta` 后缀的类型一律只表示增量**（`text_delta` / `reasoning_delta` /
-// `tool_call_delta`）；**`tool_call` 表示完整的一次工具调用**（载荷 = 拼装完成的 `ToolCall`）。
+// 语义收口（D-32）：**带 `_delta` 后缀的类型一律只表示增量**（`text_delta` / `reasoning_delta`）；
+// **`tool_call` 表示完整的一次工具调用**（载荷 = 拼装完成的 `ToolCall`）。
+// 工具调用不单独投「增量」事件：片段级载荷只用于内部按 index 聚合，定稿后一次投 `tool_call`。
 type EventType string
 
 const (
 	EvTextDelta      EventType = "text_delta"
 	EvReasoningDelta EventType = "reasoning_delta"
-	EvToolCallDelta  EventType = "tool_call_delta" // 增量（片段）——本批适配器不发片段，仅保留类型语义
-	EvToolCall       EventType = "tool_call"       // 完整值（拼装完成的一次工具调用，D-32）
+	EvToolCall       EventType = "tool_call" // 完整值（拼装完成的一次工具调用，D-32）
 	EvUsage          EventType = "usage"
 	EvDone           EventType = "done"
 	EvError          EventType = "error"
 )
 
-// ToolCallDelta 是 tool_call 增量（按 Index 聚合，见 LR-6）。
-type ToolCallDelta struct {
-	Index          int
-	ID             string // 仅在首个非空分片出现
-	Name           string
-	ArgumentsDelta string
-}
-
 // Event 是一个流式事件（字段按 Type 取用）。
 type Event struct {
 	Type         EventType
-	Text         string         // text_delta / reasoning_delta
-	ToolCall     *ToolCallDelta // tool_call_delta（增量）
-	ToolCallFull *ToolCall      // tool_call（完整值；D-32）
-	Usage        *Usage         // usage
-	FinishReason string         // done："stop"|"length"|"tool_calls"|…
+	Text         string    // text_delta / reasoning_delta
+	ToolCallFull *ToolCall // tool_call（完整值；D-32）
+	Usage        *Usage    // usage
+	FinishReason string    // done："stop"|"length"|"tool_calls"|…
 	Model        string
 	Signature    string // done：本轮思考块签名（Anthropic thinking signature；其余协议留空）
 	Err          *Error // error

@@ -168,7 +168,11 @@ func (c *Component) EnsureDialog(cmd EnsureDialogCmd) (EnsureDialogRes, error) {
 	// 库空 / 无主 session → 补主 session（幂等键 = DialogID 已存在）。
 	sessionID := cmd.MainSessionID
 	if sessionID == "" {
-		sessionID = c.mustID()
+		id, err := c.mustID()
+		if err != nil {
+			return EnsureDialogRes{}, err
+		}
+		sessionID = id
 	}
 	kind := firstNonEmpty(cmd.Kind, "main")
 	title := firstNonEmpty(cmd.Title, sessionID)
@@ -401,7 +405,11 @@ func (c *Component) CreateSession(cmd CreateSessionCmd) (CreateSessionRes, error
 
 	sessionID := cmd.SessionID
 	if sessionID == "" {
-		sessionID = c.mustID()
+		id, err := c.mustID()
+		if err != nil {
+			return CreateSessionRes{}, err
+		}
+		sessionID = id
 	}
 	kind := firstNonEmpty(cmd.Kind, "sub_chat")
 	if err := c.writeSession(cmd.DialogID, sessionID, firstNonEmpty(cmd.Title, sessionID), kind, cmd.ParentID, cmd.Participants, cmd.SessionAttrs); err != nil {
@@ -498,13 +506,13 @@ func validateTitle(title string) error {
 	return nil
 }
 
-// mustID 经 Store 生成 id（失败 → 空串，由调用方 writeSession 拦截）。
-func (c *Component) mustID() string {
+// mustID 经 Store 生成 id（失败 → 明确错误，不落空主键）。
+func (c *Component) mustID() (string, error) {
 	id, err := c.store.NewID()
 	if err != nil {
-		return ""
+		return "", Err(CodeBackend, "生成 session id: %v", err)
 	}
-	return id
+	return id, nil
 }
 
 // firstNonEmpty 返回第一个非空串。

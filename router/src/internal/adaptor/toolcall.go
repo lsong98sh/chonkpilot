@@ -12,18 +12,19 @@
 //     一起；本实现每个 index 独立累加，结束时**按 `index` 升序**输出（与 docs/spec/40-roadmap/
 //     40-演进计划.md §LR §6-1 一致；不依赖到达顺序 → 输出稳定）。
 //
-// # 输出形状（与 LR-5 冻结的七类事件对齐）
+// # 输出形状（与 LR-5 冻结的流式事件对齐）
 //
 // D-32 语义收口：`*_delta` 一律只表示**增量**，**完整值**用 `tool_call`（`EvToolCall`）承载。
 // 故**拼装完成**的工具调用以 `tool_call` 事件承载完整 `ToolCall{ID, Name, Arguments, Index}`：
-// `Event{Type: EvToolCall, ToolCallFull: &ToolCall{…}}`。片段级事件**不发**（避免同一个调用发两条）。
-// `EvToolCallDelta` / `ToolCallDelta` 仅保留「增量」类型语义（本批适配器不产生片段事件）。
+// `Event{Type: EvToolCall, ToolCallFull: &ToolCall{…}}`。片段级事件**不发**（避免同一个调用发两条）；
+// 片段只在本聚合器内部按 index 合并。
 package adaptor
 
 import (
 	"encoding/json"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/lsong98sh/chonkpilot-agent/router/internal/canon"
 )
@@ -86,6 +87,10 @@ func (a *ToolCallAccumulator) Empty() bool { return len(a.accs) == 0 }
 
 // Complete 定稿：按 `index` **升序**返回拼装完成的工具调用。`arguments` 为空 → `{}`；
 // 非合法 JSON → `*canon.Error{Kind: protocol}`（明确报错，不静默交付半截参数）。
+//
+// 空调用拒绝：`Name` 去空白后为空 → protocol（空分片 / 只带 arguments 的孤立片段不得产出
+// `EvToolCall`）。`ID` 不在此强制：OpenAI 家族通常带 id，Anthropic 以 content block index 定位
+// （id 可能仅出现在首个 tool_use 块），故只要求 Name 非空。
 func (a *ToolCallAccumulator) Complete() ([]canon.ToolCall, *canon.Error) {
 	if a.Empty() {
 		return nil, nil
@@ -99,6 +104,10 @@ func (a *ToolCallAccumulator) Complete() ([]canon.ToolCall, *canon.Error) {
 	out := make([]canon.ToolCall, 0, len(indices))
 	for _, idx := range indices {
 		acc := a.accs[idx]
+		if strings.TrimSpace(acc.name) == "" {
+			return nil, canon.NewError(canon.ErrorProtocol,
+				"tool_call["+strconv.Itoa(idx)+"] 缺少函数名（name 为空），拒绝投出空工具调用")
+		}
 		args := acc.args
 		if args == "" {
 			args = emptyArguments

@@ -12,6 +12,7 @@ package adaptor
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"strings"
@@ -151,4 +152,28 @@ func trimEOL(s string) string {
 // IsDone 判定 data 载荷是否为终止标记 `[DONE]`（去首尾空白后逐字比较）。
 func IsDone(payload []byte) bool {
 	return strings.TrimSpace(string(payload)) == DonePayload
+}
+
+// PayloadStartsJSON 判定 data 载荷（去掉首尾空白后）是否以 JSON 对象 / 数组起始符开头。
+//
+// 用途：区分**两类**「json.Unmarshal 失败」——
+//   - 首字符不是 `{` / `[`：心跳 / 纯文本提示等噪声载荷（兼容端点偶发），跳过即可；
+//   - 首字符是 `{` / `[`：本应是 JSON 却解析失败（截断 / 非法载荷）→ 必须报 protocol，不得静默跳过。
+func PayloadStartsJSON(payload []byte) bool {
+	s := bytes.TrimSpace(payload)
+	if len(s) == 0 {
+		return false
+	}
+	return s[0] == '{' || s[0] == '['
+}
+
+// PayloadSnippet 返回载荷的有界摘要（错误信息用）：去首尾空白、压成单行、最多 120 字节。
+func PayloadSnippet(payload []byte) string {
+	s := strings.TrimSpace(string(payload))
+	s = strings.Join(strings.Fields(s), " ")
+	const limit = 120
+	if len(s) > limit {
+		return s[:limit] + "…"
+	}
+	return s
 }

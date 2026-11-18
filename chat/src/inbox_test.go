@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 // ─── 测试桩 ─────────────────────────────────────────────────────────
@@ -20,7 +21,7 @@ type fakeInbox struct {
 	waiting chan struct{} // 可选：进入空队列等待时发一次信号（测试用）
 }
 
-var _ InboxWaiter = (*fakeInbox)(nil)
+var _ Inbox = (*fakeInbox)(nil)
 
 // Push 入队一条输入并广播唤醒等待者。
 func (f *fakeInbox) Push(item InboxItem) {
@@ -75,6 +76,18 @@ func (f *fakeInbox) Wait(ctx context.Context) (InboxItem, bool, error) {
 	}
 }
 
+// Requeue 把已出队未消费的项放回队首。
+func (f *fakeInbox) Requeue(_ context.Context, item InboxItem) error {
+	f.mu.Lock()
+	f.items = append([]InboxItem{item}, f.items...)
+	if f.notify != nil {
+		close(f.notify)
+		f.notify = nil
+	}
+	f.mu.Unlock()
+	return nil
+}
+
 func insertItem(id, content string) InboxItem {
 	return InboxItem{ID: id, Type: InboxTypeInsert, Content: content, Status: "pending"}
 }
@@ -112,7 +125,7 @@ func TestEngineInsertFrame(t *testing.T) {
 	if res.Finish != "stop" || res.FinalText != "part1answerdone" {
 		t.Fatalf("result=%+v", res)
 	}
-	if rt.State().Status != TurnStatusCompleted || res.Frames != 0 || len(rt.State().Frames) != 0 {
+	if rt.State().Status != TurnStatusComplete || res.Frames != 0 || len(rt.State().Frames) != 0 {
 		t.Fatalf("终态/帧栈错：res.Frames=%d state=%+v", res.Frames, rt.State())
 	}
 
@@ -174,7 +187,7 @@ func TestEngineInsertDepthLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if rt.State().Status != TurnStatusCompleted || res.Frames != 0 || len(rt.State().Frames) != 0 {
+	if rt.State().Status != TurnStatusComplete || res.Frames != 0 || len(rt.State().Frames) != 0 {
 		t.Fatalf("终态/帧栈错：state=%+v", rt.State())
 	}
 	if len(store.inbox) != 6 {
@@ -257,7 +270,7 @@ func TestEngineInsertEmptyAndNonInsertIgnored(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.FinalText != "ok" || rt.State().Status != TurnStatusCompleted {
+	if res.FinalText != "ok" || rt.State().Status != TurnStatusComplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 	if len(store.inbox) != 0 {
@@ -284,7 +297,7 @@ func TestEngineNilInboxUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.FinalText != "hello" || res.Finish != "stop" || rt.State().Status != TurnStatusCompleted {
+	if res.FinalText != "hello" || res.Finish != "stop" || rt.State().Status != TurnStatusComplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 	wantSeq := []TurnEventType{TurnEventStart, TurnEventStepStart, TurnEventStepDone, TurnEventEnd}
@@ -298,5 +311,35 @@ func TestEngineNilInboxUnchanged(t *testing.T) {
 	}
 	if len(llm.reqs) != 1 || len(store.messages) != 1 {
 		t.Fatalf("reqs=%d messages=%d want 1/1", len(llm.reqs), len(store.messages))
+	}
+}
+
+// lateItemWaiter 在 ctx 被取消后返回一条「已出队」的输入（模拟 Wait 与 timer 同时命中）。
+type lateItemWaiter struct{ item InboxItem }
+
+func (w lateItemWaiter) Poll(context.Context) (InboxItem, bool, error) {
+	return InboxItem{}, false, nil
+}
+
+func (w lateItemWaiter) Wait(ctx context.Context) (InboxItem, bool, error) {
+	<-ctx.Done()
+	return w.item, true, nil
+}
+
+func (w lateItemWaiter) Requeue(context.Context, InboxItem) error { return nil }
+
+// TestWaitInboxItemDrainsDequeuedItem：timer 先命中时仍须等 Wait goroutine 返回；
+// Wait 已出队的输入按输入优先返回，不得报超时丢项。
+func TestWaitInboxItemDrainsDequeuedItem(t *testing.T) {
+	timer := make(chan time.Time, 1)
+	timer <- time.Now()
+	rt := &Runtime{deps: withDepsDefaults(Deps{
+		Inbox:  lateItemWaiter{item: InboxItem{ID: "late"}},
+		Logger: discardLogger(),
+	})}
+
+	item, ok, timedOut := rt.waitInboxItem(context.Background(), "t1", timer)
+	if !ok || timedOut || item.ID != "late" {
+		t.Fatalf("item=%+v ok=%v timedOut=%v，want 已出队项 late", item, ok, timedOut)
 	}
 }

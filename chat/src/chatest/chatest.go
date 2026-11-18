@@ -7,7 +7,7 @@
 // gateway / data / facade / llm（组件边界断言见 chat 包的 deps_test.go 同一口径）。
 //
 // 能测：turn 状态机（多 step / 工具循环 / 续写）· 插话帧栈（inbox_insert / consume）·
-// 异步工具回执（PendingWait）· 重放等价（事件序列 → `chat.Replay`）。
+// 异步工具回执（无超时，等待到回执或取消）。
 // 不能测（须宿主仓 MQ systest 覆盖）：消息形状与 61 契约 · 真实落库事务 · 窗口 / UI。
 package chatest
 
@@ -50,10 +50,17 @@ type Write struct {
 type Store struct {
 	mu        sync.Mutex
 	messages  []chat.Message
+	pending   []PendingTool
 	writes    []Write
 	events    []chat.TurnEvent
 	inbox     []string
 	committed map[string]struct{}
+}
+
+// PendingTool 是一次 SavePendingTool 记录（异步工具等待期的占位 tool 行）。
+type PendingTool struct {
+	Call    chat.ToolCall
+	Content string
 }
 
 // NewStore 构造空 Store。
@@ -85,6 +92,14 @@ func (s *Store) CommitInbox(_ context.Context, inboxID string, msg chat.Message)
 	return nil
 }
 
+// SavePendingTool 记录异步工具占位（生产宿主为幂等 no-op；测试宿主照实记录）。
+func (s *Store) SavePendingTool(_ context.Context, call chat.ToolCall, content string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = append(s.pending, PendingTool{Call: call, Content: content})
+	return nil
+}
+
 // AppendEvent 按序记录事件（Seq 原样保存，不自动改写）。
 func (s *Store) AppendEvent(_ context.Context, ev chat.TurnEvent) error {
 	s.mu.Lock()
@@ -98,6 +113,13 @@ func (s *Store) Messages() []chat.Message {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]chat.Message(nil), s.messages...)
+}
+
+// PendingTools 返回 SavePendingTool 记录快照。
+func (s *Store) PendingTools() []PendingTool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]PendingTool(nil), s.pending...)
 }
 
 // Writes 返回写入记录快照（SaveMessage / CommitInbox 的调用顺序）。
@@ -144,20 +166,25 @@ func (s *Sink) Events() []chat.Event {
 	return append([]chat.Event(nil), s.events...)
 }
 
-// Inbox 是 FIFO 中途输入队列（并发安全；Poll 非阻塞）。
+// Inbox 是 FIFO 中途输入队列（并发安全；Poll 非阻塞，Wait 阻塞到输入或 ctx 结束）。
 type Inbox struct {
-	mu    sync.Mutex
-	items []chat.InboxItem
+	mu     sync.Mutex
+	items  []chat.InboxItem
+	notify chan struct{}
 }
 
 // NewInbox 构造空取件队列。
 func NewInbox() *Inbox { return &Inbox{} }
 
-// Push 入队一条输入。
+// Push 入队一条输入并唤醒所有等待者。
 func (i *Inbox) Push(item chat.InboxItem) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.items = append(i.items, item)
+	if i.notify != nil {
+		close(i.notify)
+		i.notify = nil
+	}
 }
 
 // Poll 取队首（空 → ok=false），非阻塞。
@@ -170,6 +197,41 @@ func (i *Inbox) Poll(context.Context) (chat.InboxItem, bool, error) {
 	item := i.items[0]
 	i.items = i.items[1:]
 	return item, true, nil
+}
+
+// Wait 阻塞取队首：有输入立即返回；空队列阻塞到 Push 或 ctx 结束。
+func (i *Inbox) Wait(ctx context.Context) (chat.InboxItem, bool, error) {
+	for {
+		i.mu.Lock()
+		if len(i.items) > 0 {
+			item := i.items[0]
+			i.items = i.items[1:]
+			i.mu.Unlock()
+			return item, true, nil
+		}
+		if i.notify == nil {
+			i.notify = make(chan struct{})
+		}
+		ch := i.notify
+		i.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return chat.InboxItem{}, false, ctx.Err()
+		}
+	}
+}
+
+// Requeue 把已出队未消费的项放回队首。
+func (i *Inbox) Requeue(_ context.Context, item chat.InboxItem) error {
+	i.mu.Lock()
+	i.items = append([]chat.InboxItem{item}, i.items...)
+	if i.notify != nil {
+		close(i.notify)
+		i.notify = nil
+	}
+	i.mu.Unlock()
+	return nil
 }
 
 // Len 返回剩余条数。

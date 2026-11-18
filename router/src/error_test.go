@@ -1,11 +1,10 @@
-// LR-1 白盒：错误分类（Kind → Retryable、HTTP 状态码映射）与退避等待值 RetryWait。
+// LR-1 白盒：错误分类（Kind → Retryable、HTTP 状态码映射）。
 package router
 
 import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 )
 
 // TestErrorKindRetryableMatrix：可重试 = network / timeout / rate_limit / server；
@@ -70,37 +69,5 @@ func TestToError(t *testing.T) {
 	wrapped := toError(errors.Join(errors.New("outer"), orig))
 	if wrapped != orig {
 		t.Fatalf("errors.As 识别失败：%+v", wrapped)
-	}
-}
-
-// TestRetryWait：Retry-After 优先；否则指数退避（1s/2s/4s…）且封顶；不可重试 / nil → 0。
-func TestRetryWait(t *testing.T) {
-	if got := RetryWait(nil, 1); got != 0 {
-		t.Fatalf("nil → %v want 0", got)
-	}
-	if got := RetryWait(newError(ErrorAuth, "401"), 1); got != 0 {
-		t.Fatalf("不可重试 → %v want 0", got)
-	}
-	rate := newError(ErrorRateLimit, "429")
-	if got := RetryWait(rate, 1); got != time.Second {
-		t.Fatalf("attempt=1 → %v want 1s", got)
-	}
-	if got := RetryWait(rate, 2); got != 2*time.Second {
-		t.Fatalf("attempt=2 → %v want 2s", got)
-	}
-	if got := RetryWait(rate, 3); got != 4*time.Second {
-		t.Fatalf("attempt=3 → %v want 4s", got)
-	}
-	if got := RetryWait(rate, 0); got != time.Second {
-		t.Fatalf("attempt<1 → %v want 1s（按第 1 次算）", got)
-	}
-	if got := RetryWait(rate, 40); got != retryMaxWait {
-		t.Fatalf("attempt=40 → %v want 封顶 %v", got, retryMaxWait)
-	}
-	// Retry-After 优先于指数退避（含超过封顶的显式值）。
-	after := newError(ErrorRateLimit, "429")
-	after.RetryAfter = 3 * time.Second
-	if got := RetryWait(after, 5); got != 3*time.Second {
-		t.Fatalf("Retry-After 优先 → %v want 3s", got)
 	}
 }

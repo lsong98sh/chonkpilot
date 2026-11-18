@@ -6,6 +6,7 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,14 +14,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lsong98sh/chonkpilot-agent/router/internal/adaptor"
+	"github.com/lsong98sh/chonkpilot-agent/router/internal/adaptor/testutil"
 	"github.com/lsong98sh/chonkpilot-agent/router/internal/canon"
 )
 
 // loadFixture 按名取 LR-5 金样本素材（缺 → 直接失败）。
-func loadFixture(t *testing.T, name string) *adaptor.Fixture {
+func loadFixture(t *testing.T, name string) *testutil.Fixture {
 	t.Helper()
-	fixtures, err := adaptor.LoadDir("../testdata")
+	fixtures, err := testutil.LoadDir("../testdata")
 	if err != nil {
 		t.Fatalf("LoadDir: %v", err)
 	}
@@ -62,7 +63,7 @@ func newEndpoint(t *testing.T, req *recordedRequest, respond func(w http.Respons
 }
 
 // playFixture 把素材分片原样写入响应（SSE；逐片 flush）。
-func playFixture(t *testing.T, w http.ResponseWriter, fx *adaptor.Fixture) {
+func playFixture(t *testing.T, w http.ResponseWriter, fx *testutil.Fixture) {
 	t.Helper()
 	w.Header().Set("Content-Type", "text/event-stream")
 	flusher, ok := w.(http.Flusher)
@@ -126,11 +127,11 @@ func userReq(text string) canon.Request {
 	return canon.Request{Messages: []canon.Message{{Role: canon.RoleUser, Content: []canon.Part{{Type: canon.PartText, Text: text}}}}}
 }
 
-// TestCaps：Anthropic 协议的能力声明（max_tokens 必填 / thinking / 流内 usage）。
+// TestCaps：Anthropic 协议的能力声明（thinking / 流内 usage；与 OpenAI 家族对 canonical 请求等价）。
 func TestCaps(t *testing.T) {
 	caps := New(Options{}).Caps()
-	if !caps.Stream || !caps.Tools || !caps.Reasoning || !caps.ReasoningEffort || !caps.Images || !caps.MaxTokensRequired || !caps.UsageInStream || !caps.SystemRole {
-		t.Fatalf("Caps=%+v want 流式/工具/思考/思考档位/图片/max_tokens 必填/流内 usage/独立 system", caps)
+	if !caps.Stream || !caps.Tools || !caps.Reasoning || !caps.ReasoningEffort || !caps.Images || !caps.TopP || !caps.UsageInStream {
+		t.Fatalf("Caps=%+v want 流式/工具/思考/思考档位/图片/top_p/流内 usage", caps)
 	}
 	if got := New(Options{}).Protocol(); got != canon.ProtocolAnthropic {
 		t.Fatalf("Protocol=%q", got)
@@ -448,6 +449,44 @@ func TestRequestValidation(t *testing.T) {
 	_, err = runStream(t, a, canon.Spec{Name: "ant", Protocol: canon.ProtocolAnthropic}, userReq("q"))
 	if e, ok := err.(*canon.Error); !ok || e.Kind != canon.ErrorInvalid {
 		t.Fatalf("空 BaseURL err=%+v want invalid", err)
+	}
+}
+
+// TestStreamMalformedJSONIsProtocol：首字符是 JSON 起始符但解析失败（截断 / 非法载荷）→ protocol
+// （不得静默跳过）；随后的 message_stop 也不能把非法载荷变成成功。
+func TestStreamMalformedJSONIsProtocol(t *testing.T) {
+	var got recordedRequest
+	srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"message_stop\"}\n\n")
+	})
+	evs, err := runStream(t, New(Options{}), baseSpec(srv), userReq("q"))
+	var ce *canon.Error
+	if !errors.As(err, &ce) || ce.Kind != canon.ErrorProtocol || ce.Retryable {
+		t.Fatalf("err=%v want *canon.Error{protocol, 不可重试}", err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("事件=%v want 空", eventTypes(evs))
+	}
+}
+
+// TestStreamSkipsNonJSONNoise：data 行里的纯文本心跳（首字符非 `{`/`[`）跳过、不断流；
+// 与「首字符是 JSON 起始符却解析失败」的 protocol 路径相区分。
+func TestStreamSkipsNonJSONNoise(t *testing.T) {
+	var got recordedRequest
+	fx := loadFixture(t, "anthropic_text_tool_thinking")
+	srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: keep-alive\n\n")
+		playFixture(t, w, fx)
+	})
+	evs, err := runStream(t, New(Options{}), baseSpec(srv), userReq("q"))
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if len(evs) == 0 || evs[len(evs)-1].Type != canon.EvDone {
+		t.Fatalf("事件=%v want 以 done 收尾", eventTypes(evs))
 	}
 }
 

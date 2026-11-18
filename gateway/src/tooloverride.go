@@ -28,7 +28,7 @@ import (
 // mcp-server 契约侧同形但**归 gateway 所有**（RB-2：gateway lib 不依赖 chonkpilot-mcp-server 包；
 // 装配方负责从其类型转换）。未设置 = 该字段不覆盖（维持契约现值）；未配置的工具 = 无覆盖。
 //
-// 四模式（2026-11-14 重构）：`Mode` = sync|async|auto|manual（旧 always/never 读取时归一）。
+// 四模式（2026-11-14 重构）：`Mode` = sync|async|auto|manual。
 //
 // `ThresholdSet` = threshold 是否**显式设置**（区分「未设置」与「0/-1 = 不设点」）：仅 auto/manual
 // 用于「到点自动转后台 / 交用户裁决」。
@@ -38,7 +38,7 @@ import (
 //
 // `TouchFiles` / `TouchFilesSet` = 该工具是否**涉及文件变动**：显式设置优先；未设置 → 先读契约
 // `_meta.touch_files`（tool.md 的 `touch_files:` 声明），无声明再由 `resolveTouchFiles` 按工具来源
-// 取缺省（self 内置仅 filesys_run/script_run 涉及；dir 节点 / 第三方 / 无法判定 → 保守按涉及）。
+// 取缺省（内置仅 filesys_run/script_run 涉及；dir 节点 / 第三方 / 无法判定 → 保守按涉及）。
 // 取值经前置打点钩子 payload `touch_files` 下发（见 mcpgateway.runPreHooks），**不进 `_meta`**。
 type ToolAsyncOverride struct {
 	Mode           string `json:"mode"`
@@ -80,8 +80,8 @@ func (g *Gateway) SetAsyncOverrides(m map[string]ToolAsyncOverride) {
 // 语义：内置 executor 由执行侧（mcp-server 执行配置 / core-mcp-server）按其键位消费，
 // **装配方同时写入该配置**（L5：gateway 不再持有执行配置/能力源，只保留外部 MCP 连接侧）；
 // 外部 MCP 由本网关在 **stdio spawn 时按 entry.Name 查本表 mcps** 决定是否注入
-// `CHONKPILOT_SANDBOX`（允许目录仍来自 prj `security-*`，随 entry 快照）。**旧形态
-// （按 executor 类别 / usr `mcps[].sandbox`）读取时迁移（装配层 / 本网关），不再作开关来源**。
+// `CHONKPILOT_SANDBOX`（允许目录仍来自 prj `security-*`，随 entry 快照）。开关来源**唯一**：
+// 本表；不再读 usr `mcps[].sandbox` 等旧载体。
 func (g *Gateway) SetSandboxOverrides(executors, mcps map[string]bool) {
 	g.tov.mu.Lock()
 	old := g.tov.sandboxMCPs
@@ -189,41 +189,13 @@ func (g *Gateway) sandboxOnEntry(entry *ServerEntry) bool {
 	return g.sandboxMCPOn(entry.SandboxName())
 }
 
-// mergeLegacySandboxMCP 是**读取时迁移**：把旧 usr `mcps[].sandbox=true`（经 ServerEntry.Sandbox
-// 透传，已废弃为开关来源）并入 tool_sandbox.mcps，使新模型下仍生效（新写入一律走 tool_sandbox.mcps）。
-// 已显式配置该名 → 不覆盖（tool_sandbox 优先）。
-func (g *Gateway) mergeLegacySandboxMCP(name string) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return
-	}
-	g.tov.mu.Lock()
-	if g.tov.sandboxMCPs == nil {
-		g.tov.sandboxMCPs = map[string]bool{}
-	}
-	if _, ok := g.tov.sandboxMCPs[name]; !ok {
-		g.tov.sandboxMCPs[name] = true
-	}
-	g.tov.mu.Unlock()
-}
-
-// asyncOverride 取某暴露名的异步覆盖（未配置 → ok=false）。
-// 兼容（P0a 2026-10-29）：存量 usr 配置可能仍写历史暴露名 `self_<原名>` → 精确未命中时再试该形式。
+// asyncOverride 取某暴露名的异步覆盖（未配置 → ok=false）。名字口径 = tools/list 暴露名，
+// 精确匹配；不再回退历史 `self_<原名>` 键。
 func (g *Gateway) asyncOverride(exposed string) (ToolAsyncOverride, bool) {
 	g.tov.mu.RLock()
 	defer g.tov.mu.RUnlock()
-	if len(g.tov.async) == 0 {
-		return ToolAsyncOverride{}, false
-	}
-	if ov, ok := g.tov.async[exposed]; ok {
-		return ov, true
-	}
-	if !strings.HasPrefix(exposed, "self_") {
-		if ov, ok := g.tov.async["self_"+exposed]; ok {
-			return ov, true
-		}
-	}
-	return ToolAsyncOverride{}, false
+	ov, ok := g.tov.async[exposed]
+	return ov, ok
 }
 
 // selfTouchFiles 是 **self 节点内置工具**中「涉及文件变动」的契约白名单（用户口径 2026-09-28）：

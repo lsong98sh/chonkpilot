@@ -25,37 +25,43 @@ type Context struct {
 	Messages     []Message // 已压缩的历史（快照 + 最近 N 轮）
 }
 
-// TurnStore 是写侧端口：消息落库 + inbox 原子消费 + 事件日志。
+// TurnStore 是写侧端口：消息落库 + inbox 原子消费 + 异步占位 + 事件日志。
 type TurnStore interface {
 	SaveMessage(ctx context.Context, msg Message) error
 	// CommitInbox 在同一事务内落消息并置 inbox consumed（幂等：已 consumed 直接返回）。
 	CommitInbox(ctx context.Context, inboxID string, msg Message) error
+	// SavePendingTool 在异步工具等待回执期间插入的占位 tool 消息落库（必选）。
+	// 生产宿主在 dispatchToolCall 时已写过 running 行，故宿主实现应为**幂等 no-op**；
+	// 本方法保证 chat 独立使用（不依赖宿主 running 行）时也有占位行，使 assistant.tool_calls
+	// 之后始终存在对应 tool 行（协议合法）。
+	SavePendingTool(ctx context.Context, call ToolCall, content string) error
 	// AppendEvent 追加 TurnState 事件（重放游标）；实现方可与 messages 同库不同表。
 	AppendEvent(ctx context.Context, ev TurnEvent) error
 }
 
 // Inbox 是 turn 中途输入端口（插话 / 后续的 ask 回执、异步结果）。宿主实现队列与落库顺序。
-// Poll 非阻塞：ok=false = 当前无输入（step 边界的取件仍用它）。
+//
+// 两个取件方法必选：
+//   - Poll：非阻塞；ok=false = 当前无输入（step 边界的取件仍用它）。
+//   - Wait：阻塞取件；有输入立即返回（FIFO），无输入阻塞到输入到达或 ctx 结束。
+//     实现方须并发安全，并与 Poll 共用同一队列（不得因两种取件方式丢项 / 乱序）。
+//     ok=false 且 err 为 nil 表示无输入且不可继续等待（调用方按本轮失败收尾）。
 //
 // 引擎侧判定（M6f-1 / M6f-2）：
 //   - `Type == InboxTypeInsert`：内容去空白为空 → 丢弃；帧深（`len(Frames)`）已达 maxInsertDepth →
 //     不消费（留痕，由宿主持久化为 next_turn）；正常 → 经 TurnStore.CommitInbox 同事务落消息 +
 //     置 consumed。
-//   - `Type == InboxTypeToolResult` 且 `Result != nil`：仅在 `RuntimeConfig.PendingWait > 0` 的
-//     轮内等待中消费；CallID 为空时补为当前待回填调用，不匹配当前调用 → 忽略并继续等待。
+//   - `Type == InboxTypeToolResult` 且 `Result != nil`：在有 Inbox 的轮内等待中消费
+//     （等待到回执到达或 ctx 取消，无超时）；CallID 为空时补为当前待回填调用，
+//     不匹配当前调用 → 忽略并继续等待。
 //   - 其余类型（含 `next_turn` / ask 回执）→ 引擎原样忽略（由宿主保留或丢弃）。
 //
-// 轮内阻塞等待（异步回执 / 续写宽限期）只在实现 InboxWaiter 时事件驱动；未实现的旧宿主
-// 退化为「只等超时/取消」，引擎主路径不再按 PollInterval 轮询。
+// 轮内阻塞等待（异步回执 / 续写宽限期）一律经 Wait 事件驱动。
 type Inbox interface {
 	Poll(ctx context.Context) (InboxItem, bool, error)
-}
-
-// InboxWaiter 是 Inbox 的可选阻塞取件能力：有输入立即返回（FIFO），无输入阻塞到输入到达
-// 或 ctx 结束。实现方须并发安全，并与 Poll 共用同一队列（不得因两种取件方式丢项 / 乱序）。
-// ok=false 且 err 为 nil 表示无输入且不可继续等待（调用方按取消/超时收尾）。
-type InboxWaiter interface {
 	Wait(ctx context.Context) (InboxItem, bool, error)
+	// Requeue 把 Wait 已出队、但因 ctx 取消未消费的项放回队首（不得丢用户输入）。
+	Requeue(ctx context.Context, item InboxItem) error
 }
 
 // LLMClient 是单次 LLM step 端口（chat 与 router 的唯一接触面）。
@@ -92,9 +98,9 @@ type ToolInvoker interface {
 }
 
 // ToolOutcome 是一次 Dispatch 的结果：Pending=true 表示稍后由宿主回填。
+// Pending 时不再携带 opID（chat 层没有任何消费者；取消按 instance + tool_call_id 定位）。
 type ToolOutcome struct {
 	Pending bool
-	OpID    string     // Pending=true 时有效
 	Result  ToolResult // Pending=false 时有效
 }
 

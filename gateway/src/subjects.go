@@ -118,23 +118,7 @@ func methodError(code int, format string, args ...any) error {
 	return &MethodError{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
-// resultJSON 把方法结果 map 归一为 JSON 形态（marshal 后再 unmarshal 成纯 map/[]any）——
-// 等价旧 -reply 载荷经 JSON 编解码后的契约：发送方（gwclient/测试）一律按 JSON 结构消费
-// v.Result（mcp.Tool / mcp.TextContent 等原生结构不可直接按 map 断言）。
-func resultJSON(m map[string]any) map[string]any {
-	if m == nil {
-		return nil
-	}
-	b, _ := json.Marshal(m)
-	var out map[string]any
-	if err := json.Unmarshal(b, &out); err != nil {
-		return m
-	}
-	return out
-}
-
-// marshal 序列化消息（错误返回 nil）。
-func marshal(v any) []byte {
-	b, _ := json.Marshal(v)
-	return b
+// marshal 序列化消息；失败返回错误（调用方必须上抛，不得静默发送空载荷）。
+func marshal(v any) ([]byte, error) {
+	return json.Marshal(v)
 }

@@ -59,19 +59,23 @@ func TestRegisterProviderSelfRouteNamesAreOriginal(t *testing.T) {
 	}
 }
 
-// TestAsyncOverrideLegacySelfPrefix：存量 usr 配置写历史暴露名 `self_<原名>` 时仍命中（P0a 兼容）。
-func TestAsyncOverrideLegacySelfPrefix(t *testing.T) {
+// TestAsyncOverrideExactName：覆盖表按 tools/list 暴露名精确命中；历史 `self_<原名>` 不再兼容。
+func TestAsyncOverrideExactName(t *testing.T) {
 	g := mustNewGateway(t)
 	g.SetAsyncOverrides(map[string]ToolAsyncOverride{
-		"self_filesys_run": {Mode: "never", TouchFiles: true, TouchFilesSet: true},
+		"filesys_run":     {Mode: "sync", TouchFiles: false, TouchFilesSet: true},
+		"self_script_run": {Mode: "async", TouchFiles: true, TouchFilesSet: true},
 	})
 	ov, ok := g.asyncOverride("filesys_run")
-	if !ok || ov.Mode != "never" {
-		t.Fatalf("asyncOverride(filesys_run) = %+v, %v；want 命中历史键 self_filesys_run", ov, ok)
+	if !ok || ov.Mode != "sync" {
+		t.Fatalf("asyncOverride(filesys_run) = %+v, %v；want 精确命中", ov, ok)
+	}
+	if _, ok := g.asyncOverride("script_run"); ok {
+		t.Fatal("历史键 self_script_run 不应命中 contract name script_run")
 	}
 	self := &ServerEntry{ID: "self", Origin: OriginBuiltin}
-	if !g.resolveTouchFiles("filesys_run", "filesys_run", self, nil) {
-		t.Fatal("历史键 touch_files=true 应生效")
+	if g.resolveTouchFiles("filesys_run", "filesys_run", self, nil) {
+		t.Fatal("显式 touch_files=false 应生效")
 	}
 }
 

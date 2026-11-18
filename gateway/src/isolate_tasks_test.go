@@ -42,12 +42,12 @@ func TestIsolateExecPoolInvisibleAndUncancelableAcrossInstances(t *testing.T) {
 	// 两 instance 用**完全相同**的 tool_call_id（最严格的隔离判据）
 	outA := gwCallAsync(bus, "tools/call", map[string]any{
 		"name": "iso_run", "instance_id": "ins-a", "tool_call_id": "tc-dup",
-		"arguments": map[string]any{"async": "always"},
+		"arguments": map[string]any{"async": "async"},
 	})
 	evA := waitPending(t, outA)
 	outB := gwCallAsync(bus, "tools/call", map[string]any{
 		"name": "iso_run", "instance_id": "ins-b", "tool_call_id": "tc-dup",
-		"arguments": map[string]any{"async": "always"},
+		"arguments": map[string]any{"async": "async"},
 	})
 	evB := waitPending(t, outB)
 	if evA == evB {
@@ -106,14 +106,14 @@ func TestMaxTasksPerInstanceIndependent(t *testing.T) {
 
 	outA := gwCallAsync(bus, "tools/call", map[string]any{
 		"name": "cap_run", "instance_id": "ins-a", "tool_call_id": "tc-a1",
-		"arguments": map[string]any{"async": "always"},
+		"arguments": map[string]any{"async": "async"},
 	})
 	taskA := waitPending(t, outA)
 
 	// ins-a 第二个任务 → 超本 instance 上限
 	err := gwCallErr(bus, "tools/call", map[string]any{
 		"name": "cap_run", "instance_id": "ins-a", "tool_call_id": "tc-a2",
-		"arguments": map[string]any{"async": "always"},
+		"arguments": map[string]any{"async": "async"},
 	})
 	if err == nil || !strings.Contains(err.Error(), "并发任务数已达上限") {
 		t.Fatalf("ins-a 超上限应被拒，got err=%v", err)
@@ -122,7 +122,7 @@ func TestMaxTasksPerInstanceIndependent(t *testing.T) {
 	// ins-b 不受 ins-a 计数影响 → 正常起任务
 	outB := gwCallAsync(bus, "tools/call", map[string]any{
 		"name": "cap_run", "instance_id": "ins-b", "tool_call_id": "tc-b1",
-		"arguments": map[string]any{"async": "always"},
+		"arguments": map[string]any{"async": "async"},
 	})
 	taskB := waitPending(t, outB)
 	if taskB == taskA {

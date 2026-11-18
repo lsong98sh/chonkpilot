@@ -17,11 +17,11 @@ func TestToolAsyncMetaDefault(t *testing.T) {
 	}
 }
 
-// TestToolAsyncMetaMD：source=md 时全量读取契约字段并归一旧枚举。
+// TestToolAsyncMetaMD：source=md 时全量读取契约字段。
 func TestToolAsyncMetaMD(t *testing.T) {
 	d := toolAsyncMeta(&toolRoute{Tool: &mcp.Tool{Meta: mcp.Meta{
 		"source":          "md",
-		"async":           "never",
+		"async":           "sync",
 		"timeout":         float64(120),
 		"async-threshold": float64(15),
 		"on_timeout":      "fail", // 已退役字段：读取忽略
@@ -45,8 +45,7 @@ func TestToolAsyncMetaMDDefaults(t *testing.T) {
 
 func TestNormalizeToolMode(t *testing.T) {
 	for in, want := range map[string]string{
-		"never": "sync", "sync": "sync",
-		"always": "async", "async": "async",
+		"sync": "sync", "async": "async",
 		"auto": "auto", "manual": "manual", "": "auto", "bogus": "auto",
 	} {
 		if got := normalizeToolMode(in); got != want {

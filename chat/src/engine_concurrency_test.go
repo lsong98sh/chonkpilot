@@ -44,6 +44,13 @@ func (s *concStore) CommitInbox(context.Context, string, Message) error {
 	return nil
 }
 
+func (s *concStore) SavePendingTool(context.Context, ToolCall, string) error {
+	s.mu.Lock()
+	s.n++
+	s.mu.Unlock()
+	return nil
+}
+
 func (s *concStore) AppendEvent(context.Context, TurnEvent) error {
 	s.mu.Lock()
 	s.n++
@@ -58,7 +65,7 @@ func (concSink) Emit(context.Context, Event) {}
 type concCatalog struct{}
 
 func (concCatalog) Servers(context.Context, string) ([]ServerInfo, error) { return nil, nil }
-func (concCatalog) Tools(context.Context, string) ([]ToolSpec, error)    { return nil, nil }
+func (concCatalog) Tools(context.Context, string) ([]ToolSpec, error)     { return nil, nil }
 
 type concClock struct{}
 

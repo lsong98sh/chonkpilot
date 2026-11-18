@@ -40,6 +40,15 @@ type fakeTools struct {
 	pending bool
 	fail    error
 	calls   []ToolCall
+	cancels []fakeCancel
+	// cancelErr 非 nil 时 Cancel 返回该错误（用于「取消失败不阻断续轮」用例）。
+	cancelErr error
+}
+
+// fakeCancel 是一次 Cancel 调用的参数记录。
+type fakeCancel struct {
+	InstanceID string
+	OpID       string
 }
 
 func (f *fakeTools) Dispatch(_ context.Context, call ToolCall) (ToolOutcome, error) {
@@ -48,7 +57,7 @@ func (f *fakeTools) Dispatch(_ context.Context, call ToolCall) (ToolOutcome, err
 		return ToolOutcome{}, f.fail
 	}
 	if f.pending {
-		return ToolOutcome{Pending: true, OpID: "op-1"}, nil
+		return ToolOutcome{Pending: true}, nil
 	}
 	res := f.result
 	if res.CallID == "" {
@@ -57,7 +66,10 @@ func (f *fakeTools) Dispatch(_ context.Context, call ToolCall) (ToolOutcome, err
 	return ToolOutcome{Result: res}, nil
 }
 
-func (f *fakeTools) Cancel(context.Context, string, string) (bool, error)   { return false, nil }
+func (f *fakeTools) Cancel(_ context.Context, instanceID, opID string) (bool, error) {
+	f.cancels = append(f.cancels, fakeCancel{InstanceID: instanceID, OpID: opID})
+	return false, f.cancelErr
+}
 func (f *fakeTools) Detach(context.Context, string, string) (string, error) { return "", nil }
 
 type fakeCatalog struct{ tools []ToolSpec }
@@ -85,7 +97,7 @@ type fakeContext struct {
 func (f *fakeContext) Build(context.Context, ContextRequest) (Context, error) { return f.c, f.err }
 
 // newEngine 构造带默认桩的引擎。
-func newEngine(t *testing.T, llm LLMClient, tools *fakeTools, sink *fakeSink, store *fakeTurnStore, cfg RuntimeConfig) *Engine {
+func newEngine(t *testing.T, llm LLMClient, tools *fakeTools, sink *fakeSink, store TurnStore, cfg RuntimeConfig) *Engine {
 	t.Helper()
 	return NewForTurn(Deps{
 		Context:   &fakeContext{c: Context{SystemPrompt: "sys", Messages: []Message{{Role: "user", Content: "hi"}}}},
@@ -125,7 +137,7 @@ func TestEngineSingleStep(t *testing.T) {
 	if res.Finish != "stop" || res.FinalText != "hello" {
 		t.Fatalf("result=%+v", res)
 	}
-	if rt.State().Status != TurnStatusCompleted || rt.State().Seq == 0 {
+	if rt.State().Status != TurnStatusComplete || rt.State().Seq == 0 {
 		t.Fatalf("state=%+v", rt.State())
 	}
 	if len(llm.reqs) != 1 || len(llm.reqs[0].Messages) != 2 || llm.reqs[0].Messages[0].Role != "system" {
@@ -241,7 +253,7 @@ func TestEngineMaxSteps(t *testing.T) {
 	if !errors.Is(err, ErrMaxSteps) {
 		t.Fatalf("err=%v want ErrMaxSteps", err)
 	}
-	if len(llm.reqs) != 2 || rt.State().Status != TurnStatusFailed {
+	if len(llm.reqs) != 2 || rt.State().Status != TurnStatusError {
 		t.Fatalf("reqs=%d state=%+v", len(llm.reqs), rt.State())
 	}
 }
@@ -258,47 +270,8 @@ func TestEngineEventLogNone(t *testing.T) {
 	if len(store.events) != 0 {
 		t.Fatalf("none 级别不应写日志：%+v", store.events)
 	}
-	if rt.State().Status != TurnStatusCompleted || rt.State().Seq == 0 {
+	if rt.State().Status != TurnStatusComplete || rt.State().Seq == 0 {
 		t.Fatalf("状态未推进：%+v", rt.State())
-	}
-}
-
-// TestEngineShadowReplay：同一脚本两次运行 → StepRequest / 写入序列逐项相等。
-func TestEngineShadowReplay(t *testing.T) {
-	call := ToolCall{ID: "c1", Name: "f"}
-	build := func() (*fakeLLM, *Recorder) {
-		return &fakeLLM{scripts: [][]StepEvent{
-			{{Type: StepEventToolCall, ToolCall: &call}, done("tool_calls", call)},
-			{{Type: StepEventDelta, Text: "done"}, done("stop")},
-		}}, NewRecorder()
-	}
-
-	llm1, rec1 := build()
-	store1 := &fakeTurnStore{}
-	rt1 := newEngine(t, llm1, &fakeTools{result: ToolResult{Content: "42"}}, &fakeSink{}, store1, RuntimeConfig{})
-	rt1.deps.Shadow = rec1
-	rt1.deps.Clock = fixedClock{t: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)}
-	shadow1 := &ShadowTurnStore{Inner: rt1.deps.Store, Rec: rec1}
-	rt1.deps.Store = shadow1
-	if _, err := rt1.RunTurn(context.Background(), "t1"); err != nil {
-		t.Fatal(err)
-	}
-
-	llm2, rec2 := build()
-	store2 := &fakeTurnStore{}
-	rt2 := newEngine(t, llm2, &fakeTools{result: ToolResult{Content: "42"}}, &fakeSink{}, store2, RuntimeConfig{})
-	rt2.deps.Shadow = rec2
-	rt2.deps.Clock = fixedClock{t: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)}
-	rt2.deps.Store = &ShadowTurnStore{Inner: rt2.deps.Store, Rec: rec2}
-	if _, err := rt2.RunTurn(context.Background(), "t1"); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := Verify(rec1.Trace(), rec2.Trace()); err != nil {
-		t.Fatalf("影子重放不等价：%v", err)
-	}
-	if s, w := rec1.Len(); s != 2 || w == 0 {
-		t.Fatalf("影子轨迹规模 steps=%d writes=%d", s, w)
 	}
 }
 
@@ -348,7 +321,7 @@ func TestEngineHookDropTool(t *testing.T) {
 	if len(tools.calls) != 0 {
 		t.Fatalf("Drop 后不应派发：%+v", tools.calls)
 	}
-	if res.Finish != "stop" || rt.State().Status != TurnStatusCompleted {
+	if res.Finish != "stop" || rt.State().Status != TurnStatusComplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 	if len(store.messages) != 3 || !strings.Contains(store.messages[1].Content, "skipped") {
@@ -366,7 +339,7 @@ func TestEngineStreamWithoutDone(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "without done") {
 		t.Fatalf("err=%v", err)
 	}
-	if rt.State().Status != TurnStatusFailed {
+	if rt.State().Status != TurnStatusError {
 		t.Fatalf("state=%+v", rt.State())
 	}
 }
@@ -380,7 +353,7 @@ func TestEngineLLMError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("err=%v", err)
 	}
-	if rt.State().Status != TurnStatusFailed {
+	if rt.State().Status != TurnStatusError {
 		t.Fatalf("state=%+v", rt.State())
 	}
 }
@@ -421,7 +394,7 @@ func TestEngineRetryEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.Finish != "stop" || res.FinalText != "ok" || rt.State().Status != TurnStatusCompleted {
+	if res.Finish != "stop" || res.FinalText != "ok" || rt.State().Status != TurnStatusComplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 
@@ -470,3 +443,30 @@ type fixedClock struct{ t time.Time }
 
 func (c fixedClock) Now() time.Time                         { return c.t }
 func (c fixedClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+
+// TestRuntimeRecordDoesNotAdvanceOnAppendFailure：事件日志写失败不得推进内存状态 / seq；
+// 仅 AppendEvent 成功后 state 与 seq 一起提交（日志与状态不得分叉）。
+func TestRuntimeRecordDoesNotAdvanceOnAppendFailure(t *testing.T) {
+	store := &fakeTurnStore{failWith: errors.New("db down")}
+	rt := &Runtime{
+		deps:  withDepsDefaults(Deps{Store: store, Logger: discardLogger()}),
+		p:     TurnParams{InstanceID: "ins", SessionID: "s1", TurnID: "t1"},
+		state: NewTurnState("s1", "t1"),
+	}
+	o := runOpts{turnID: "t1", persist: true}
+
+	if err := rt.record(context.Background(), o, TurnEventStart, nil); err == nil {
+		t.Fatal("AppendEvent 失败应返回错误")
+	}
+	if rt.seq != 0 || rt.state.Seq != 0 || rt.state.Status != TurnStatusPending {
+		t.Fatalf("日志失败后不得推进：seq=%d state=%+v", rt.seq, rt.state)
+	}
+
+	store.failWith = nil
+	if err := rt.record(context.Background(), o, TurnEventStart, nil); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	if rt.seq != 1 || rt.state.Seq != 1 || rt.state.Status != TurnStatusRunning {
+		t.Fatalf("成功提交后：seq=%d state=%+v", rt.seq, rt.state)
+	}
+}

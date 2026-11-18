@@ -95,10 +95,10 @@ func TestGroupNextTargets(t *testing.T) {
 func TestGroupBoardHelpers(t *testing.T) {
 	roster := testRoster()
 	rows := []GroupRow{
-		{Agent: "scn/main", Body: "布置任务"},                    // 首条不是结论
-		{Agent: "b", Body: "b1", Mentions: []string{"c"}},    //
-		{Agent: "c", Body: "c1", Mentions: []string{"b"}},    //
-		{Agent: "b", Body: "b2"},                            //
+		{Agent: "scn/main", Body: "布置任务"},                 // 首条不是结论
+		{Agent: "b", Body: "b1", Mentions: []string{"c"}}, //
+		{Agent: "c", Body: "c1", Mentions: []string{"b"}}, //
+		{Agent: "b", Body: "b2"},                          //
 	}
 	counts := GroupConclusionCounts(rows, "scn/main")
 	if counts["b"] != 2 || counts["c"] != 1 || counts["scn/main"] != 0 {

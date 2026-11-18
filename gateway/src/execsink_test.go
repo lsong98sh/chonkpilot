@@ -173,10 +173,6 @@ func TestExecStateReportPoints(t *testing.T) {
 	if to["blocking"] != true || to["mode"] != "manual" {
 		t.Fatalf("manual 阈值通知应为 blocking=true/mode=manual: %v", to)
 	}
-	// manual 新语义不进入 awaiting → 不应有 awaiting 执行态上报。
-	if e := sink.findWhere(ExecPhaseAwaiting, func(ev ExecState) bool { return ev.GWTaskID == taskID }); e != nil {
-		t.Fatalf("manual 新语义不应上报 awaiting: %+v", e)
-	}
 	// 原调用仍在同步等待，转异步才返回 pending。
 	select {
 	case got := <-out:
@@ -191,6 +187,18 @@ func TestExecStateReportPoints(t *testing.T) {
 	ev = sink.waitWhere(t, ExecPhaseDetached, func(ev ExecState) bool { return ev.GWTaskID == taskID })
 	if ev.GWTaskID != taskID || detailOf(ev, "trigger") != "manual" {
 		t.Fatalf("③ detached{manual} 上报错: %+v", ev)
+	}
+	// 同一解绑只上报一次：DetachExec 与等待侧（detachCh）不得重复发 detached。
+	sink.mu.Lock()
+	detachedN := 0
+	for i := range sink.evs {
+		if sink.evs[i].Phase == ExecPhaseDetached && sink.evs[i].GWTaskID == taskID {
+			detachedN++
+		}
+	}
+	sink.mu.Unlock()
+	if detachedN != 1 {
+		t.Fatalf("同一解绑的 detached 上报次数 = %d，want 1", detachedN)
 	}
 	if got := <-out; got.err != nil {
 		t.Fatalf("detach 后原调用应返回 pending: %v", got.err)
@@ -335,10 +343,10 @@ func TestExecControlEdgeCases(t *testing.T) {
 		"arguments": map[string]any{"async": "manual", "timeout": float64(30)},
 	})
 	ev := sink.waitWhere(t, ExecPhaseStarted, func(ev ExecState) bool { return ev.ToolCallID == "tc-edge" })
-	if tid, err := g.DetachExec("", "tc-edge"); err != nil || tid != ev.GWTaskID {
+	if tid, err := g.DetachExec("ins-test", "tc-edge"); err != nil || tid != ev.GWTaskID {
 		t.Fatalf("DetachExec: task=%q err=%v", tid, err)
 	}
-	if _, err := g.DetachExec("", "tc-edge"); err == nil {
+	if _, err := g.DetachExec("ins-test", "tc-edge"); err == nil {
 		t.Fatal("重复 detach 应被拒（已在后台）")
 	}
 	close(fk.release)
@@ -346,10 +354,10 @@ func TestExecControlEdgeCases(t *testing.T) {
 		t.Fatalf("state = %v, want done", st["state"])
 	}
 	// 终态后 cancel / detach → 拒绝
-	if ok, err := g.CancelExec("", ev.GWTaskID); err == nil || ok {
+	if ok, err := g.CancelExec("ins-test", ev.GWTaskID); err == nil || ok {
 		t.Fatalf("终态 cancel 应被拒: ok=%v err=%v", ok, err)
 	}
-	if _, err := g.DetachExec("", ev.GWTaskID); err == nil {
+	if _, err := g.DetachExec("ins-test", ev.GWTaskID); err == nil {
 		t.Fatal("终态 detach 应被拒")
 	}
 	<-out
@@ -411,7 +419,7 @@ func TestExecSinkNilNoPanic(t *testing.T) {
 	})
 	to := waitTimeoutEvent(t, evCh)
 	taskID, _ := to["task_id"].(string)
-	if tid, err := g.DetachExec("", "tc-nil"); err != nil || tid != taskID {
+	if tid, err := g.DetachExec("ins-test", "tc-nil"); err != nil || tid != taskID {
 		t.Fatalf("DetachExec: task=%q err=%v（want %q）", tid, err, taskID)
 	}
 	<-out
@@ -440,12 +448,12 @@ func TestExecSinkNilNoPanic(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("上游调用未开始（任务未登记）")
 	}
-	tid, derr := g.DetachExec("", "tc-nil2")
+	tid, derr := g.DetachExec("ins-test", "tc-nil2")
 	<-out2
 	if derr != nil || tid == "" {
 		t.Fatalf("DetachExec: task=%q err=%v", tid, derr)
 	}
-	if ok, err := g.CancelExec("", tid); err != nil || !ok {
+	if ok, err := g.CancelExec("ins-test", tid); err != nil || !ok {
 		t.Fatalf("CancelExec: ok=%v err=%v", ok, err)
 	}
 	if st := awaitTerminal(t, g, tid); st["state"] != "cancelled" {

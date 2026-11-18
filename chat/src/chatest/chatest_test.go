@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	chat "github.com/lsong98sh/chonkpilot-agent/chat"
 )
@@ -61,7 +60,7 @@ func TestSingleStep(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.Finish != "stop" || res.FinalText != "hello" || rt.State().Status != chat.TurnStatusCompleted {
+	if res.Finish != "stop" || res.FinalText != "hello" || rt.State().Status != chat.TurnStatusComplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 
@@ -80,7 +79,7 @@ func TestSingleStep(t *testing.T) {
 	if len(sink) != 2 || sink[0].Type != chat.EventLLMDelta || sink[1].Type != chat.EventTurnComplete {
 		t.Fatalf("EventSink 序列错：%+v", sinkEventTypes(sink))
 	}
-	if sink[0].Text != "hello" || sink[1].Status != string(chat.TurnStatusCompleted) {
+	if sink[0].Text != "hello" || sink[1].Status != string(chat.TurnStatusComplete) {
 		t.Fatalf("EventSink 载荷错：%+v", sink)
 	}
 
@@ -105,7 +104,7 @@ func TestToolLoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.Finish != "stop" || res.FinalText != "done" || rt.State().Status != chat.TurnStatusCompleted {
+	if res.Finish != "stop" || res.FinalText != "done" || rt.State().Status != chat.TurnStatusComplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 	if n := len(deps.LLM.Requests()); n != 2 {
@@ -148,7 +147,7 @@ func TestInsertFrameStack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.FinalText != "part1answerdone" || rt.State().Status != chat.TurnStatusCompleted {
+	if res.FinalText != "part1answerdone" || rt.State().Status != chat.TurnStatusComplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 	if res.Frames != 0 || len(rt.State().Frames) != 0 || !deps.Inbox.Empty() {
@@ -173,53 +172,24 @@ func TestInsertFrameStack(t *testing.T) {
 	}
 }
 
-// TestReplayEquivalent：真实运行事件 → Replay 重建状态与运行终态一致（status / seq / frames）。
-func TestReplayEquivalent(t *testing.T) {
-	ctx := context.Background()
-	call := chat.ToolCall{ID: "c1", Name: "f"}
-	deps := NewDeps("ins", "s1", "sys", []chat.Message{{Role: "user", Content: "hi"}},
-		ToolStep(call), Text("done", "stop"))
-	deps.Tools.OnCall("c1", chat.ToolOutcome{Result: chat.ToolResult{CallID: "c1", Content: "42"}})
-	rt := deps.Engine(chat.RuntimeConfig{})
-
-	if _, err := rt.RunTurn(ctx, "t1"); err != nil {
-		t.Fatalf("RunTurn: %v", err)
-	}
-	events := deps.Store.Events()
-	st, err := chat.Replay("s1", "t1", events)
-	if err != nil {
-		t.Fatalf("Replay: %v", err)
-	}
-	run := rt.State()
-	if st.Status != run.Status || st.Seq != run.Seq || len(st.Frames) != len(run.Frames) {
-		t.Fatalf("重放与终态不一致：\n got=%+v\nwant=%+v", st, run)
-	}
-	if last := events[len(events)-1]; st.Seq != last.Seq {
-		t.Fatalf("Seq=%d 末条事件=%d", st.Seq, last.Seq)
-	}
-	if st.Status != chat.TurnStatusCompleted {
-		t.Fatalf("status=%q want completed", st.Status)
-	}
-}
-
 // TestPendingToolResult：Pending 工具 → 轮内等待预置回执 → 续轮完成（只派发一次）。
 func TestPendingToolResult(t *testing.T) {
 	ctx := context.Background()
 	call := chat.ToolCall{ID: "c1", Name: "f"}
 	deps := NewDeps("ins", "s1", "sys", []chat.Message{{Role: "user", Content: "hi"}},
 		ToolStep(call), Text("after", "stop"))
-	deps.Tools.OnCall("c1", chat.ToolOutcome{Pending: true, OpID: "op1"})
+	deps.Tools.OnCall("c1", chat.ToolOutcome{Pending: true})
 	deps.Inbox.Push(chat.InboxItem{
 		ID: "ib1", Type: chat.InboxTypeToolResult, Status: "pending",
 		Result: &chat.ToolResult{CallID: "c1", Content: "ok"},
 	})
-	rt := deps.Engine(chat.RuntimeConfig{PendingWait: 5 * time.Second, PollInterval: 50 * time.Millisecond})
+	rt := deps.Engine(chat.RuntimeConfig{})
 
 	res, err := rt.RunTurn(ctx, "t1")
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.Finish != "stop" || res.FinalText != "after" || rt.State().Status != chat.TurnStatusCompleted {
+	if res.Finish != "stop" || res.FinalText != "after" || rt.State().Status != chat.TurnStatusComplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 	if n := len(deps.Tools.Calls()); n != 1 {

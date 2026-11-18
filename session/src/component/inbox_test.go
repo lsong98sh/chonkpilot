@@ -7,6 +7,7 @@ package component
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,6 +102,15 @@ func TestInboxAppend(t *testing.T) {
 	if again != first {
 		t.Fatalf("幂等键命中应返回既有主键：%q vs %q", again, first)
 	}
+
+	// 只有持久 lane（insert / next_turn）可落库；易失 / 未知类型 → E_INVALID。
+	for _, bad := range []string{"", "tool_result", "notify", "control", "runtime", "bogus"} {
+		if _, err := c.InboxAppend(InboxAppendCmd{
+			DialogID: dialogID, SessionID: "s1", Type: bad, Content: "x",
+		}); CodeOf(err) != CodeInvalid {
+			t.Fatalf("type=%q 应 E_INVALID: %v", bad, err)
+		}
+	}
 }
 
 func TestInboxAppendFull(t *testing.T) {
@@ -122,6 +132,99 @@ func TestInboxAppendFull(t *testing.T) {
 		DialogID: dialogID, SessionID: "s2", Type: "insert", Content: "x",
 	}); err != nil {
 		t.Fatalf("其他会话不受上限影响: %v", err)
+	}
+}
+
+// TestInboxAppendConcurrentLimit：并发 append 也不得突破每会话 pending 上限（单事务原子：
+// 查重 + 计数 + 插入在同一写事务内完成）。
+func TestInboxAppendConcurrentLimit(t *testing.T) {
+	c, st, dialogID := newInboxFixture(t)
+	const n = inboxMaxPending * 2
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	ids := make([]string, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ids[i], errs[i] = c.InboxAppend(InboxAppendCmd{
+				DialogID: dialogID, SessionID: "s1", Type: "next_turn", Content: "x",
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	ok, full := 0, 0
+	for i, err := range errs {
+		switch {
+		case err == nil && ids[i] != "":
+			ok++
+		case errors.Is(err, ErrInboxFull):
+			full++
+		default:
+			t.Fatalf("append #%d 意外失败：%v", i, err)
+		}
+	}
+	if ok != inboxMaxPending || full != n-inboxMaxPending {
+		t.Fatalf("并发上限判定不符：ok=%d full=%d（want %d/%d）", ok, full, inboxMaxPending, n-inboxMaxPending)
+	}
+	db, release, err := st.ExistingDialog(dialogID)
+	if err != nil {
+		t.Fatalf("ExistingDialog: %v", err)
+	}
+	pending := 0
+	_ = db.Table("inbox_items").ForEach(func(_ string, rec store.Record) error {
+		if sval(rec["session_id"]) == "s1" && sval(rec["status"]) == "pending" {
+			pending++
+		}
+		return nil
+	})
+	release()
+	if pending != inboxMaxPending {
+		t.Fatalf("库内 pending=%d want %d", pending, inboxMaxPending)
+	}
+}
+
+// TestInboxAppendConcurrentIdempotent：同一幂等键并发 append 只落一行、全部返回同一主键。
+func TestInboxAppendConcurrentIdempotent(t *testing.T) {
+	c, st, dialogID := newInboxFixture(t)
+	const n = 32
+	var wg sync.WaitGroup
+	ids := make([]string, n)
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ids[i], errs[i] = c.InboxAppend(InboxAppendCmd{
+				DialogID: dialogID, SessionID: "s1", Type: "next_turn",
+				Content: "x", IdempotencyKey: "idem-concurrent",
+			})
+		}(i)
+	}
+	wg.Wait()
+	for i := range ids {
+		if errs[i] != nil {
+			t.Fatalf("append #%d: %v", i, errs[i])
+		}
+		if ids[i] != ids[0] {
+			t.Fatalf("同一幂等键应返回同一主键：%q vs %q", ids[i], ids[0])
+		}
+	}
+	db, release, err := st.ExistingDialog(dialogID)
+	if err != nil {
+		t.Fatalf("ExistingDialog: %v", err)
+	}
+	rows := 0
+	_ = db.Table("inbox_items").ForEach(func(_ string, rec store.Record) error {
+		if sval(rec["idempotency_key"]) == "idem-concurrent" {
+			rows++
+		}
+		return nil
+	})
+	release()
+	if rows != 1 {
+		t.Fatalf("幂等键并发应只落 1 行：%d", rows)
 	}
 }
 
@@ -252,12 +355,19 @@ func TestInboxUpdate(t *testing.T) {
 	if sval(rec["updated_at"]) == "" {
 		t.Fatalf("updated_at 应写入：%v", rec)
 	}
-	// 缺行静默。
-	if err := c.InboxUpdate(InboxUpdateCmd{DialogID: dialogID, ID: "ghost", Status: "consumed"}); err != nil {
-		t.Fatalf("缺行应静默放弃: %v", err)
+	// 缺行报错（不静默成功、不建残行）。
+	if err := c.InboxUpdate(InboxUpdateCmd{DialogID: dialogID, ID: "ghost", Status: "consumed"}); CodeOf(err) != CodeTurnNotFound {
+		t.Fatalf("缺行应返回 E_TURN_NOT_FOUND: %v", err)
 	}
 	if _, ok := inboxRow(t, st, dialogID, "ghost"); ok {
 		t.Fatal("不得建残行")
+	}
+	// 终态不可再迁移（pending → consumed 之后不能再改）。
+	if err := c.InboxUpdate(InboxUpdateCmd{DialogID: dialogID, ID: key, Status: "consumed"}); err != nil {
+		t.Fatalf("pending→consumed 应允许: %v", err)
+	}
+	if err := c.InboxUpdate(InboxUpdateCmd{DialogID: dialogID, ID: key, Status: "discarded"}); CodeOf(err) != CodeInvalid {
+		t.Fatalf("consumed→discarded 应 E_INVALID: %v", err)
 	}
 }
 

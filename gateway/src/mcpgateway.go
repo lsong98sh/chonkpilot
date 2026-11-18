@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	llmtypes "github.com/lsong98sh/chonkpilot-agent/types"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -52,7 +53,7 @@ type Params struct {
 	// MaxTasks 并发任务上限（默认 8）。
 	MaxTasks int
 	// AsyncMode 全局工具异步模式覆盖（"" = 使用工具 meta 默认 auto；四档：sync 仅同步 /
-	// async 仅异步 / auto 自动异步 / manual 手动异步；旧别名 never→sync / always→async）。
+	// async 仅异步 / auto 自动异步 / manual 手动异步）。
 	AsyncMode string
 	// ExecSink 是任务层窄接口（P3：gateway 执行态纳入任务层；2026-09-18：取消/转后台改由
 	// 层 + 进程内 sink 提供，见 21 §9.3）。由装配方（chonkpilot-llm/server）注入层适配器；
@@ -91,7 +92,7 @@ type Gateway struct {
 	beforeToolCall func(tool string, args map[string]any) (map[string]any, error)
 	// regKey / regPS 是注册工具提供方（tools/register 的本地/远程回调）在注册表中的常驻条目：
 	// L5 之前这些工具被 AddTool 注入 self 能力源再经其 list 聚合；纯化后直接以普通提供方
-	// 参与路由（P0a 2026-10-29：暴露名 = 原名，不再加 self_ 前缀），注册/注销后经 refreshRegistered 刷新。
+	// 参与路由（暴露名 = 原名），注册/注销后经 refreshRegistered 刷新。
 	regKey  string
 	regPS   *providerState
 	mu      sync.Mutex
@@ -176,11 +177,9 @@ func (g *Gateway) layerState(gwTaskID string) (string, bool) {
 // layerImmutableTerminal 判定层权威状态是否**不可逆终态**（done/error/cancelled；与任务层
 // `immutableState` 同口径）：层已终态 → 不再下发执行侧取消。
 func layerImmutableTerminal(state string) bool {
-	switch state {
-	case "done", "error", "cancelled":
-		return true
-	}
-	return false
+	s := llmtypes.TaskState(state)
+	// interrupted 是「进程重启遗留、可重试」的终态（任务层允许重试）→ 不算不可逆终态。
+	return s != llmtypes.TaskStateInterrupted && llmtypes.TaskStateTerminal(s)
 }
 
 // Start 启动网关：注册注册工具提供方 → 接入下游 → 订阅方法面 → 管理 REST。
@@ -222,7 +221,8 @@ func (g *Gateway) Start(ctx context.Context) error {
 }
 
 // refreshRegistered 刷新注册工具提供方的路由（tools/register·unregister 后调用）：
-// 先移除旧路由，再以当前注册工具表重新注册。**按各工具自身归属域注册**（D-48，2026-10-31）——
+// **原子替换**当前注册工具表的全部路由（先构建新路由，失败保留旧路由）。
+// **按各工具自身归属域注册**（D-48，2026-10-31）——
 // 实例级 scoped 工具不得被统一按 global 暴露（否则跨实例可见但调用路由错位）。
 // 提供方对象（g.regPS）保持同一实例 —— 连接对象与熔断状态不随刷新重建。
 func (g *Gateway) refreshRegistered() error {
@@ -236,17 +236,17 @@ func (g *Gateway) refreshRegistered() error {
 		tools = append(tools, rt.Tool)
 		scopeOf[rt.Tool] = rt.Scope
 	}
-	g.reg.removeProvider(g.regKey)
-	return g.reg.registerProviderScoped(g.regPS, tools, "", func(t *mcp.Tool) string {
+	return g.reg.replaceProvider(g.regPS, tools, "", func(t *mcp.Tool) string {
 		return scopeOf[t]
 	})
 }
 
-// Stop 优雅退出：停收新请求 → 关闭下游（spawned/proxied 收尾）。
-// in-flight task 不在此取消：任务层取消（execPool.cancel）会经 onCancel 钩子触发
-// provider kill + respawn，与关停流程竞态——未完成调用随 prov.Close()（子进程终止）自然失败，
-// 上游取消语义由调用方 ctx 级联兜底。故原注释「取消 in-flight task」与实现不符，予以订正（C-35）。
-// 上游 Bus 归调用方所有，不在本方法关闭（chonkpilot-lib/mq 由宿主统一生命周期管理）。
+// Stop 优雅退出：置 stopped/退订（停收新请求）→ 执行池收口（取消全部在飞执行，抑制回报）
+// → 关闭全部 provider（终止 spawned/proxied 下游）。上游 Bus 归调用方所有，不在本方法关闭。
+//
+// 执行池收口（tm.close）最多等 ctx：到点未退出的任务计入未收口数量，但 **provider 仍会全部
+// 关闭**（不半途放弃）→ 返回明确 error。provider.Close 持各自 rebuildMu，既串行化
+// 「Close vs Invalidate/rebuildShared」竞态，又保证 Stop 之后不再 respawn 孤儿进程。
 func (g *Gateway) Stop(ctx context.Context) error {
 	g.mu.Lock()
 	if g.stopped {
@@ -268,7 +268,13 @@ func (g *Gateway) Stop(ctx context.Context) error {
 			_ = unsub()
 		}
 	}
-	// spawned/proxied 下游收尾（Close 终止 stdio 子进程）。
+
+	// 执行池收口：取消全部在飞执行（不调用 onDone/onCancel → 不制造「停止后完成」），
+	// 最多等到 ctx；返回仍未收口的数量。
+	remaining, cancelErr := g.tm.close(ctx)
+
+	// spawned/proxied 下游收尾（Close 终止 stdio 子进程 / kill 自持进程）。Close 内部持
+	// rebuildMu → 与取消路径的 Invalidate/rebuildShared 串行，不会在 Stop 后重建出新进程。
 	// providerKeys() 取注册表快照（持锁），避免直接 range g.reg.order 与并发
 	// registerProvider/removeProvider 构成 data race（C-41）。
 	for _, key := range g.reg.providerKeys() {
@@ -277,6 +283,12 @@ func (g *Gateway) Stop(ctx context.Context) error {
 				g.logf("[gateway] provider %s close: %v", key, err)
 			}
 		}
+	}
+	if cancelErr != nil {
+		return fmt.Errorf("gateway: stop timed out (providers closed, %d exec(s) outstanding): %w", remaining, cancelErr)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return fmt.Errorf("gateway: stop timed out during provider close (providers closed, %d exec(s) outstanding): %w", remaining, ctx.Err())
 	}
 	return nil
 }
@@ -299,7 +311,7 @@ func (g *Gateway) isStopped() bool {
 // heartbeat / instance-exit 已不消费：实例生命周期为 GUI 客户端消息（instance-*，
 // 消费方 = server，61-消息一览 §4.1）；gateway 为内嵌执行层，随进程存续。
 var methodList = []string{
-	"tools/list", "tools/call", "tools/wait",
+	"tools/list", "tools/call",
 	"tools/register", "tools/unregister",
 	"prompts/list", "prompts/get",
 	"prompts/register", "prompts/unregister",
@@ -342,7 +354,7 @@ func (g *Gateway) Handle(ctx context.Context, method string, payload []byte) ([]
 		return nil, fmt.Errorf("gateway: stopped")
 	}
 	c := &call{req: payload}
-	if err := g.dispatch(method, c); err != nil {
+	if err := g.dispatch(ctx, method, c); err != nil {
 		return nil, err
 	}
 	if c.Result == nil {
@@ -385,6 +397,8 @@ func (g *Gateway) notifyMCPChanged(instanceID string, payload map[string]any) {
 // 与 top_session / parent（I-90：任务树归属，供任务层在「未登记」时独立建节点；缺省为空）。
 // **result_summary = 终态结果全文**（2026-09-18：`tasks/result` 方法面移除后，本通知面是该结果的
 // 唯一交付通道 → 不再截断；server 据此把结果落 message 表 result 段并回填续轮）。
+// **完整结果形状**（P0）：另带 resultType / content（完整数组）/ structuredContent / isError，
+// 与同步交付（callResultMap）一致——不再只取首段 text 丢结构化结果。
 // 字段在锁内快照——cancel 路径由调用方 goroutine 回报，须与执行 goroutine 的终态写入互斥。
 func (g *Gateway) reportTaskDone(t *ExecTask) {
 	g.tm.mu.Lock()
@@ -392,7 +406,16 @@ func (g *Gateway) reportTaskDone(t *ExecTask) {
 	toolCallID, owner, session, turn := t.ToolCallID, t.OwnerInstance, t.Session, t.Turn
 	topSession, parent := t.TopSession, t.Parent
 	summary := t.Error
+	var content []mcp.Content
+	var structured any
+	isError := false
+	hasResult := t.Result != nil
 	if t.Result != nil {
+		if n := len(t.Result.Content); n > 0 {
+			content = append(content, t.Result.Content...)
+		}
+		structured = t.Result.StructuredContent
+		isError = t.Result.IsError
 		for _, c := range t.Result.Content {
 			if tc, ok := c.(*mcp.TextContent); ok && tc.Text != "" {
 				summary = tc.Text
@@ -404,10 +427,10 @@ func (g *Gateway) reportTaskDone(t *ExecTask) {
 	if g.params.Hooks.OnTaskReport == nil {
 		return
 	}
-	g.params.Hooks.OnTaskReport(map[string]any{
+	payload := map[string]any{
 		"task_id":        id,
 		"tool":           tool,
-		"state":          state,
+		"state":          string(state),
 		"result_summary": summary,
 		"instance_id":    owner,
 		"session":        session,
@@ -415,7 +438,20 @@ func (g *Gateway) reportTaskDone(t *ExecTask) {
 		"tool_call_id":   toolCallID,
 		"top_session":    topSession,
 		"parent":         parent,
-	})
+	}
+	if hasResult {
+		payload["resultType"] = "complete"
+		if content != nil {
+			payload["content"] = content
+		}
+		if isError {
+			payload["isError"] = true
+		}
+	}
+	if structured != nil {
+		payload["structuredContent"] = structured
+	}
+	g.params.Hooks.OnTaskReport(payload)
 }
 
 // broadcastToolsListChanged 与 broadcastServerStatus 已于 2026-09-05 合并为 notifyMCPChanged（mcp-changed）。
@@ -423,14 +459,14 @@ func (g *Gateway) reportTaskDone(t *ExecTask) {
 // ─── 方法分发 ────────────────────────────────────────────
 
 // dispatch 分发方法调用：handler 成功写回 v.Result；失败返回 error（收集进 v.Errors）。
-func (g *Gateway) dispatch(method string, v *call) error {
+// ctx 是**调用方** ctx（MQ 同步派发上下文）：只有 tools/call 用于等待窗口取消
+// （Turn 级取消的权威通道是 Gateway.CancelTurn，不依赖该 ctx）。
+func (g *Gateway) dispatch(ctx context.Context, method string, v *call) error {
 	switch method {
 	case "tools/list":
 		return g.handleToolsList(v)
 	case "tools/call":
-		return g.handleToolsCall(v)
-	case "tools/wait":
-		return g.handleToolsWait(v)
+		return g.handleToolsCall(ctx, v)
 	case "servers/list":
 		return g.handleServersList(v)
 	case "servers/get":
@@ -452,7 +488,7 @@ func (g *Gateway) dispatch(method string, v *call) error {
 	case "resources/read":
 		return g.handleResourcesRead(v)
 	}
-	return nil
+	return methodError(-32601, "method not found: %s", method)
 }
 
 // handleRegByMethod 按原语分组注册（2026-09-06，取代 mcp.register 统一 kind）：
@@ -554,30 +590,46 @@ func (g *Gateway) handleGatewayCheck(v *call) error {
 // 不受影响）。回执 {reloaded, refreshed, removed_tools}。
 func (g *Gateway) handleGatewayReload(v *call) error {
 	var req Context
-	_ = v.JSON(&req)
+	if err := v.JSON(&req); err != nil {
+		return methodError(-32700, "parse error: %s", err.Error())
+	}
 	keys := g.reg.providerKeys()
 	refreshed, removed := 0, 0
+	var failures []string
+	// reload 会逐个重拉下游 tools/list：用**带超时的 ctx**，避免单个 provider 卡死拖住发布线程。
+	reloadCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	for _, key := range keys {
 		// reg:*（meta/注册工具）由注册方管理，不随重载刷新
 		if strings.HasPrefix(key, "reg:") {
 			continue
 		}
 		ps, ok := g.reg.provider(key)
-		if !ok || ps.status != "connected" || ps.prov == nil {
+		if !ok || ps.prov == nil {
 			continue
 		}
-		tools, err := ps.prov.ListTools(context.Background())
+		if st, ok := g.reg.statusOf(key); !ok || st != "connected" {
+			continue
+		}
+		tools, err := ps.prov.ListTools(reloadCtx)
 		if err != nil {
-			g.logf("[gateway] reload: %s list failed: %v", key, err)
+			// 拉取失败 → **保留旧路由**（不改动），并让失败可见（不静默 continue）。
+			failures = append(failures, fmt.Sprintf("%s: list failed: %v", key, err))
+			g.logf("[gateway] reload: %s list failed: %v（保留旧路由）", key, err)
 			continue
 		}
-		// 原地替换路由（保留连接对象）：先移除旧路由再重注册同 provider
-		removed += g.reg.removeProvider(key)
-		if err := g.reg.registerProvider(ps, tools, g.params.NsPrefix); err != nil {
-			g.logf("[gateway] reload: %s re-register failed: %v", key, err)
+		// 原子替换：先构建新路由并校验冲突，成功才切换；失败保留旧路由。
+		before := g.reg.providerToolCount(key)
+		if err := g.reg.replaceProvider(ps, tools, g.params.NsPrefix, nil); err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", key, err))
+			g.logf("[gateway] reload: %s re-register failed: %v（保留旧路由）", key, err)
 			continue
 		}
+		removed += before
 		refreshed++
+	}
+	if len(failures) > 0 {
+		return methodError(-32000, "reload failed: %s", strings.Join(failures, "; "))
 	}
 	g.notifyMCPChanged(req.InstanceID, map[string]any{"kind": KindServer, "status": "reloaded"})
 	g.logf("[gateway] reload done: refreshed %d providers, removed %d tools", refreshed, removed)
@@ -593,7 +645,9 @@ func (g *Gateway) serverInfoOf(providerKey string) map[string]any {
 
 func (g *Gateway) handleToolsList(v *call) error {
 	var req ListReq
-	_ = v.JSON(&req)
+	if err := v.JSON(&req); err != nil {
+		return methodError(-32700, "parse error: %s", err.Error())
+	}
 	// 2026-09-07 定稿：list 无参数全量（含所有 instance），每项带 scope/node——UI 按需获取并展示；
 	// find/load 与 tools/call 仍按 instance 隔离（findFor/allToolsFor 保留）。
 	// RB-3 ③（2026-09-22）：**按 instance 构建路径**——载荷带 instance_id（桥/客户端直取会注入）
@@ -640,12 +694,12 @@ func (g *Gateway) handleToolsList(v *call) error {
 	return nil
 }
 
-func (g *Gateway) handleToolsCall(v *call) error {
+func (g *Gateway) handleToolsCall(ctx context.Context, v *call) error {
 	var req CallReq
 	if err := v.JSON(&req); err != nil {
 		return methodError(-32700, "parse error: %s", err.Error())
 	}
-	res, code, msg := g.doCall(req)
+	res, code, msg := g.doCall(ctx, req)
 	if code != 0 {
 		return methodError(code, "%s", msg)
 	}
@@ -662,8 +716,8 @@ func (g *Gateway) handleToolsCall(v *call) error {
 // （无 sink 也可直接调用本方法）。
 
 // DetachExec 把在飞的 manual/auto 执行解绑转后台（原 `tools/background` 语义）：
-// `instanceID` = 归属实例（层侧取 exec.InstanceID；空 = 旧单池语义），`idOrCall` = gateway 任务 id
-// 或 LLM tool-call id。返回任务 id；未命中 / 已终态 / 已解绑 / never（options 无 detach）→ error。
+// `instanceID` = 归属实例（层侧取 exec.InstanceID；必填），`idOrCall` = gateway 任务 id
+// 或 LLM tool-call id。返回任务 id；未命中 / 已终态 / 已解绑 / sync（options 无 detach）→ error。
 // 成功即上报执行态 detached{trigger:manual}（层落 exec_json）。
 func (g *Gateway) DetachExec(instanceID, idOrCall string) (string, error) {
 	if idOrCall == "" {
@@ -674,8 +728,11 @@ func (g *Gateway) DetachExec(instanceID, idOrCall string) (string, error) {
 		return "", methodError(-32602, "%s", err.Error())
 	}
 	g.logf("[gateway] exec %s detached to background (ref=%s)", taskID, idOrCall)
-	// 执行态上报（P3-① 上报点 ③）：手工转后台 → detached{trigger:manual}（层落 detached + exec_json 明细）
-	g.tm.emitExec(instanceID, taskID, ExecPhaseDetached, map[string]any{"trigger": "manual"})
+	// 执行态上报（P3-① 上报点 ③）：手工转后台 → detached{trigger:manual}（层落 detached + exec_json 明细）。
+	// 等待侧（awaitThreshold 的 detachCh 分支）可能同刻观察同一解绑 → 占用上报权去重，只发一次。
+	if g.tm.claimDetachReportByID(instanceID, taskID) {
+		g.tm.emitExec(instanceID, taskID, ExecPhaseDetached, map[string]any{"trigger": "manual"})
+	}
 	return taskID, nil
 }
 
@@ -683,49 +740,55 @@ func (g *Gateway) DetachExec(instanceID, idOrCall string) (string, error) {
 // `instanceID` = 归属实例（层侧取 exec.InstanceID；空 = 旧单池语义），`idOrCall` = gateway 任务 id
 // 或 LLM tool-call id —— **只在该 instance 桶内定位**（跨实例任务互不可见/互不可取消，缺口 2）。
 // 取消前**先问层**（P3-②：层判为不可逆终态 done/error/cancelled → 拒绝，不重复下发执行侧取消；
-// 层未注入 / 未登记 → 回落池判定）。
+// 层未注入 / 未登记 → 回落池判定）：引用先归一为 gw exec id（层只认该 id），再查层。
 // 返回 (true, nil) = 已取消；(false, err) = 拒绝（原因见 err）。
 func (g *Gateway) CancelExec(instanceID, idOrCall string) (bool, error) {
 	if idOrCall == "" {
 		return false, methodError(-32602, "tool_call_id or task_id is required")
 	}
-	if st, ok := g.layerState(idOrCall); ok && layerImmutableTerminal(st) {
+	// 归一（tool_call_id / 实际 base#n / 裸 exec id）→ 层权威只接受 gw exec id。
+	gwID := g.tm.execIDFor(instanceID, idOrCall)
+	if gwID == "" {
+		return false, methodError(-32602, "task %s not found", idOrCall)
+	}
+	if st, ok := g.layerState(gwID); ok && layerImmutableTerminal(st) {
 		return false, methodError(-32602, "cannot cancel task in terminal state: %s", st)
 	}
-	if err := g.tm.cancelRef(instanceID, idOrCall); err != nil {
+	if err := g.tm.cancelRef(instanceID, gwID); err != nil {
 		return false, methodError(-32602, "%s", err.Error())
 	}
-	g.logf("[gateway] exec cancelled (ref=%s instance=%s)", idOrCall, instanceID)
+	g.logf("[gateway] exec cancelled (ref=%s exec=%s instance=%s)", idOrCall, gwID, instanceID)
 	return true, nil
 }
 
-// handleToolsWait 处理历史「等待完成」裁决（mcp-tools-wait；仅兼容升级前遗留 awaiting）。
-// 2026-11-15：manual 到阈值**继续同步等待**，不再进入 awaiting；新调用下本方法面实际不可用
-// （allowWait = sync，而 sync 不进入 awaiting）。载荷 {instance_id, tool_call_id|task_id}；
-// 回执 {waiting: true, task_id}（形状不变）。
-func (g *Gateway) handleToolsWait(v *call) error {
-	var req struct {
-		InstanceID string `json:"instance_id,omitempty"`
-		ToolCallID string `json:"tool_call_id,omitempty"`
-		TaskID     string `json:"task_id,omitempty"`
+// CancelTurn 取消某 (instance, turn) 的全部在飞 gateway 工具执行（第 1 条：turn 取消 + Stop 收口）。
+// sync/async/auto/manual **一律**取消，**包括已 detached 的后台任务**——turn 取消是
+// 权威通道，不因任务已转后台而遗漏。turnID 为空 → (0, nil)（无 turn 可取消，不报错）。
+//
+// 每个候选先归一为 gw exec id，再查层权威状态：层已终态 → 跳过（层权威，不重复取消）；
+// 层未注入/未登记（ok=false）→ 使用 gateway 自身视图取消。
+// 返回本次真正从非终态转为 cancelled 的数量。终态迁移与 cancel ctx 同步完成，onDone 回报与
+// provider 取消阶梯在后台串行执行（总预算 5s），故本方法不阻塞发布线程（UI 不会被阶梯卡住）。
+// instanceID 为空 = 跨全部 instance 桶匹配（turn 可能由多实例共享）。
+func (g *Gateway) CancelTurn(instanceID, turnID string) (int, error) {
+	if turnID == "" {
+		return 0, nil
 	}
-	if err := v.JSON(&req); err != nil {
-		return methodError(-32700, "parse error: %s", err.Error())
+	refs := g.tm.activeRefsForTurn(instanceID, turnID)
+	keep := refs[:0]
+	skipped := 0
+	for _, ref := range refs {
+		if st, ok := g.layerState(ref.id); ok && layerImmutableTerminal(st) {
+			skipped++
+			continue
+		}
+		keep = append(keep, ref)
 	}
-	id := req.TaskID
-	if id == "" {
-		id = req.ToolCallID
+	n := g.tm.cancelRefs(keep)
+	if n > 0 || skipped > 0 {
+		g.logf("[gateway] turn cancelled (instance=%s turn=%s): %d exec(s) cancelled, %d skipped (layer terminal)", instanceID, turnID, n, skipped)
 	}
-	if id == "" {
-		return methodError(-32602, "tool_call_id or task_id is required")
-	}
-	taskID, err := g.tm.wait(req.InstanceID, id)
-	if err != nil {
-		return methodError(-32602, "%s", err.Error())
-	}
-	g.logf("[gateway] exec %s: user chose wait (revoke timeout)", taskID)
-	v.Result = map[string]any{"waiting": true, "task_id": taskID}
-	return nil
+	return n, nil
 }
 
 // runPreHooks 执行全部已注册的前置钩子（注册方经 tools/register 的 pre_hook_subject 声明；
@@ -780,13 +843,27 @@ func (g *Gateway) runPreHooks(ctx context.Context, req CallReq, route *toolRoute
 	}
 	hctx, cancel := context.WithTimeout(ctx, g.params.PreHookTimeout)
 	defer cancel()
+	body, merr := marshal(payload)
+	if merr != nil {
+		return -32603, fmt.Sprintf("pre-hook payload encode failed: %v", merr)
+	}
 	for _, subj := range subjects {
-		if _, err := g.transport.Call(hctx, Op(subj), marshal(payload)); err != nil {
+		if _, err := g.transport.Call(hctx, Op(subj), body); err != nil {
 			g.logf("[gateway] tool %s rejected by pre-hook %s: %v", req.Name, subj, err)
 			return -32000, fmt.Sprintf("pre-hook %s rejected call: %v", subj, err)
 		}
 	}
 	return 0, ""
+}
+
+// callProvider 调用 provider 执行工具：支持 CallWithID 的 provider 把实际登记 call_id 经
+// onRegistered 回写（取消定位 / progressToken 共用）；其余保持既有 Call 签名（零破坏）。
+func (g *Gateway) callProvider(ctx context.Context, prov Provider, tool string, args map[string]any, onRegistered func(string)) (*mcp.CallToolResult, error) {
+	if cwp, ok := prov.(CallWithIDProvider); ok {
+		res, _, err := cwp.CallWithID(ctx, tool, args, onRegistered)
+		return res, err
+	}
+	return prov.Call(ctx, tool, args)
 }
 
 // doCall 执行工具调用：路由 → 熔断 → 工具配置（四模式）判定 → 统一任务化执行。
@@ -796,27 +873,33 @@ func (g *Gateway) runPreHooks(ctx context.Context, req CallReq, route *toolRoute
 //   - async（仅异步）：启动后立即返回 pending；执行硬上限 >0 到时取消任务（终态经 report）。
 //   - auto（自动异步）：到转异步阈值自动把在飞任务转后台（**不重跑**）→ pending；
 //     执行硬上限先到则取消（调用方收到超时错误）；阈值 <=0 = 不设点（一直等待）。
-//   - manual（手动异步）：到转异步阈值发 mcp-tools-timeout{options:[detach,cancel]} 并**立即返回
-//     awaiting**（不阻塞等裁决）；detach = 转后台，cancel = 取消；执行硬上限先到则取消。
+//   - manual（手动异步）：到转异步阈值发 mcp-tools-timeout{options:[detach,cancel]}，
+//     **继续同步等待**（不提前返回）；detach = 转后台，cancel = 取消；执行硬上限先到则取消。
 //   - 声明了 pre_hook_subject 的工具：钩子 + 工具执行全在后台，doCall 立即返回 pending；
 //     钩子失败 → 终态 error 经 mcp-tasks-report 交付（工具不执行）。
 //
 // 成功优先：计时器到点与任务终态同刻时，交真实结果（不覆盖为超时/转后台）。
 // 任务保持 running，默认无操作保持安全（不重跑/不重复调用）；超时不计熔断失败（慢 ≠ 坏）。
-// 调用级 async/timeout（及旧别名 _async/_timeout）仍是最高优先级覆盖（policy_lock 除外）。
+// 调用级 async/timeout 仍是最高优先级覆盖（policy_lock 除外）。
 // 旧 on_timeout / cancel_on_timeout 字段与 legacy awaiting/cancel 分支已删除（不兼容旧语义）。
-func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
+func (g *Gateway) doCall(ctx context.Context, req CallReq) (map[string]any, int, string) {
+	// 入口即已取消（调用方在派发前放弃）：不 spawn、不建任务，直接返回 cancelled 语义结果。
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return cancelledCallResult(err.Error()), 0, ""
+		}
+	}
 	args := map[string]any{}
 	for k, v := range req.Arguments {
 		args[k] = v
 	}
-	// 调用级覆盖（同名 async/timeout；兼容旧保留键 _async/_timeout）
-	callMode := strFrom(args, "async", strFrom(args, "_async", ""))
+	// 调用级覆盖（仅 async / timeout）。
+	// 旧保留键 `_async` / `_timeout` 已退役：**不读取、不剥离** —— 视作普通工具参数原样
+	// 透传给下游（若下游 schema 拒绝未知参数，调用会以工具错误返回；这是预期语义，不是 gateway 兼容层）。
+	callMode := strFrom(args, "async", "")
 	delete(args, "async")
-	delete(args, "_async")
-	callTimeout := floatFrom(args, "timeout", floatFrom(args, "_timeout", 0))
+	callTimeout := floatFrom(args, "timeout", 0)
 	delete(args, "timeout")
-	delete(args, "_timeout")
 	// 调用展示名剥离：gateway 注入的展示用参数（LLM 必填、UI/CLI 展示），不传下游工具。
 	// 唯一命名 = display_name（tool_call_display_name）；旧 purpose 已作废。
 	displayName := strFrom(args, displayNameArg, "")
@@ -888,7 +971,7 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 	}
 	if !policyLock {
 		switch strings.ToLower(callMode) {
-		case "auto", "always", "never", "manual", "sync", "async":
+		case "auto", "manual", "sync", "async":
 			mode = normalizeToolMode(callMode)
 		case "true", "1":
 			mode = "async"
@@ -933,7 +1016,7 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 		callID = fmt.Sprintf("call-%06d", g.callSeq.Add(1))
 	}
 	execCtx = withCallID(execCtx, callID)
-	run := func(ctx2 context.Context) (*mcp.CallToolResult, error) {
+	run := func(ctx2 context.Context, t *ExecTask) (*mcp.CallToolResult, error) {
 		// 前置钩子（若声明）：在后台执行 goroutine 内串行调用；失败 = 工具不执行（真实失败，
 		// 经 mcp-tasks-report state=error 交付）。钩子失败不计熔断失败，但须复位试探标志
 		//（allow() 已放行 → 本调用仍须以 cancel/failure/success 之一收尾）。
@@ -943,7 +1026,11 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 				return nil, fmt.Errorf("%s", msg)
 			}
 		}
-		res, err := ps.prov.Call(ctx2, route.Original, args)
+		// call_id 实际登记 id 回写：provider 冲突加 `#n` 后，取消（CancelCall）/ progressToken /
+		// ExecTask.CallID 统一使用同一实际 id（在飞期间即可定位）。
+		res, err := g.callProvider(ctx2, ps.prov, route.Original, args, func(callID string) {
+			g.tm.setCallID(t, callID)
+		})
 		if ctx2.Err() == context.Canceled {
 			// 用户取消：不计熔断失败；仅试探调用复位 half-open 单飞标志（C-18），
 			// 普通调用被取消不得复位 probing（否则打破单飞，C-32）。
@@ -994,7 +1081,6 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 	case "async":
 		// 仅异步：启动即返回 pending；终态经 mcp-tasks-report 交付。
 		spec.allowDetach = false
-		spec.allowWait = false
 		t, err := g.tm.start(execCtx, spec, run)
 		if err != nil {
 			return nil, -32000, err.Error()
@@ -1006,7 +1092,6 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 	case "sync":
 		// 仅同步：阻塞等待结果；执行硬上限 >0 到时取消并返回超时错误（-32000）。
 		spec.allowDetach = false
-		spec.allowWait = true
 		t, err := g.tm.spawn(execCtx, spec, run)
 		if err != nil {
 			return nil, -32000, err.Error()
@@ -1014,11 +1099,10 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 		settled = true
 		g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseStarted, map[string]any{"mode": mode, "hard_timeout_s": hardLimit})
 		hardFired := g.armHardLimit(t, hardLimit)
-		d := g.awaitSync(t, hardLimit, hardFired)
+		d := g.awaitSync(ctx, t, hardLimit, hardFired)
 		return d.result, d.code, d.errMsg
 	default: // auto / manual：任务化启动（一次调用），到阈值点自动转后台 / 交用户裁决
 		spec.allowDetach = true
-		spec.allowWait = false
 		t, err := g.tm.spawn(execCtx, spec, run)
 		if err != nil {
 			return nil, -32000, err.Error()
@@ -1026,7 +1110,7 @@ func (g *Gateway) doCall(req CallReq) (map[string]any, int, string) {
 		settled = true
 		g.tm.emitExec(spec.instanceID, t.ID, ExecPhaseStarted, map[string]any{"mode": mode, "threshold_s": thresholdSec, "hard_timeout_s": hardLimit})
 		hardFired := g.armHardLimit(t, hardLimit)
-		d := g.awaitThreshold(t, mode, thresholdSec, hardLimit, hardFired)
+		d := g.awaitThreshold(ctx, t, mode, thresholdSec, hardLimit, hardFired)
 		return d.result, d.code, d.errMsg
 	}
 }
@@ -1067,16 +1151,38 @@ func (g *Gateway) armHardLimit(t *ExecTask, hardLimit float64) <-chan struct{} {
 	return fired
 }
 
+// callDelivery 是单次 tools/call 的最终交付（result / 结构化错误码 / 错误文案 三元组）。
+// 原 timeout_arbiter.go 的 taskx 外壳已删除（2026-11-16：生产 doCall 走 awaitSync /
+// awaitThreshold 直接 select，外壳仅历史测试使用）；本类型保留为生产交付形态。
+type callDelivery struct {
+	result map[string]any
+	code   int
+	errMsg string
+}
+
 // awaitSync 仅同步模式：等待任务完成；执行硬上限触发 → 返回超时错误（-32000，任务已被取消）。
-// 无硬上限（fired=nil）→ 一直等待完成或用户取消。
-func (g *Gateway) awaitSync(t *ExecTask, hardLimit float64, fired <-chan struct{}) callDelivery {
+// 无硬上限（fired=nil）→ 等待完成或用户取消。调用方 ctx 取消 → 取消在飞任务并返回
+// cancelled 语义结果（调用方 ctx **只用于等待窗口**，不派生任务 ctx）。
+func (g *Gateway) awaitSync(ctx context.Context, t *ExecTask, hardLimit float64, fired <-chan struct{}) callDelivery {
+	var callerDone <-chan struct{}
+	if ctx != nil {
+		callerDone = ctx.Done()
+	}
 	select {
+	case <-callerDone:
+		// 成功优先：同刻已终态 → 交真实结果，不覆盖为取消。
+		select {
+		case <-t.doneCh:
+			return callDelivery{result: g.tm.manualResult(t)}
+		default:
+		}
+		return g.cancelWaiting(t)
 	case <-t.doneCh:
 		// doneCh 可能由「硬上限取消」关闭：fired 已先于取消投递 → 此时按超时错误交付；
 		// 真实完成（state=done）则交结果。
 		select {
 		case <-fired:
-			if g.tm.currentState(t) != "done" {
+			if llmtypes.TaskState(g.tm.currentState(t)) != llmtypes.TaskStateDone {
 				return callDelivery{code: -32000, errMsg: fmt.Sprintf("工具执行超时（%vs）：%s", hardLimit, t.Tool)}
 			}
 		default:
@@ -1084,7 +1190,7 @@ func (g *Gateway) awaitSync(t *ExecTask, hardLimit float64, fired <-chan struct{
 		return callDelivery{result: g.tm.manualResult(t)}
 	case <-fired:
 		// 成功优先：通知与终态同刻（真实完成已写入）→ 交真实结果。
-		if g.tm.currentState(t) == "done" {
+		if llmtypes.TaskState(g.tm.currentState(t)) == llmtypes.TaskStateDone {
 			return callDelivery{result: g.tm.manualResult(t)}
 		}
 		return callDelivery{code: -32000, errMsg: fmt.Sprintf("工具执行超时（%vs）：%s", hardLimit, t.Tool)}
@@ -1095,31 +1201,51 @@ func (g *Gateway) awaitSync(t *ExecTask, hardLimit float64, fired <-chan struct{
 //   - auto：阈值点 → 自动转后台（不重跑）→ pending；
 //   - manual：阈值点 → **继续同步等待**，只发 mcp-tools-timeout{options:[detach,cancel],
 //     blocking:true} 通知前端「可转异步」；不操作则等真实完成，点转异步 → pending，
-//     点取消 → 取消终态；**不进入 awaiting、不提前返回**；
+//     点取消 → 取消终态；**不提前返回**；
 //   - 执行硬上限先到 → 取消任务并返回超时错误（-32000）；
 //   - 成功优先：到点同刻已终态 → 交真实结果（不覆盖为超时/转后台）。
 //
 // threshold <= 0（显式 0/-1 = 不设点）→ 不设计时器，一直等待完成 / 硬上限 / 用户转后台。
-func (g *Gateway) awaitThreshold(t *ExecTask, mode string, thresholdSec, hardLimit float64, fired <-chan struct{}) callDelivery {
+// 调用方 ctx 取消 → 取消在飞任务并返回 cancelled 语义结果（只取消等待窗口，不派生任务 ctx）。
+func (g *Gateway) awaitThreshold(ctx context.Context, t *ExecTask, mode string, thresholdSec, hardLimit float64, fired <-chan struct{}) callDelivery {
 	var thrC <-chan time.Time
 	if thresholdSec > 0 {
 		timer := time.NewTimer(time.Duration(thresholdSec * float64(time.Second)))
 		defer timer.Stop()
 		thrC = timer.C
 	}
+	var callerDone <-chan struct{}
+	if ctx != nil {
+		callerDone = ctx.Done()
+	}
 	done := func() callDelivery { return callDelivery{result: g.tm.manualResult(t)} }
-	pending := func() callDelivery {
-		g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseDetached, map[string]any{"trigger": "manual"})
+	pending := func(trigger string, detail map[string]any) callDelivery {
+		// 同一解绑可能同时被 DetachExec（手工）与等待侧观察 → claim 去重，只上报一次。
+		if g.tm.claimDetachReport(t) {
+			if detail == nil {
+				detail = map[string]any{}
+			}
+			detail["trigger"] = trigger
+			g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseDetached, detail)
+		}
 		return callDelivery{result: pendingResult(t.ID)}
 	}
 	for {
 		select {
+		case <-callerDone:
+			// 成功优先：同刻已终态 → 交真实结果，不覆盖为取消。
+			select {
+			case <-t.doneCh:
+				return done()
+			default:
+			}
+			return g.cancelWaiting(t)
 		case <-t.doneCh:
 			// doneCh 可能由「硬上限取消」关闭（fired 先于取消投递 → 按超时错误交付）；
 			// 真实完成（state=done）则交结果。
 			select {
 			case <-fired:
-				if g.tm.currentState(t) != "done" {
+				if llmtypes.TaskState(g.tm.currentState(t)) != llmtypes.TaskStateDone {
 					return callDelivery{code: -32000, errMsg: fmt.Sprintf("工具执行超时（%vs）：%s", hardLimit, t.Tool)}
 				}
 			default:
@@ -1127,10 +1253,10 @@ func (g *Gateway) awaitThreshold(t *ExecTask, mode string, thresholdSec, hardLim
 			return done()
 		case <-t.detachCh: // 用户经 UI/任务面板转后台
 			g.logf("[gateway] tool %s detached to background (exec %s)", t.Tool, t.ID)
-			return pending()
+			return pending("manual", nil)
 		case <-fired: // 执行硬上限（armHardLimit 已取消任务）
 			// 成功优先：真实完成与通知同刻 → 交真实结果。
-			if g.tm.currentState(t) == "done" {
+			if llmtypes.TaskState(g.tm.currentState(t)) == llmtypes.TaskStateDone {
 				return done()
 			}
 			return callDelivery{code: -32000, errMsg: fmt.Sprintf("工具执行超时（%vs）：%s", hardLimit, t.Tool)}
@@ -1145,7 +1271,9 @@ func (g *Gateway) awaitThreshold(t *ExecTask, mode string, thresholdSec, hardLim
 			if mode == "auto" {
 				if derr := g.tm.autoDetach(t); derr == nil {
 					g.logf("[gateway] tool %s reached threshold %vs, exec %s moved to background", t.Tool, thresholdSec, t.ID)
-					g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseDetached, map[string]any{"trigger": "auto", "threshold_s": thresholdSec})
+					if g.tm.claimDetachReport(t) {
+						g.tm.emitExec(t.OwnerInstance, t.ID, ExecPhaseDetached, map[string]any{"trigger": "auto", "threshold_s": thresholdSec})
+					}
 					return callDelivery{result: pendingResult(t.ID)}
 				}
 				// 竞态：恰在阈值处已终态/已解绑 → 走对应交付。
@@ -1154,20 +1282,20 @@ func (g *Gateway) awaitThreshold(t *ExecTask, mode string, thresholdSec, hardLim
 					return done()
 				case <-t.detachCh:
 					g.logf("[gateway] tool %s detached to background (exec %s)", t.Tool, t.ID)
-					return pending()
+					return pending("manual", nil)
 				default:
 					return done()
 				}
 			}
-			// manual：阈值点只通知「可转异步」，**继续同步等待**（不进入 awaiting、不提前返回）。
+			// manual：阈值点只通知「可转异步」，**继续同步等待**（不提前返回）。
 			// 终态优先 / 已解绑在此刻竞态下仍按对应路径交付。
 			options := []string{"detach", "cancel"}
 			switch g.tm.thresholdNoticeState(t) {
 			case "terminal":
 				return done()
-			case "detached":
+			case string(llmtypes.TaskStateDetached):
 				g.logf("[gateway] tool %s already detached at threshold (exec %s)", t.Tool, t.ID)
-				return callDelivery{result: pendingResult(t.ID)}
+				return pending("manual", nil)
 			}
 			g.emitToolsTimeout(t, mode, thresholdSec, options, true)
 			// thrC 已置 nil → 回到循环，继续等 doneCh / detachCh / fired。
@@ -1176,10 +1304,20 @@ func (g *Gateway) awaitThreshold(t *ExecTask, mode string, thresholdSec, hardLim
 	}
 }
 
+// cancelWaiting 是「调用方 ctx 在等待窗口取消」的收口：同步置任务 cancelled（终态立即可读），
+// provider 取消阶梯在后台异步执行（cancelRefAsync），等待方立刻拿到 cancelled 语义结果。
+// 任务已终态（与真实完成竞态）→ 交真实结果（成功优先）。
+func (g *Gateway) cancelWaiting(t *ExecTask) callDelivery {
+	if err := g.tm.cancelRefAsync(t.OwnerInstance, t.ID); err != nil {
+		g.logf("[gateway] caller ctx cancelled while waiting exec %s: %v", t.ID, err)
+	}
+	return callDelivery{result: g.tm.manualResult(t)}
+}
+
 // emitToolsTimeout 发「到达转异步阈值」下行事件（mcp-tools-timeout，fire-and-forget）：
 // 载荷 {instance_id, tool_call_id, task_id, tool, reason:"timeout", timeout_s, options, mode, blocking}。
 // manual 新语义：`blocking=true` 表示原调用**仍在同步等待**，该事件只是「现在可以转异步」的通知；
-// 前端据此高亮转异步图标，不进入 awaiting 裁决条。
+// 前端据此高亮转异步图标。
 func (g *Gateway) emitToolsTimeout(t *ExecTask, mode string, timeoutSec float64, options []string, blocking bool) {
 	g.logf("[gateway] tool %s reached threshold %vs (mode=%s, blocking=%v, exec %s, options=%v)", t.Tool, timeoutSec, mode, blocking, t.ID, options)
 	if g.params.Hooks.OnToolsTimeout == nil {
@@ -1218,49 +1356,65 @@ func (g *Gateway) onTaskCancel(t *ExecTask) {
 	if g.isStopped() {
 		return
 	}
-	if t.ProviderKey == "" {
+	// 执行池已进入 Stop 收口（shuttingDown）→ 同样跳过阶梯：此时 provider 即将关闭，
+	// 重建没有意义，且可能产生无人观测的孤儿进程。
+	if g.tm.isShuttingDown() {
 		return
 	}
-	ps, ok := g.reg.provider(t.ProviderKey)
+	// 锁内快照：取消阶梯在后台协程执行，执行 goroutine/CallWithID 可能并发写 CallID 等字段。
+	g.tm.mu.Lock()
+	providerKey, callID := t.ProviderKey, t.CallID
+	instanceID, workDir, execID := t.OwnerInstance, t.WorkDir, t.ID
+	g.tm.mu.Unlock()
+	if providerKey == "" {
+		return
+	}
+	ps, ok := g.reg.provider(providerKey)
 	if !ok || ps.prov == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	// L7 取消阶梯：provider 支持按调用取消（CallCanceller = proxyProvider）且有 call_id →
+	// L7 取消阶梯：provider 支持按调用取消（CallCanceller = proxyProvider）且有实际 call_id →
 	// 走 CancelCall（L0 协议取消 → L1 宽限 grace_ms → L2 关连接 → L3 杀进程树），
 	// 同槽其他在飞调用按 cascade-report 连带终止（任务层置 slot_killed 错误摘要）。
-	if cc, ok := ps.prov.(CallCanceller); ok && t.CallID != "" {
-		rep, cerr := cc.CancelCall(ctx, t.CallID, 0) // grace=0 → 用 provider 配置（grace_ms，缺省 2000）
+	if cc, ok := ps.prov.(CallCanceller); ok && callID != "" {
+		rep, cerr := cc.CancelCall(ctx, callID, 0) // grace=0 → 用 provider 配置（grace_ms，缺省 2000）
 		if len(rep.Cascaded) > 0 {
-			n := g.tm.cancelCascade(t.CallID, rep.Cascaded)
-			g.logf("[gateway] provider %s: cancel %s cascade-aborted %d exec(s) on same slot: %v", t.ProviderKey, t.CallID, n, rep.Cascaded)
+			n := g.tm.cancelCascade(rep.CallID, rep.Cascaded)
+			g.logf("[gateway] provider %s: cancel %s cascade-aborted %d exec(s) on same slot: %v", providerKey, rep.CallID, n, rep.Cascaded)
 		}
 		if cerr != nil {
-			g.logf("[gateway] provider %s: cancel call %s failed: %v（graceful=%v conn_closed=%v killed=%v）",
-				t.ProviderKey, t.CallID, cerr, rep.Graceful, rep.ConnClosed, rep.Killed)
+			// 与 Terminate 失败同口径：状态置 failed + 变更通知 + error 执行态（不得仅 log）。
+			g.reportCancelLadderFailure(ps, providerKey, instanceID, execID, "cancel-call", cerr)
 		}
 		return
 	}
-	rebuilt, err := ps.prov.Terminate(ctx, t.OwnerInstance, t.WorkDir)
+	rebuilt, err := ps.prov.Terminate(ctx, instanceID, workDir)
 	if err != nil {
-		name := t.ProviderKey
-		if ps.entry != nil && ps.entry.ID != "" {
-			name = ps.entry.ID
-		}
-		// 注册表状态同步置 failed：否则叠加本轮 monitorSpawned 的 SpawnedSelf() 短路（空槽不再观测）
-		// 会残留 connected（幽灵）——servers/list 仍显示在线，与「重建失败」通知自相矛盾。
-		g.reg.setStatus(t.ProviderKey, "failed")
-		g.notifyMCPChanged(t.OwnerInstance, map[string]any{
-			"kind": KindServer, "name": name, "status": "failed", "reason": err.Error(),
-		})
-		g.logf("[gateway] provider %s respawn after cancel failed: %v", t.ProviderKey, err)
-		// 执行态上报（P3-① 上报点 ⑤-异常）：取消后 respawn 失败 → error{message}（不含堆栈）;
-		// 层侧状态单调（cancelled 不可逆）下该态变更会被拒绝并记日志，仅作异常留痕。
-		g.tm.emitExecError(t.OwnerInstance, t.ID, err.Error(), map[string]any{"stage": "cancel-respawn"})
+		g.reportCancelLadderFailure(ps, providerKey, instanceID, execID, "cancel-respawn", err)
 		return
 	}
 	_ = rebuilt
+}
+
+// reportCancelLadderFailure 把取消阶梯失败**可见化**（与既有 respawn 失败同口径）：
+// 注册表状态 failed + mcp-changed{status:failed} 通知 + error 执行态上报（带阶段明细）。
+func (g *Gateway) reportCancelLadderFailure(ps *providerState, providerKey, instanceID, execID, stage string, err error) {
+	name := providerKey
+	if ps != nil && ps.entry != nil && ps.entry.ID != "" {
+		name = ps.entry.ID
+	}
+	// 注册表状态同步置 failed：否则叠加本轮 monitorSpawned 的 SpawnedSelf() 短路（空槽不再观测）
+	// 会残留 connected（幽灵）——servers/list 仍显示在线，与失败通知自相矛盾。
+	g.reg.setStatus(providerKey, "failed")
+	g.notifyMCPChanged(instanceID, map[string]any{
+		"kind": KindServer, "name": name, "status": "failed", "reason": err.Error(),
+	})
+	g.logf("[gateway] provider %s cancel ladder failed (%s): %v", providerKey, stage, err)
+	// 执行态上报（P3-① 上报点 ⑤-异常）：取消后 respawn/cancel 失败 → error{message}（不含堆栈）;
+	// 层侧状态单调（cancelled 不可逆）下该态变更会被拒绝并记日志，仅作异常留痕。
+	g.tm.emitExecError(instanceID, execID, err.Error(), map[string]any{"stage": stage})
 }
 
 // asyncDefaults 是路由工具 `_meta` 的异步策略默认族（async / async-threshold / timeout / policy_lock）。
@@ -1305,12 +1459,12 @@ func toolAsyncMeta(route *toolRoute) asyncDefaults {
 }
 
 // normalizeToolMode 把契约/界面/调用级的枚举收敛到四模式 sync|async|auto|manual
-// （兼容旧别名 never→sync / always→async；非法值 → auto）。
+// （非法值 → auto；不再接受历史 never/always）。
 func normalizeToolMode(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "sync", "never":
+	case "sync":
 		return "sync"
-	case "async", "always":
+	case "async":
 		return "async"
 	case "manual":
 		return "manual"
@@ -1345,25 +1499,8 @@ func pendingResult(taskID string) map[string]any {
 	return map[string]any{
 		"content": []mcp.Content{&mcp.TextContent{Text: "任务已转后台执行"}},
 		"structuredContent": map[string]any{
-			"status":  "pending",
+			"status":  string(llmtypes.TaskStatePending),
 			"task_id": taskID,
-		},
-	}
-}
-
-// awaitingResult 构造旧 manual/never 到达超时点后的**立即返回**（2026-11-06 历史；2026-11-15
-// manual 新语义已不再调用——仅保留函数形状供历史测试/兼容参考）。
-// {status:"awaiting", task_id, reason:"timeout", timeout_s, options}；不置 isError（非失败）。
-// 后续裁决（wait/detach/cancel）与终态结果均作为独立事件 / mcp-tasks-report 交付。
-func awaitingResult(taskID string, timeoutSec float64, options []string) map[string]any {
-	return map[string]any{
-		"content": []mcp.Content{&mcp.TextContent{Text: "任务等待用户裁决"}},
-		"structuredContent": map[string]any{
-			"status":    "awaiting",
-			"task_id":   taskID,
-			"reason":    "timeout",
-			"timeout_s": timeoutSec,
-			"options":   options,
 		},
 	}
 }
@@ -1398,14 +1535,14 @@ func toolErrorResult(msg string) map[string]any {
 //     （I-62：供 server 同步返回路径把任务节点落 cancelled 而非 done，不靠文本判定）
 func manualResultMap(t *ExecTask) map[string]any {
 	switch t.State {
-	case "error", "cancelled":
+	case llmtypes.TaskStateError, llmtypes.TaskStateCancelled:
 		msg := t.Error
 		if msg == "" {
-			msg = "task " + t.State
+			msg = "task " + string(t.State)
 		}
 		m := toolErrorResult(msg)
-		if t.State == "cancelled" {
-			m["structuredContent"] = map[string]any{"status": "cancelled", "task_id": t.ID}
+		if t.State == llmtypes.TaskStateCancelled {
+			m["structuredContent"] = map[string]any{"status": string(llmtypes.TaskStateCancelled), "task_id": t.ID}
 		}
 		return m
 	default:
@@ -1416,10 +1553,18 @@ func manualResultMap(t *ExecTask) map[string]any {
 	}
 }
 
+// cancelledCallResult 构造「调用已取消」的工具级结果（isError + structuredContent.status=cancelled），
+// 与同步取消路径的交付形状一致（I-62：供 server 把任务节点落 cancelled 而非 done）。
+func cancelledCallResult(msg string) map[string]any {
+	m := toolErrorResult(msg)
+	m["structuredContent"] = map[string]any{"status": string(llmtypes.TaskStateCancelled)}
+	return m
+}
+
 // taskStatusMap 构造执行池状态快照（gateway 侧视图；控制面方法面已移除，保留供内部/测试诊断用）。
 func taskStatusMap(t *ExecTask) map[string]any {
 	m := map[string]any{
-		"task_id": t.ID, "tool": t.Tool, "state": t.State,
+		"task_id": t.ID, "tool": t.Tool, "state": string(t.State),
 		"created_at": t.CreatedAt, "instance_id": t.OwnerInstance,
 	}
 	if !t.StartedAt.IsZero() {
@@ -1431,26 +1576,19 @@ func taskStatusMap(t *ExecTask) map[string]any {
 	if t.Error != "" {
 		m["error"] = t.Error
 	}
-	// 「超时待用户裁决」态（I-57）：仅 awaiting 时输出，供前端切会话/刷新后恢复裁决条；
-	// 裁决（wait/detach/cancel）或终态后已清除 → 不输出。options 与 mcp-tools-timeout 事件一致。
-	if t.awaiting {
-		m["awaiting"] = map[string]any{
-			"reason":    "timeout",
-			"timeout_s": t.awaitingTimeoutS,
-			"options":   t.awaitingOptions,
-		}
-	}
 	return m
 }
 
 func (g *Gateway) handleServersList(v *call) error {
 	var req ServerReq
-	_ = v.JSON(&req)
+	if err := v.JSON(&req); err != nil {
+		return methodError(-32700, "parse error: %s", err.Error())
+	}
 	v.Result = map[string]any{"servers": g.reg.serverViews(req.Server)}
 	return nil
 }
 
-// regServerSpec 是 kind=server 的进程规格（register 载荷 mcp_server，可选）——
+// regServerSpec 是 kind=server 的进程规格（register 载荷 mcp_server，**必填**）——
 // 带 runtime = spawned（网关拉起 + 连接 + 生命周期；stop = unregister）；
 // 无 runtime 仅 url = proxied（连接已运行 server）。规格字段与 servers.list 对齐。
 type regServerSpec struct {
@@ -1469,13 +1607,9 @@ type regServerSpec struct {
 	Isolate     *bool             `json:"isolate,omitempty"` // 按 workdir 隔离连接；缺省（null）= 按 transport 推断：stdio→true / http|sse→false
 	// 池化配置（L6；键名与 servers.list / ServerEntry 一致）。
 	PoolKey       string `json:"pool_key,omitempty"`       // shared（缺省）| call
-	PoolSize      int    `json:"pool_size,omitempty"`      // 每池键连接槽数（缺省 1）
 	MaxConcurrent int    `json:"max_concurrent,omitempty"` // 每键实例上限（缺省 5；且 ≤ Params.MaxTasks）
 	GraceMs       int    `json:"grace_ms,omitempty"`       // 取消阶梯 L1 宽限期（毫秒，缺省 2000）
-	KillPolicy    string `json:"kill_policy,omitempty"`    // 固定 cascade-report
-	// Sandbox/SandboxDirs：沙箱（仅 stdio 的 spawn 下发；nil/未设置 = 不隔离）。
-	// 与 Isolate 独立、互不替代（语义见 ServerEntry.Sandbox）。
-	Sandbox     *bool         `json:"sandbox,omitempty"`
+	// SandboxDirs：沙箱可写目录（仅 stdio 的 spawn 下发；空 = 不隔离）。
 	SandboxDirs []SandboxRule `json:"sandbox_dirs,omitempty"`
 	Origin      string        `json:"origin,omitempty"` // 来源：builtin/user；缺省 user（安全默认）
 }
@@ -1487,12 +1621,9 @@ type regMsg struct {
 	InstanceID     string            `json:"instance_id,omitempty"`
 	Kind           string            `json:"kind,omitempty"` // server(缺省)/tool/agent/prompt/skill/resource
 	Name           string            `json:"name"`
-	Dir            string            `json:"dir,omitempty"`              // kind=server：**已移除**（GATEWAY-2 L5）；携带时明确报错，须改用 mcp_server{runtime,args,transport=stdio}
-	URL            string            `json:"url,omitempty"`              // kind=server（顶层兼容：proxied）
-	Transport      string            `json:"transport,omitempty"`        // kind=server（顶层兼容）
-	Namespace      string            `json:"namespace,omitempty"`        // kind=server
+	Dir            string            `json:"dir,omitempty"`              // kind=server：**已移除**（GATEWAY-2 L5）；携带时明确报错
 	Aliases        map[string]string `json:"aliases,omitempty"`          // kind=server：原语名 → 暴露名（alias 优先于 namespace 前缀）
-	ServerSpec     *regServerSpec    `json:"mcp_server,omitempty"`       // kind=server：进程规格（runtime→spawned）
+	ServerSpec     *regServerSpec    `json:"mcp_server,omitempty"`       // kind=server：**唯一**进程规格载体（必填）
 	Description    string            `json:"description,omitempty"`      // kind=tool/asset
 	Node           string            `json:"node,omitempty"`             // kind=asset：来源节点名（缺省 "server"）
 	Schema         string            `json:"schema,omitempty"`           // kind=tool（JSON Schema 文本）
@@ -1524,68 +1655,52 @@ func (g *Gateway) registerServer(v *call, req regMsg) error {
 	if req.Dir != "" {
 		return methodError(-32602, "dir server 已移除（GATEWAY-2 L5）：请以 mcp_server{runtime,args,transport=stdio} 登记目录节点")
 	}
-	// 合并规格：顶层 url/transport/namespace 兼容旧载荷；mcp_server 承载完整进程规格。
+	// servers/register 只接受 mcp_server 规格（顶层 url/transport/namespace 已删除，不再合并）。
+	s := req.ServerSpec
+	if s == nil {
+		return methodError(-32602, "mcp_server spec is required (kind=server)：proxied 需 mcp_server.url，spawned 需 mcp_server.runtime")
+	}
 	entry := &ServerEntry{
-		ID: req.Name, Name: req.Name, Transport: req.Transport,
-		Namespace: req.Namespace, Enabled: true, Aliases: map[string]string{},
+		ID: req.Name, Name: req.Name, Enabled: true, Aliases: map[string]string{},
 		Scope: scope,
 	}
 	// 来源标注：顶层 origin 优先，其次 mcp_server.origin；缺省/未知 → user（安全默认）。
 	// 仅 Origin=builtin（本仓自有/内置）才向其注入 _meta 内部上下文。
 	origin := req.Origin
-	if origin == "" && req.ServerSpec != nil {
-		origin = req.ServerSpec.Origin
+	if origin == "" {
+		origin = s.Origin
 	}
 	entry.Origin = normalizeOrigin(origin)
 	if len(req.Aliases) > 0 {
 		entry.Aliases = req.Aliases
 	}
-	if s := req.ServerSpec; s != nil {
-		entry.Runtime = s.Runtime
-		entry.Args = s.Args
-		entry.Description = s.Description
-		entry.Category = s.Category
-		entry.Env = s.Env
-		entry.Headers = s.Headers
-		entry.Cwd = s.Cwd
-		entry.HotTools = s.HotTools
-		entry.TimeoutSec = s.TimeoutSec
-		entry.Isolate = s.Isolate // nil = 按 transport 推断（stdio→true）
-		entry.PoolKey = s.PoolKey
-		entry.PoolSize = s.PoolSize
-		entry.MaxConcurrent = s.MaxConcurrent
-		entry.GraceMs = s.GraceMs
-		entry.KillPolicy = s.KillPolicy
-		entry.Sandbox = s.Sandbox // nil/未设置 = 不隔离（默认兼容）；仅 stdio 的 spawn 生效
-		entry.SandboxDirs = s.SandboxDirs
-		if req.URL == "" {
-			entry.URL = s.URL
-		}
-		if req.Transport == "" {
-			entry.Transport = s.Transport
-		}
-		if req.Namespace == "" {
-			entry.Namespace = s.Namespace
-		}
-	}
-	if entry.URL == "" {
-		entry.URL = req.URL
-	}
-	if entry.Transport == "" {
-		entry.Transport = req.Transport
-	}
-	if entry.Namespace == "" {
-		entry.Namespace = req.Namespace
-	}
+	entry.Runtime = s.Runtime
+	entry.URL = s.URL
+	entry.Transport = s.Transport
+	entry.Namespace = s.Namespace
+	entry.Args = s.Args
+	entry.Description = s.Description
+	entry.Category = s.Category
+	entry.Env = s.Env
+	entry.Headers = s.Headers
+	entry.Cwd = s.Cwd
+	entry.HotTools = s.HotTools
+	entry.TimeoutSec = s.TimeoutSec
+	entry.Isolate = s.Isolate // nil = 按 transport 推断（stdio→true）
+	entry.PoolKey = s.PoolKey
+	entry.MaxConcurrent = s.MaxConcurrent
+	entry.GraceMs = s.GraceMs
+	entry.SandboxDirs = s.SandboxDirs
 	if entry.URL == "" && entry.Runtime == "" {
-		return methodError(-32602, "name/runtime or url required (kind=server): proxied 需 url，spawned 需 mcp_server.runtime")
+		return methodError(-32602, "mcp_server.runtime or mcp_server.url required (kind=server)")
 	}
 	// register = start：同名 connected/connecting → 拒绝（先 unregister 再 register = restart 编排）；
 	// failed 残留（启动失败留状态）→ 清理后重连。冲突按 (scope, name)：不同 instance 可同名并存
 	for _, key := range []string{provKey("spawned", scope, req.Name), provKey("proxied", scope, req.Name)} {
 		if ps, ok := g.reg.provider(key); ok {
-			if ps.status == "connected" || ps.status == "connecting" {
-				return methodError(-32000, "server %s already registered (%s)；stop 先 unregister", req.Name, ps.status)
+			st, _ := g.reg.statusOf(key)
+			if st == "connected" || st == "connecting" {
+				return methodError(-32000, "server %s already registered (%s)；stop 先 unregister", req.Name, st)
 			}
 			_ = ps.prov.Close()
 			g.reg.removeProvider(key)
@@ -1603,10 +1718,16 @@ func (g *Gateway) registerTool(v *call, req regMsg) error {
 	if req.Name == "" {
 		return methodError(-32602, "name is required (kind=tool)")
 	}
+	if strings.TrimSpace(req.HandlerSubject) == "" {
+		return methodError(-32602, "handler_subject is required (kind=tool)：注册工具必须有回调主题")
+	}
 	scope := normalizeScope(req.Scope)
 	var schema map[string]any
 	if req.Schema != "" {
-		_ = json.Unmarshal([]byte(req.Schema), &schema)
+		if err := json.Unmarshal([]byte(req.Schema), &schema); err != nil {
+			// 非法 schema 明确拒绝（-32602）：不得替换为空 schema 仍注册（会让下游拿到无约束工具）。
+			return methodError(-32602, "tool %s: invalid schema JSON: %s", req.Name, err.Error())
+		}
 	}
 	norm, err := normalizeInputSchema(req.Name, schema)
 	if err != nil {
@@ -1625,8 +1746,16 @@ func (g *Gateway) registerTool(v *call, req regMsg) error {
 		if req.Category != "" {
 			t.Meta["category"] = req.Category
 		}
-		if req.Async != "" && req.Async != "auto" {
-			t.Meta["async"] = req.Async
+		if req.Async != "" {
+			mode := strings.ToLower(strings.TrimSpace(req.Async))
+			switch mode {
+			case "sync", "async", "auto", "manual":
+			default:
+				return methodError(-32602, "tool %s: invalid async mode %q（sync|async|auto|manual）", req.Name, req.Async)
+			}
+			if mode != "auto" {
+				t.Meta["async"] = mode
+			}
 		}
 		if req.AsyncThreshold > 0 {
 			t.Meta["async-threshold"] = req.AsyncThreshold
@@ -1718,9 +1847,15 @@ func (g *Gateway) unregisterTool(v *call, req regMsg) error {
 		return methodError(-32602, "name is required (kind=tool)")
 	}
 	scope := normalizeScope(req.Scope)
+	rt, had := g.regProv.GetToolFor(scope, req.Name)
 	g.regProv.UnregisterTool(scope, req.Name)
 	if err := g.refreshRegistered(); err != nil {
-		g.logf("[gateway] tool unregister refresh: %v", err)
+		// 刷新失败（如与并发注册的工具撞名）：回滚注册表条目并返回错误；旧路由保持不变，
+		// 不静默 continue 留下「注销了工具但路由仍指向不存在条目」的陈旧状态。
+		if had {
+			_ = g.regProv.RegisterTool(rt)
+		}
+		return methodError(-32000, "tool %q unregister refresh failed: %s（旧路由已保留）", req.Name, err.Error())
 	}
 	g.notifyMCPChanged(req.InstanceID, map[string]any{"kind": KindTool, "name": req.Name})
 	g.logf("[gateway] tool unregistered: %s (scope=%q)", req.Name, scope)
@@ -1749,11 +1884,6 @@ func (g *Gateway) unregisterAsset(v *call, req regMsg, kind string) error {
 // connectServer 接入一个 server（proxied/spawned）：建 client → spawn+就绪(spawned) →
 // 握手 → tools/list → 注册。spawned 连上后挂退出观测（意外退出 → failed 通知 + 清缓存）。
 func (g *Gateway) connectServer(ctx context.Context, e ServerEntry) error {
-	// 读取时迁移：旧 usr `mcps[].sandbox=true`（经 entry.Sandbox 透传，已废弃为开关来源）
-	// 并入 tool_sandbox.mcps，使既有配置在新模型下仍生效（新写入一律走 tool_sandbox.mcps）。
-	if e.Sandbox != nil && *e.Sandbox {
-		g.mergeLegacySandboxMCP(e.SandboxName())
-	}
 	prov, err := newProxyProvider(&e, g.params.CallTimeout, g.params.MaxTasks, g.logf, g.sandboxOnEntry,
 		NotifyHandlers{Progress: g.params.ProgressHandler, Elicit: g.params.ElicitHandler})
 	if err != nil {
@@ -1858,8 +1988,8 @@ func (g *Gateway) monitorSpawned(name, key string, prov *proxyProvider) {
 			if !g.waitSpawnedRebuild(prov) {
 				return
 			}
-			ps, ok := g.reg.provider(key)
-			if !ok || ps.status != "connected" {
+			st, ok := g.reg.statusOf(key)
+			if !ok || st != "connected" {
 				return
 			}
 			lastStart = time.Now() // 重建后的新进程起点 → 不计快速重启
@@ -1872,15 +2002,15 @@ func (g *Gateway) monitorSpawned(name, key string, prov *proxyProvider) {
 			if !g.waitSpawnedRebuild(prov) {
 				return
 			}
-			ps, ok := g.reg.provider(key)
-			if !ok || ps.status != "connected" {
+			st, ok := g.reg.statusOf(key)
+			if !ok || st != "connected" {
 				return
 			}
 			lastStart = time.Now() // 重建后的新进程起点 → 不计快速重启
 			continue
 		}
 		ps, ok := g.reg.provider(key)
-		if !ok || ps.status != "connected" {
+		if st, sok := g.reg.statusOf(key); !ok || !sok || st != "connected" {
 			return // 已被停/移除（非退出观测触发）
 		}
 		scope := ps.scope
@@ -1910,7 +2040,7 @@ func (g *Gateway) monitorSpawned(name, key string, prov *proxyProvider) {
 			g.mu.Lock()
 			stopped = g.stopped
 			g.mu.Unlock()
-			if stopped {
+			if stopped || prov.closed() {
 				return
 			}
 			// 退避期间亦按代际判定（同主循环口径）：已被重建路径认领或仍在重建窗口 → 不重复重建。
@@ -1918,8 +2048,7 @@ func (g *Gateway) monitorSpawned(name, key string, prov *proxyProvider) {
 				if !g.waitSpawnedRebuild(prov) {
 					return
 				}
-				ps2, ok2 := g.reg.provider(key)
-				if !ok2 || ps2.status != "connected" {
+				if st2, ok2 := g.reg.statusOf(key); !ok2 || st2 != "connected" {
 					return
 				}
 				lastStart = time.Now()
@@ -1930,7 +2059,11 @@ func (g *Gateway) monitorSpawned(name, key string, prov *proxyProvider) {
 			}
 		}
 		lastStart = time.Now() // 重建后的新进程起点
-		// 意外退出：恒重建 + 重注册（继续观测新进程）
+		// 意外退出：恒重建 + 重注册（继续观测新进程）。重建前复查关停状态：
+		// Stop 已发生 / provider 已 Close → 不再 Invalidate（避免 respawn 孤儿进程）。
+		if g.isStopped() || prov.closed() {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		_, ierr := prov.Invalidate(ctx)
 		var tools []*mcp.Tool

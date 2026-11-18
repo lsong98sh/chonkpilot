@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,11 +29,6 @@ const (
 	// PoolKeyCall 每次调用独占一条连接槽（键含 call_id），调用结束即销毁。
 	PoolKeyCall = "call"
 
-	// KillPolicyCascadeReport 取消杀进程时**报告**同槽被连带打断的在飞调用（固定策略）。
-	KillPolicyCascadeReport = "cascade-report"
-
-	// defaultPoolSize 仅保留配置解析兼容：动态池已不消费 pool_size（见 26 §9 L6）。
-	defaultPoolSize      = 1
 	defaultMaxConcurrent = 5
 	defaultGraceMs       = 2000
 )
@@ -57,17 +53,16 @@ func normalizeOrigin(s string) string {
 // 的一部分，而沙箱执行能力随 gateway 发布（见 sandbox 子包）。**配置的读取与持有仍在宿主**
 // （llm/server 解析 security-* 后填入），gateway 只接收结果。
 //
-// 2026-11-03（C1）：安全配置收敛为**只写白名单**——`Writable` 仅为兼容旧值保留（读取时忽略），
-// 列出的目录**一律视为可写**（递归）。写入侧只写 `{dir}`。
+// 2026-11-03（C1）：安全配置收敛为**只写白名单**——列出的目录**一律视为可写**（递归）。
+// 写入侧只写 `{dir}`；旧配置的 `writable` 键作为未知字段被 encoding/json 忽略。
 type SandboxRule struct {
-	Dir      string `json:"dir"`
-	Writable bool   `json:"writable,omitempty"`
+	Dir string `json:"dir"`
 }
 
 // WritableRoots 从规则集提取可写目录（TrimSpace、跳过空 Dir、去重、保序）。
 // Windows 下按大小写不敏感去重（盘符/路径名不区分大小写），其它平台原样比较。
 //
-// 2026-11-03（C1）：安全配置 = 只写白名单，**不再按 Writable 过滤**（旧值字段忽略）。
+// 2026-11-03（C1）：安全配置 = 只写白名单。
 //
 // 2026-10-21：从 core/sandbox 收归 gateway（与 SandboxRule 同处；spawn 时据此打 Low IL 标签）。
 func WritableRoots(rules []SandboxRule) []string {
@@ -113,28 +108,15 @@ type ServerEntry struct {
 	Isolate     *bool             // 按 workdir 隔离连接（nil = 按 transport 推断：stdio→true / http|sse→false）
 	Scope       string            // 归属域："" = global（servers.list/静态缺省）；servers/register 载荷 scope（instance id uuid）
 	Origin      string            // 来源：builtin（本仓自有/内置）/ user（用户定义/第三方）；空 = user（安全默认；`servers.list` 解析器显式填 builtin，见 parseServersList）
-	// Sandbox 是 agentbox 沙箱开关的**旧载体**（usr `mcps` 条目的 `sandbox` 键；register 载荷
-	// mcp_server.sandbox）：nil/未设置 = 不隔离（与引入前行为一致）；true = 对该上游 spawn 生效。
-	//
-	// **已废弃为开关来源（2026-10-12 重整）**：沙箱开关统一收敛到 usr `tool_sandbox.mcps`
-	// （key = MCP 条目名），gateway 在 stdio spawn 时按 entry.Name 查该表决定是否注入
-	// `CHONKPILOT_SANDBOX`。本字段仅作**读取时迁移**输入（gateway 把 true 并入 tool_sandbox.mcps，
-	// 见 tooloverride.go mergeLegacySandboxMCP），**不再直接作为开关**。
-	// **与 Isolate 语义不同、互不替代**：Isolate = 连接池按 (instance, workdir) 隔离；
-	// Sandbox = 把「可读 / 可写目录（递归）」策略下发到 spawn 出的上游进程。
-	// **仅 stdio 传输生效**（http/sse 不隔离，见 14-安全域-agentbox）。
-	Sandbox *bool `json:"sandbox,omitempty"`
 	// SandboxDirs 是该 server 的安全目录快照（prj `security-*` → {dir, writable}），
 	// 由装配层注入；仅开关开启（tool_sandbox.mcps）+ 传输 stdio + 非空时随 spawn 环境变量下发。
 	SandboxDirs []SandboxRule `json:"sandbox_dirs,omitempty"`
 
-	// 池化配置（L6；键名与设计稿 §3.6 一致）。缺省值见 PoolKeyMode / PoolSizeOrDefault /
-	// MaxConcurrentOrDefault / GraceOrDefault / KillPolicyName。
+	// 池化配置（L6；键名与设计稿 §3.6 一致）。缺省值见 PoolKeyMode / MaxConcurrentOrDefault /
+	// GraceOrDefault。
 	PoolKey       string `json:"pool_key,omitempty"`       // shared（缺省）| call
-	PoolSize      int    `json:"pool_size,omitempty"`      // **已不消费**（动态池不预建；仅保留解析兼容）
 	MaxConcurrent int    `json:"max_concurrent,omitempty"` // 每键实例上限（缺省 5；且 ≤ Params.MaxTasks）
 	GraceMs       int    `json:"grace_ms,omitempty"`       // 取消阶梯 L1 宽限期（毫秒，缺省 2000）
-	KillPolicy    string `json:"kill_policy,omitempty"`    // 固定 cascade-report（连带影响显式上报）
 
 	// Session 是**预连接的下游会话**（GATEWAY-2 L5 收口；非消息面字段，json:"-"）：
 	// 装配方（assembly）把进程内能力源经内存传输对连成标准 ClientSession 后随 ServerEntry
@@ -149,14 +131,6 @@ func (e ServerEntry) PoolKeyMode() string {
 		return PoolKeyCall
 	}
 	return PoolKeyShared
-}
-
-// PoolSizeOrDefault 返回每池键连接槽数（<=0 → 1）。
-func (e ServerEntry) PoolSizeOrDefault() int {
-	if e.PoolSize > 0 {
-		return e.PoolSize
-	}
-	return defaultPoolSize
 }
 
 // MaxConcurrentOrDefault 返回每 server 在途调用上限（<=0 → 5）。
@@ -175,9 +149,6 @@ func (e ServerEntry) GraceOrDefault() time.Duration {
 	}
 	return time.Duration(ms) * time.Millisecond
 }
-
-// KillPolicyName 返回杀进程连带策略（固定 cascade-report；其他取值归一为该策略）。
-func (e ServerEntry) KillPolicyName() string { return KillPolicyCascadeReport }
 
 // IsBuiltin 是否本仓自有/内置来源——**唯一**决定是否注入内部上下文 `_meta["chonkpilot"]` 的条件；
 // 空/未知来源按 user 处理（安全默认：不注入）。
@@ -214,8 +185,7 @@ func (e ServerEntry) IsolateEnabled() bool {
 }
 
 // SandboxPolicyJSON 返回 spawn 上游进程时注入的 agentbox 策略 JSON（`""` = **不注入**）。
-// sandboxOn 由调用方按 **usr `tool_sandbox.mcps[entry.SandboxName()]`** 决定（不再来自
-// entry.Sandbox——该字段已废弃为开关来源、仅作迁移输入）。生效条件（三者同时满足）：
+// sandboxOn 由调用方按 **usr `tool_sandbox.mcps[entry.SandboxName()]`** 决定。生效条件（三者同时满足）：
 // 开关开启 + 传输为 stdio + 允许目录非空。
 //
 //   - **仅 stdio**：http/sse 上游不经我们 spawn（或子进程与连接解耦），不施加隔离（用户口径）；
@@ -259,6 +229,13 @@ func parseServersList(data []byte) ([]ServerEntry, error) {
 	var entries []ServerEntry
 	cur := -1
 	lines := strings.Split(string(data), "\n")
+	parseInt := func(line int, key, val string) (int, error) {
+		n, err := strconv.Atoi(val)
+		if err != nil {
+			return 0, fmt.Errorf("line %d: %s=%q 不是合法整数: %w", line, key, val, err)
+		}
+		return n, nil
+	}
 	for i, raw := range lines {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
@@ -266,7 +243,8 @@ func parseServersList(data []byte) ([]ServerEntry, error) {
 		}
 		eq := strings.Index(line, "=")
 		if eq < 0 {
-			continue // 非法行忽略 + 由调用方 warn
+			// 畸形行（非注释且无 key=value）→ 明确报错（不静默忽略）。
+			return nil, fmt.Errorf("line %d: 非法行（应为 key=value）: %q", i+1, line)
 		}
 		key := strings.TrimSpace(line[:eq])
 		val := strings.TrimSpace(line[eq+1:])
@@ -280,14 +258,15 @@ func parseServersList(data []byte) ([]ServerEntry, error) {
 			continue
 		}
 		if cur < 0 {
-			continue // 字段在 tool= 之前 → 忽略
+			return nil, fmt.Errorf("line %d: 字段 %q 出现在 mcp.alias= 之前", i+1, key)
 		}
 		e := &entries[cur]
 		// key = <id>.<field>，须带本组前缀
 		if !strings.HasPrefix(key, e.ID+".") {
-			continue
+			return nil, fmt.Errorf("line %d: 字段 %q 不属于当前分组 %q（应以 %s. 开头）", i+1, key, e.ID, e.ID)
 		}
 		field := strings.TrimPrefix(key, e.ID+".")
+		var err error
 		switch field {
 		case "name":
 			e.Name = val
@@ -309,14 +288,17 @@ func parseServersList(data []byte) ([]ServerEntry, error) {
 		case "enabled":
 			e.Enabled = val == "true" || val == "1"
 		case "timeout":
-			fmt.Sscanf(val, "%d", &e.TimeoutSec)
+			if e.TimeoutSec, err = parseInt(i+1, key, val); err != nil {
+				return nil, err
+			}
 		case "namespace":
 			e.Namespace = val
 		case "alias":
 			kv := strings.SplitN(val, "=", 2)
-			if len(kv) == 2 {
-				e.Aliases[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
+			if len(kv) != 2 || strings.TrimSpace(kv[0]) == "" {
+				return nil, fmt.Errorf("line %d: %s=%q 非法（应为 原名=暴露名）", i+1, key, val)
 			}
+			e.Aliases[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
 		case "env":
 			e.Env = splitKVList(val)
 		case "headers":
@@ -333,14 +315,17 @@ func parseServersList(data []byte) ([]ServerEntry, error) {
 			e.Origin = normalizeOrigin(val)
 		case "pool_key":
 			e.PoolKey = val
-		case "pool_size":
-			fmt.Sscanf(val, "%d", &e.PoolSize)
 		case "max_concurrent":
-			fmt.Sscanf(val, "%d", &e.MaxConcurrent)
+			if e.MaxConcurrent, err = parseInt(i+1, key, val); err != nil {
+				return nil, err
+			}
 		case "grace_ms":
-			fmt.Sscanf(val, "%d", &e.GraceMs)
-		case "kill_policy":
-			e.KillPolicy = val
+			if e.GraceMs, err = parseInt(i+1, key, val); err != nil {
+				return nil, err
+			}
+		default:
+			// 未知字段 → 明确报错（与畸形行同一口径：配置错误必须可见，不静默忽略）。
+			return nil, fmt.Errorf("line %d: 未知字段 %q（分组 %q）", i+1, field, e.ID)
 		}
 	}
 	return entries, nil

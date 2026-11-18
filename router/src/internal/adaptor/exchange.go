@@ -4,14 +4,11 @@
 //   - 首字节超时（ResponseTimeout）与流 chunk 间隔超时（StreamTimeout）两级超时；
 //   - 非 2xx → 分类错误（`StatusError`：Kind / Status / Retry-After），不做载荷回调；
 //   - 2xx + `text/event-stream` → 逐条 SSE data 载荷（`sse.go` 解码：半包 / 多行 / 断链判定）；
-//   - 2xx + 其它 Content-Type → **体首行像 SSE（`data:` / `event:`）则仍按 SSE 泵**（兼容不声明
-//     头的端点与测试桩；旧 llm 侧按行解析、不作 Content-Type 判定），否则按「兼容端点忽略
-//     `stream=true` 回单发 JSON」整体回调一次；
+//   - 2xx + 其它 Content-Type → 按「单发 JSON」整体回调一次（不做体内容嗅探）；
 //   - 消费方取消（ctx）→ 立即返回，不静默继续读。
 package adaptor
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -75,14 +72,7 @@ func (e Exchange) PostJSON(ctx context.Context, url string, headers map[string]s
 	}
 
 	if !isEventStream(resp.Header) {
-		br := bufio.NewReader(resp.Body)
-		// 兼容 ①「端点忽略 stream=true 回单发 JSON」（整体单发解析）；
-		// 兼容 ②「体是 SSE 但未声明 text/event-stream 头」的端点与测试桩 —— 旧 llm 侧按行解析、
-		// **不作 Content-Type 判定**，为保持替换前后行为一致，本件按体首行嗅探后仍走 SSE 泵。
-		if looksLikeSSE(br) {
-			return e.pump(ctx, br, onPayload)
-		}
-		payload, rerr := readAllWithin(ctx, br, e.streamTimeout)
+		payload, rerr := readAllWithin(ctx, resp.Body, e.streamTimeout)
 		if rerr != nil {
 			return rerr
 		}
@@ -92,27 +82,13 @@ func (e Exchange) PostJSON(ctx context.Context, url string, headers map[string]s
 		}
 		if err := onPayload(payload); err != nil {
 			if errors.Is(err, ErrStreamDone) {
-				return nil // 载荷已表达流结束（如兼容端点回单发 JSON 时带终止标记）
+				return nil
 			}
 			return canon.ToError(err)
 		}
 		return nil
 	}
 	return e.pump(ctx, resp.Body, onPayload)
-}
-
-// sseProbeLimit 是「体是否像 SSE」的嗅探字节数（够看首个字段名即可）。
-const sseProbeLimit = 64
-
-// looksLikeSSE 判定响应体（未声明 event-stream 时）是否仍是 SSE：跳过前导空白后以
-// `data:` / `event:` 开头即认定为 SSE（不影响真正的单发 JSON —— JSON 以 `{` / `[` 开头）。
-func looksLikeSSE(br *bufio.Reader) bool {
-	peek, err := br.Peek(sseProbeLimit)
-	if len(peek) == 0 && err != nil {
-		return false
-	}
-	s := strings.TrimLeft(string(peek), " \t\r\n")
-	return strings.HasPrefix(s, "data:") || strings.HasPrefix(s, "event:")
 }
 
 // do 发送请求并返回 2xx 之前的响应（首字节超时由 AfterFunc 触发取消，与消费方取消区分）。

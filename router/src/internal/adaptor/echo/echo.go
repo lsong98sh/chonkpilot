@@ -53,9 +53,9 @@ func New() *Adapter { return &Adapter{} }
 // Protocol 返回归一协议名（canon.ProtocolEcho）。
 func (a *Adapter) Protocol() string { return canon.ProtocolEcho }
 
-// Caps 返回能力矩阵：只声明流式（其余一律 false —— 无工具 / 无思考 / 无图片 / 无 usage / 无 system
-// 角色语义）。注意本适配器**不据 Caps 降级**（见包注释）。
-func (a *Adapter) Caps() canon.Caps { return canon.Caps{Stream: true} }
+// Caps 返回能力矩阵：只声明流式（取自 `canon.CapsFor` 的唯一表；其余一律 false —— 无工具 /
+// 无思考 / 无图片 / 无 usage）。注意本适配器**不据 Caps 降级**（见包注释）。
+func (a *Adapter) Caps() canon.Caps { return canon.CapsFor(canon.ProtocolEcho) }
 
 // Stream 以固定文案回复（取文 = 最后一条真实用户消息；无则只投 done）。返回 error 仅可能是
 // 「消费方已离开」。

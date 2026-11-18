@@ -61,7 +61,7 @@ type ToolResult = llmtypes.ToolResult
 type ToolProgress struct {
 	CallID  string    `json:"tool_call_id"`
 	OpID    string    `json:"op_id,omitempty"`
-	Phase   string    `json:"phase"` // preparing / running / awaiting / detached / done / error
+	Phase   string    `json:"phase"` // preparing / running / detached / done / error
 	Message string    `json:"message,omitempty"`
 	At      time.Time `json:"at"`
 }

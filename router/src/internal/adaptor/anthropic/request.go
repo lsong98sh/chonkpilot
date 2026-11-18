@@ -15,8 +15,8 @@ import (
 const (
 	// apiVersion 是 Anthropic 必需的版本头（`anthropic-version`）。
 	apiVersion = "2023-06-01"
-	// defaultMaxTokens 是 `max_tokens` 缺省值（caps.MaxTokensRequired=true：缺值补缺省，
-	// 不因缺参数而失败）。
+	// defaultMaxTokens 是 `max_tokens` 缺省值（Anthropic 协议必填：缺值补缺省，不因缺参数而失败；
+	// 该协议差异只在本编码器处理，不再占用 Caps 字段）。
 	defaultMaxTokens = 4096
 	// thinking 预算档位（Anthropic 要求 budget_tokens >= 1024 且 < max_tokens）。
 	minThinkingBudget     = 1024

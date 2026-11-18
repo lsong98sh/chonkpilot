@@ -9,22 +9,21 @@ import (
 )
 
 // TestEnsureLowILWritableRootsLabelsSandboxDirs（G-75）：ensureLowILWritableRoots 除
-// workdir + .chonkpilot/tmp 外，还须给 SandboxDirs 里 writable=true 的目录打 Low IL 标签
-// （writable=false 的只读条目不打标）。
+// workdir + .chonkpilot/tmp 外，还须给 SandboxDirs 中列出的**全部**目录打 Low IL 标签
+// （C1 语义：安全配置 = 只写白名单，不再区分 writable）。
 //
 // 打标需要 WRITE_OWNER / SeRelabelPrivilege；无权限（如部分盘符目录）时跳过。
 func TestEnsureLowILWritableRootsLabelsSandboxDirs(t *testing.T) {
 	workdir := t.TempDir()
-	extraRW := t.TempDir()
-	extraRO := t.TempDir()
+	extraA := t.TempDir()
+	extraB := t.TempDir()
 
 	var warns []string
 	logf := func(format string, args ...any) { warns = append(warns, format) }
 	ensureLowILWritableRoots("t-g75", workdir, []SandboxRule{
-		{Dir: extraRW, Writable: true},
-		{Dir: extraRO, Writable: false},
+		{Dir: extraA},
+		{Dir: extraB},
 	}, logf)
-	_ = extraRO
 	for _, w := range warns {
 		if strings.Contains(w, "low-IL tag") {
 			t.Skipf("skip：当前环境无法打 Low IL 标签（权限不足）：%s", w)
@@ -35,7 +34,7 @@ func TestEnsureLowILWritableRootsLabelsSandboxDirs(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(workdir, ".chonkpilot", "tmp")); err != nil {
 		t.Fatalf("tmp 目录未创建: %v", err)
 	}
-	// SandboxDirs writable 目录已打 Low IL 标签。
+	// SandboxDirs 列出的目录均已打 Low IL 标签（白名单语义）。
 	assertLowIL := func(dir string, want bool) {
 		t.Helper()
 		out, err := exec.Command("icacls", dir).CombinedOutput()
@@ -48,6 +47,6 @@ func TestEnsureLowILWritableRootsLabelsSandboxDirs(t *testing.T) {
 		}
 	}
 	assertLowIL(workdir, true)
-	assertLowIL(extraRW, true)
-	assertLowIL(extraRO, false)
+	assertLowIL(extraA, true)
+	assertLowIL(extraB, true)
 }

@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
 // Memory 是内存版 Store（并发安全）。
@@ -179,11 +178,7 @@ func (t *memTable) Insert(key string, rec Record) error {
 }
 
 func (t *memTable) Upsert(key string, rec Record) error {
-	cp := copyRecord(rec)
-	if _, has := cp["updated_at"]; !has {
-		cp["updated_at"] = time.Now().UTC().Format(RFC3339FixedNano)
-	}
-	return t.m.putRow(t.space, t.name, key, cp, false)
+	return t.m.putRow(t.space, t.name, key, copyRecord(rec), false)
 }
 
 func (t *memTable) UpdateIn(key string, fn func(rec Record) Record) error {

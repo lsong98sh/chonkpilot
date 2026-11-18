@@ -467,9 +467,9 @@ func TestInflightCallBindsInstanceAndProgress(t *testing.T) {
 	t.Logf("progress 归位：call_id=%s slot_id=%s（pid %s）", ev.CallID, ev.SlotID, pid)
 }
 
-// ─── ⑦ isolate=true 但 workdir 缺失 → 回落共享连接 + warn（不报错） ───
+// ─── ⑦ isolate=true 但 workdir 缺失 → **明确参数错误**（不回落共享连接） ───
 
-func TestIsolateMissingWorkdirFallsBackShared(t *testing.T) {
+func TestIsolateMissingWorkdirReturnsError(t *testing.T) {
 	var mu sync.Mutex
 	var logs []string
 	logf := func(format string, args ...any) {
@@ -479,26 +479,24 @@ func TestIsolateMissingWorkdirFallsBackShared(t *testing.T) {
 	}
 	p := newIsolateTestProvider(t, boolPtr(true), 0, time.Second, logf)
 
-	shared := pidFrom(t, p, "")
-	again := pidFrom(t, p, "") // 第二次不应重复告警
-	if shared != again {
-		t.Fatalf("缺 workdir 应回落同一共享连接：%s vs %s", shared, again)
+	_, _, err := callFromErr(p, "pid", "")
+	if err == nil {
+		t.Fatalf("缺 workdir 且 isolate=true 应返回明确错误（不得回落共享连接）")
+	}
+	if !strings.Contains(err.Error(), "requires work_dir") {
+		t.Fatalf("错误应说明缺 work_dir，got: %v", err)
 	}
 	if n := totalLive(p); n != 0 {
 		t.Fatalf("缺 workdir 不应建动态池键，got %d", n)
 	}
+	// 共享槽（控制面）未被调用面复用：无「回落共享」告警。
 	mu.Lock()
 	defer mu.Unlock()
-	warnCount := 0
 	for _, l := range logs {
-		if strings.Contains(l, "no work_dir") && strings.Contains(l, "fallback to shared conn") {
-			warnCount++
+		if strings.Contains(l, "fallback to shared conn") {
+			t.Fatalf("不得再出现回落共享告警：%v", logs)
 		}
 	}
-	if warnCount != 1 {
-		t.Fatalf("warn 应恰好一次（回落后不刷屏），got %d：%v", warnCount, logs)
-	}
-	t.Logf("缺 workdir：回落共享连接 pid=%s，warn=%d 条", shared, warnCount)
 }
 
 // ─── ⑧ 旧配置（无 isolate 字段）：按 transport 推断，stdio 走隔离 ───

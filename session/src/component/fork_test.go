@@ -18,24 +18,26 @@ func seedTree(t *testing.T, c *Component, st *store.Memory) (dialogID, mainID, c
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	if _, err := c.Dispatch(DispatchCmd{
-		DialogID: d.DialogID, SessionID: sub.SessionID,
-		Utterance: Utterance{From: Participant{Kind: "human", ID: "u"}, Body: "你好"},
-	}); err != nil {
-		t.Fatalf("Dispatch: %v", err)
-	}
+	// 播种一条 turn + message（组件不再提供 OpenTurn；这里按存储形状直接落库）。
+	turnID = "t-seed-1"
 	if err := c.SetSnapshot(SetSnapshotCmd{
 		DialogID: d.DialogID, SessionID: sub.SessionID, SnapshotTurn: "t-src",
 		History: []store.ChatMsg{{Role: "user", Content: "摘要"}},
 	}); err != nil {
 		t.Fatalf("SetSnapshot: %v", err)
 	}
-	// 直写 tasktree / inbox（组件尚未提供 API，这里按存储形状播种）。
+	// 直写 turns / tasktree / inbox（组件尚未提供 API，这里按存储形状播种）。
 	db, release, err := st.ExistingDialog(d.DialogID)
 	if err != nil {
 		t.Fatalf("open dialog: %v", err)
 	}
 	defer release()
+	if err := db.Table("turns").Insert(turnID, store.Record{
+		"turn_id": turnID, "session_id": sub.SessionID, "status": "running",
+		"created_at": "2026-10-24T10:00:00.000000001Z", "updated_at": "2026-10-24T10:00:00.000000001Z",
+	}); err != nil {
+		t.Fatalf("seed turn: %v", err)
+	}
 	if err := db.Table("tasktree").Insert("n1", store.Record{
 		"node_id": "n1", "top_session": d.SessionID, "session_id": sub.SessionID,
 		"status": "running", "created_at": "2026-10-24T10:00:00.000000001Z",
@@ -48,7 +50,13 @@ func seedTree(t *testing.T, c *Component, st *store.Memory) (dialogID, mainID, c
 	}); err != nil {
 		t.Fatalf("seed inbox: %v", err)
 	}
-	return d.DialogID, d.SessionID, sub.SessionID, "t-src"
+	if err := db.Table("messages").Insert("m1", store.Record{
+		"session_id": sub.SessionID, "turn_id": turnID, "role": "user", "content": "你好",
+		"created_at": "2026-10-24T10:00:00.000000001Z",
+	}); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+	return d.DialogID, d.SessionID, sub.SessionID, turnID
 }
 
 // TestForkDialogFull 用例 9：新 dialog id + 新库；库内全部 session 引用已重映射（无旧 id 残留）；

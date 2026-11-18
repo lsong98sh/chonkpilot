@@ -3,7 +3,6 @@
 // 用法：
 //
 //	clock.Fire(cfg.AutoContinueDelay) // 宽限期到期
-//	clock.Fire(cfg.PendingWait)       // 异步回执超时
 //	clock.Advance(5 * time.Minute)    // 仅推进 Now（事件时间）
 //
 // 未 `Fire` 的时长返回永不就绪的 channel（阻塞点由调用方按需显式打开）；

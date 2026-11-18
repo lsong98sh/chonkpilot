@@ -3,6 +3,8 @@ package runner
 import (
 	"context"
 	"sync"
+
+	llmtypes "github.com/lsong98sh/chonkpilot-agent/types"
 )
 
 // Lifecycle 是一轮的生命周期闸门（TURNRUN-1 批次 5，2H §3.1「turn 生命周期」）。
@@ -70,7 +72,7 @@ func (l *Lifecycle) BeginFinish() bool {
 	return first
 }
 
-// FollowUp 是轮次终态后的续轮动作（纯决策；IO 由宿主的 TurnStore / inbox 端口执行）。
+// FollowUp 是轮次终态后的续轮动作（纯决策；IO 由宿主的落库 / inbox 端口执行）。
 type FollowUp struct {
 	// ConsumeNextTurn = 消费 `next_turn` 项起新一轮（主轮次正常结束）。
 	ConsumeNextTurn bool
@@ -86,8 +88,8 @@ func DecideFollowUp(status string, hasParents bool) FollowUp {
 	if hasParents {
 		return FollowUp{}
 	}
-	switch status {
-	case "complete", "incomplete":
+	switch llmtypes.TurnStatus(status) {
+	case llmtypes.TurnStatusComplete, llmtypes.TurnStatusIncomplete:
 		return FollowUp{ConsumeNextTurn: true}
 	}
 	return FollowUp{DiscardNextRun: true}

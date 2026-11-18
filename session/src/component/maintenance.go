@@ -1,11 +1,14 @@
 // maintenance.go —— 启动清理（SESSION-COMP-1 P4-2 批次 A：`TurnCleanupStale`）。
 //
 // 口径与数据面 `TurnCleanupStale` / `cleanupStaleIn` / `cleanupStaleToolPairs` /
-// `cleanupInboxTTL` **逐字等价**（同触发点、同上限、同终态、同「尽力而为不阻断」）：
-//   - 遗留 running 轮次 → `interrupted`（每库上限 500，返回处理条数）；
+// `cleanupInboxTTL` 对齐（同触发点、同上限、同终态）：
+//   - 遗留 running 轮次 → `interrupted`（每库上限 500，返回**实际命中**条数）；
 //   - 残留非终态 tool_pair（`tool_call_status ∈ {pending, running, provisional}`）→ `interrupted`
 //     （每状态上限 500；有 result 段时同步 `content.result.status`）；
 //   - 终态 inbox 行（consumed / discarded）超过 7 天 → 删除（pending 永不自动删）。
+//
+// 错误口径（2026-11-18 收敛）：Query / Update / Delete 失败一律上抛 `E_BACKEND`，不再静默跳过；
+// 「行已消失」只在回调内放弃写入，且不计入处理条数。
 //
 // 一次调用只处理**一本库**：`DialogID` 为空 = 目录库（prjusr 存量层），非空 = 该对话库。
 // 跨库枚举留在门面（`sessionstore.ListDialogFiles`），组件不感知「有哪些对话」。
@@ -14,7 +17,10 @@ package component
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
+
+	llmtypes "github.com/lsong98sh/chonkpilot-agent/types"
 
 	"github.com/lsong98sh/chonkpilot-agent/session/store"
 )
@@ -54,36 +60,47 @@ func (c *Component) CleanupStale(cmd CleanupStaleCmd) (int, error) {
 	defer release()
 
 	n := 0
-	if recs, _, err := db.Table("turns").Query(store.Query{
+	recs, _, err := db.Table("turns").Query(store.Query{
 		Where: store.Record{"status": TurnRunning}, Limit: staleScanCap,
-	}); err == nil {
-		for _, r := range recs {
-			id := turnIDOf(r)
-			if id == "" {
-				continue
+	})
+	if err != nil {
+		return 0, Err(CodeBackend, "扫描 running 轮次: %v", err)
+	}
+	for _, r := range recs {
+		id := turnIDOf(r)
+		if id == "" {
+			continue
+		}
+		now := c.nowStr()
+		found := false
+		// 单事务 RMW；行已消失 → 放弃写入（不建残行），且不计入处理条数。
+		if err := db.Table("turns").UpdateIn(id, func(rec store.Record) store.Record {
+			if len(rec) == 0 {
+				return nil
 			}
-			now := c.nowStr()
-			// 单事务 RMW；行已消失 → 放弃写入（不建残行）。
-			if err := db.Table("turns").UpdateIn(id, func(rec store.Record) store.Record {
-				if len(rec) == 0 {
-					return nil
-				}
-				rec["status"] = "interrupted"
-				rec["finish_reason"] = "interrupted"
-				rec["updated_at"] = now
-				return rec
-			}); err == nil {
-				n++
-			}
+			found = true
+			rec["status"] = string(llmtypes.TurnStatusInterrupted)
+			rec["finish_reason"] = string(llmtypes.TurnStatusInterrupted)
+			rec["updated_at"] = now
+			return rec
+		}); err != nil {
+			return n, Err(CodeBackend, "收敛轮次 %s: %v", id, err)
+		}
+		if found {
+			n++
 		}
 	}
-	c.cleanupStaleToolPairs(db)
-	c.cleanupInboxTTL(db)
+	if err := c.cleanupStaleToolPairs(db); err != nil {
+		return n, Err(CodeBackend, "清理工具对: %v", err)
+	}
+	if err := c.cleanupInboxTTL(db); err != nil {
+		return n, Err(CodeBackend, "清理收件箱: %v", err)
+	}
 	return n, nil
 }
 
 // cleanupStaleToolPairs 把残留的非终态 tool_pair 标 `interrupted`（每状态上限 500）。
-func (c *Component) cleanupStaleToolPairs(db store.DB) {
+func (c *Component) cleanupStaleToolPairs(db store.DB) error {
 	stale := []string{toolStatusPending, toolStatusRunning, toolStatusProvisional}
 	isStale := map[string]bool{}
 	for _, st := range stale {
@@ -104,7 +121,7 @@ func (c *Component) cleanupStaleToolPairs(db store.DB) {
 		}
 		return stop
 	}); err != nil && !errors.Is(err, stop) {
-		return // 启动清理尽力而为：扫描失败即放弃（不阻断）
+		return fmt.Errorf("扫描 messages: %w", err)
 	}
 	for _, st := range stale {
 		for _, rec := range targets[st] {
@@ -112,7 +129,7 @@ func (c *Component) cleanupStaleToolPairs(db store.DB) {
 			if key == "" {
 				continue
 			}
-			_ = db.Table("messages").UpdateIn(key, func(cur store.Record) store.Record {
+			if err := db.Table("messages").UpdateIn(key, func(cur store.Record) store.Record {
 				if len(cur) == 0 {
 					return nil
 				}
@@ -124,18 +141,21 @@ func (c *Component) cleanupStaleToolPairs(db store.DB) {
 					}
 				}
 				return cur
-			})
+			}); err != nil {
+				return fmt.Errorf("收敛工具对 %s: %w", key, err)
+			}
 		}
 	}
+	return nil
 }
 
 // cleanupInboxTTL 删除超过保留期的终态 inbox 行（pending 永不自动删）。
-func (c *Component) cleanupInboxTTL(db store.DB) {
+func (c *Component) cleanupInboxTTL(db store.DB) error {
 	cutoff := c.nowTime().Add(-inboxRetention)
 	var keys []string
 	if err := db.Table("inbox_items").ForEach(func(k string, rec store.Record) error {
-		st := sval(rec["status"])
-		if st != "consumed" && st != "discarded" {
+		st := llmtypes.InboxStatus(sval(rec["status"]))
+		if st != llmtypes.InboxStatusConsumed && st != llmtypes.InboxStatusDiscarded {
 			return nil
 		}
 		ts := sval(rec["updated_at"])
@@ -149,11 +169,14 @@ func (c *Component) cleanupInboxTTL(db store.DB) {
 		keys = append(keys, k)
 		return nil
 	}); err != nil {
-		return
+		return fmt.Errorf("扫描 inbox_items: %w", err)
 	}
 	for _, k := range keys {
-		_ = db.Table("inbox_items").Delete(k)
+		if err := db.Table("inbox_items").Delete(k); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("删除 inbox %s: %w", k, err)
+		}
 	}
+	return nil
 }
 
 // nowTime 返回当前时间（UTC；测试可注入 Clock）。

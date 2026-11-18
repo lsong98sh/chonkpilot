@@ -19,7 +19,7 @@ package session
 import "context"
 
 // HistorySource 提供组装取数：会话历史（含 turn_tokens 预存值）与当前进行中 turn 的已落库消息。
-// 读失败由宿主按"空历史"保守处置（与既有语义一致：读不到不猜）。
+// 读失败 → 由 `Composer.Build` 写入 `Result.Err` 上抛，调用方必须走错误终态（不得按空历史继续）。
 type HistorySource interface {
 	Load(ctx context.Context) (History, error)
 }

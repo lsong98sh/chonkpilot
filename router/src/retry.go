@@ -20,7 +20,7 @@
 //
 // **次数**：本层上限 **1 次**（`transparentRetryMax`），且**累计计入总次数** —— router ≤1 次 +
 // llm 侧 `retryCount` = 总额上限（**总量归 llm 掌管**，不放大、不叠成乘积；llm 侧 `retryCount`
-// 配置语义不变，退避值经 `RetryWait` 计算——见 `error.go`）。退避为**毫秒级**
+// 配置语义不变，退避值由 `canon.DefaultPolicy` 计算——见该类型 `Decide`）。退避为**毫秒级**
 // （`transparentRetryBackoff`，口径区间 200–500ms）。
 package router
 
@@ -92,10 +92,11 @@ func errorOf(err error) *Error {
 
 // runWithRetries 执行一次 `Call` 的完整报文级重试循环（RETRY-2）。
 //
-// 两种模式：
-//   - **Legacy（`Options.MaxRetries == nil`）**：完全保持既有行为 —— 仅 `Kind: network` 且
-//     `Emitted == 0` 时透明重发 ≤1 次（毫秒级退避）；其余错误直接透出。
-//   - **Configured（`MaxRetries != nil`）**：按 `Emitted` + `Kind`/`Phase` 分流；次数上限
+// **统一入口**：Legacy（`Options.MaxRetries == nil`，宿主单轮 / 压缩路径传 `ChatOptions{}`）不再
+// 走独立循环，而是映射为「`MaxRetries=&0` + **显式**保留一次 network 透明重发」。两条路径共用同一
+// 判定顺序（Emitted → 次数/阶段帽 → 系统网络状态 → 退避决策），差异只在：
+//   - Legacy：仅 `Kind: network` 且 `Emitted == 0`，最多 1 次，固定毫秒级退避；
+//   - Configured（`MaxRetries != nil`）：按 `Emitted` + `Kind`/`Phase` 分流，次数上限
 //     `*MaxRetries`（不含首次）；`stream` 另有「最多 1 次」硬帽；退避由 `Policy` 决定，
 //     总预算 `Budget`（0 = 默认 60s；<0 = 显式关闭预算，回退固定指数）。
 //
@@ -113,6 +114,7 @@ func runWithRetries(ctx context.Context, base callTarget, cands []callTarget, re
 	streamRetries := 0
 	budget := opts.Budget
 	maxRetries := 0
+	var policy RetryPolicy
 	if !legacy {
 		switch {
 		case budget == 0:
@@ -124,11 +126,11 @@ func runWithRetries(ctx context.Context, base callTarget, cands []callTarget, re
 		if maxRetries < 0 {
 			maxRetries = 0
 		}
-	}
-	// 默认策略在首次失败前固定（k 按初始预算计算一次，后续不重算）。
-	policy := opts.Policy
-	if policy == nil {
-		policy = canon.DefaultPolicy{MaxRetries: maxRetries, Budget: budget}
+		// 默认策略在首次失败前固定（k 按初始预算计算一次，后续不重算）。
+		policy = opts.Policy
+		if policy == nil {
+			policy = canon.DefaultPolicy{MaxRetries: maxRetries, Budget: budget}
+		}
 	}
 
 	for {
@@ -147,73 +149,70 @@ func runWithRetries(ctx context.Context, base callTarget, cands []callTarget, re
 			emitError(ctx, out, req.Options.Model, err)
 			return
 		}
+
+		// 统一的可重试判定：Legacy = 显式的一次 network 透明重发；Configured = 次数 / stream 硬帽 /
+		// 策略（Policy.Decide 已含 Retryable / Emitted / Kind / Phase 判据）。
+		var rc RetryContext
+		streamFailure := false
+		retry := false
+		var wait time.Duration
 		if legacy {
-			if retries < transparentRetryMax && transparentRetryable(err) {
-				// D-66 / ERR-002：重试前系统网络不可用 → 直接 network 终态（不再无谓重发）。
-				if networkUnavailable(opts, err) {
-					emitError(ctx, out, opts.Model, offlineNetworkError(err))
-					return
+			retry = retries < transparentRetryMax && transparentRetryable(err)
+			wait = transparentRetryBackoff
+		} else {
+			rc = newRetryContext(retries+1, err, emitted, budget)
+			streamFailure = isStreamFailure(err, rc.Phase)
+			if retries < maxRetries && !(streamFailure && streamRetries >= 1) {
+				if ok, w := policy.Decide(ctx, rc); ok {
+					retry, wait = true, w
 				}
-				if !sleepCtx(ctx, transparentRetryBackoff) {
-					return // 退避期被取消：不再投事件
-				}
-				retries++
-				continue
+			}
+		}
+
+		if !retry {
+			if !legacy {
+				notifyExhausted(ctx, opts.Observer, rc)
 			}
 			emitError(ctx, out, req.Options.Model, err)
 			return
 		}
 
-		rc := newRetryContext(retries+1, err, emitted, budget)
-		streamFailure := isStreamFailure(err, rc.Phase)
-		if retries >= maxRetries {
-			notifyExhausted(ctx, opts.Observer, rc)
-			emitError(ctx, out, req.Options.Model, err)
-			return
-		}
-		// 断连硬帽：同一 Call 内 `network`/`timeout` 的 `stream` 阶段最多重发 1 次（占用 retryCount 名额）。
-		if streamFailure && streamRetries >= 1 {
-			notifyExhausted(ctx, opts.Observer, rc)
-			emitError(ctx, out, req.Options.Model, err)
-			return
-		}
-		// D-66 / ERR-002：重试前监测**系统网络状态**（非目标端点探测）；
-		// 不可用 → 判 network 终态，不再按退避预算空等（断网首错 <15s）。
+		// D-66 / ERR-002：**确实要重试**时先监测系统网络状态（非目标端点探测）；不可用 → 判 network
+		// 终态，不再按退避预算空等（断网首错 <15s）。两条路径共用这一份判定（不再重复）。
 		if networkUnavailable(opts, err) {
-			notifyExhausted(ctx, opts.Observer, rc)
+			if !legacy {
+				notifyExhausted(ctx, opts.Observer, rc)
+			}
 			emitError(ctx, out, opts.Model, offlineNetworkError(err))
 			return
 		}
 
-		ok, wait := policy.Decide(ctx, rc)
-		if !ok {
+		// 预算不足以下次等待 → 直接终态（不缩短等待）。
+		if !legacy && budget > 0 && wait > budget {
 			notifyExhausted(ctx, opts.Observer, rc)
 			emitError(ctx, out, req.Options.Model, err)
 			return
 		}
-		if budget > 0 && wait > budget {
-			// 预算不足以下次等待 → 直接终态（不缩短等待）。
-			notifyExhausted(ctx, opts.Observer, rc)
-			emitError(ctx, out, req.Options.Model, err)
-			return
+		if !legacy {
+			notifyRetry(ctx, opts.Observer, rc, wait)
 		}
-
-		notifyRetry(ctx, opts.Observer, rc, wait)
 		if !sleepCtx(ctx, wait) {
 			return
 		}
-		if budget > 0 {
-			budget -= wait
-			if budget < 0 {
-				budget = 0
+		if !legacy {
+			if budget > 0 {
+				budget -= wait
+				if budget < 0 {
+					budget = 0
+				}
+			}
+			// auto 档位换 provider（D-65）：本次失败可重试 → 下一次尝试换到下一个未用过的同档候选。
+			cur, cands, req = switchTarget(cur, cands, req)
+			if streamFailure {
+				streamRetries++
 			}
 		}
-		// auto 档位换 provider（D-65）：本次失败可重试 → 下一次尝试换到下一个未用过的同档候选。
-		cur, cands, req = switchTarget(cur, cands, req)
 		retries++
-		if streamFailure {
-			streamRetries++
-		}
 	}
 }
 

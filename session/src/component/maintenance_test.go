@@ -40,6 +40,21 @@ func tsAt(d time.Duration) string {
 	return base.Add(d).Format(store.RFC3339FixedNano)
 }
 
+// readTurn 读一条 turns 行（清理断言用）。
+func readTurn(t *testing.T, st *store.Memory, dialogID, turnID string) store.Record {
+	t.Helper()
+	db, release, err := st.ExistingDialog(dialogID)
+	if err != nil {
+		t.Fatalf("ExistingDialog: %v", err)
+	}
+	defer release()
+	var rec store.Record
+	if _, err := db.Table("turns").Get(turnID, &rec); err != nil {
+		t.Fatalf("读 turns: %v", err)
+	}
+	return rec
+}
+
 func TestCleanupStaleTurns(t *testing.T) {
 	c, st, dialogID := newMaintenanceFixture(t)
 	putRow(t, st, dialogID, "turns", "run-1", store.Record{

@@ -99,6 +99,9 @@ func (c *Component) TurnHistory(cmd TurnHistoryCmd) (TurnHistoryResult, error) {
 	for i, j := 0, len(selected)-1; i < j; i, j = i+1, j-1 {
 		selected[i], selected[j] = selected[j], selected[i]
 	}
+	if skip {
+		return TurnHistoryResult{}, Err(CodeTurnNotFound, "before_turn_id %s 不在会话 %s 的历史中", cmd.BeforeTurnID, cmd.SessionID)
+	}
 
 	res := TurnHistoryResult{Turns: make([]store.Record, 0, len(selected)), HasMore: hasMore}
 	res.Turns = append(res.Turns, selected...)

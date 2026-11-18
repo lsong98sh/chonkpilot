@@ -276,7 +276,8 @@ func TestCapabilities(t *testing.T) {
 }
 
 // TestBuiltinAdaptersRegistered：New 装配内置协议适配器（LR-3 openai / D-29 responses / LR-4 anthropic
-// / D-30 echo）—— 注册对应协议的 provider 后能力矩阵即来自内置适配器（非零值），且各自声明不同。
+// / D-30 echo）—— 注册对应协议的 provider 后能力矩阵即来自内置适配器（非零值）；三协议对 canonical
+// 请求能力等价（Caps 唯一表），echo 只声明流式。
 func TestBuiltinAdaptersRegistered(t *testing.T) {
 	r := New(Config{})
 	if err := r.Register(Spec{Name: "oai", Protocol: ProtocolOpenAI}); err != nil {
@@ -292,23 +293,17 @@ func TestBuiltinAdaptersRegistered(t *testing.T) {
 	if !oai.Stream || !oai.Tools || !oai.UsageInStream {
 		t.Fatalf("openai 能力矩阵=%+v want 流式 / 工具 / 流内 usage", oai)
 	}
-	if !ant.Stream || !ant.Tools || !ant.MaxTokensRequired {
-		t.Fatalf("anthropic 能力矩阵=%+v want 流式 / 工具 / max_tokens 必填", ant)
+	if oai != ant || oai != resp {
+		t.Fatalf("三协议对 canonical 请求能力应等价：oai=%+v ant=%+v resp=%+v", oai, ant, resp)
 	}
-	if !resp.Stream || !resp.Tools || !resp.UsageInStream {
-		t.Fatalf("responses 能力矩阵=%+v want 流式 / 工具 / 流内 usage（D-29 已装配）", resp)
-	}
-	if oai != resp {
-		t.Fatalf("responses 与 openai 同族，能力矩阵应等价：oai=%+v resp=%+v", oai, resp)
-	}
-	if oai == ant {
-		t.Fatalf("anthropic 与 OpenAI 家族的能力矩阵不应相同：%+v", oai)
+	if echo := r.Capabilities("echo"); !echo.Stream || echo.Tools {
+		t.Fatalf("echo 能力矩阵=%+v want 仅流式", echo)
 	}
 }
 
 // TestCallBuiltinEchoFallback：D-30 —— **无可用 provider** 时回落内置 echo（`Provider` 空串 = 无可用
-// provider；内置保留名 `echo` 同路由，兼容既有 usr `defaultLLM: "echo"`）：不发 HTTP、按**固定文案**
-// 回复（取文 = 最后一条**真实用户消息**，排除 notify / continue / resume 系统注入消息），并投一条 done。
+// provider）：不发 HTTP、按**固定文案**回复（取文 = 最后一条**真实用户消息**，排除 notify / continue /
+// resume 系统注入消息），并投一条 done。保留名 `echo` 不可注册、显式请求同样 invalid。
 func TestCallBuiltinEchoFallback(t *testing.T) {
 	r := New(Config{}) // 未注册任何 provider
 	// 尾部两条 user 消息是系统注入（notify / continue）→ 不算真实用户消息，取文应取更早的「第一问」。
@@ -319,21 +314,19 @@ func TestCallBuiltinEchoFallback(t *testing.T) {
 		{Role: RoleUser, Kind: "continue", Content: []Part{{Type: PartText, Text: "自动续写"}}},
 	}
 	const wantText = "收到第一问，目前无法回复，请设置LLM。"
-	for _, provider := range []string{"", "echo", "  echo  "} {
-		ch, err := r.Call(context.Background(), Request{Provider: provider, Messages: msgs})
-		if err != nil {
-			t.Fatalf("provider=%q Call: %v（无可用 provider 应回落内置 echo）", provider, err)
-		}
-		evs := drain(t, ch)
-		if len(evs) != 2 || evs[0].Type != EvTextDelta || evs[0].Text != wantText || evs[1].Type != EvDone || evs[1].FinishReason != "stop" {
-			t.Fatalf("provider=%q 事件=%+v want [text_delta %q, done stop]", provider, evs, wantText)
-		}
-		if evs[1].Model != "echo" {
-			t.Fatalf("provider=%q Model=%q want echo（回落内置 DefaultModel）", provider, evs[1].Model)
-		}
+	ch, err := r.Call(context.Background(), Request{Provider: "", Messages: msgs})
+	if err != nil {
+		t.Fatalf("Call: %v（无可用 provider 应回落内置 echo）", err)
+	}
+	evs := drain(t, ch)
+	if len(evs) != 2 || evs[0].Type != EvTextDelta || evs[0].Text != wantText || evs[1].Type != EvDone || evs[1].FinishReason != "stop" {
+		t.Fatalf("事件=%+v want [text_delta %q, done stop]", evs, wantText)
+	}
+	if evs[1].Model != "echo" {
+		t.Fatalf("Model=%q want echo（回落内置 DefaultModel）", evs[1].Model)
 	}
 	// 兜底不因带工具/图片而失败（忽略），不影响「未注册名仍报错」。
-	ch, err := r.Call(context.Background(), Request{
+	ch, err = r.Call(context.Background(), Request{
 		Messages: []Message{{Role: RoleUser, Content: []Part{{Type: PartText, Text: "q"}}}},
 		Tools:    []ToolDef{{Name: "t"}},
 	})
@@ -345,7 +338,42 @@ func TestCallBuiltinEchoFallback(t *testing.T) {
 	}
 	var e *Error
 	if _, err := r.Call(context.Background(), Request{Provider: "ghost"}); !errors.As(err, &e) || e.Kind != ErrorInvalid {
-		t.Fatalf("未注册名 err=%v want *Error{invalid}（兜底只认空名 / 内置保留名）", err)
+		t.Fatalf("未注册名 err=%v want *Error{invalid}（兜底只认空名）", err)
+	}
+}
+
+// TestEchoReservedNameRejected：`echo` 是内置保留名 —— Register / Reconcile 拒绝（Failed），
+// 但显式请求仍解析到内置 echo（只读兜底，不进入注册表）；Capabilities("echo") 返回内置 Caps。
+func TestEchoReservedNameRejected(t *testing.T) {
+	r := New(Config{})
+	var e *Error
+	if err := r.Register(Spec{Name: "echo", Protocol: ProtocolOpenAI}); !errors.As(err, &e) || e.Kind != ErrorInvalid {
+		t.Fatalf("Register(echo) err=%v want *Error{invalid}", err)
+	}
+
+	rep, err := r.Reconcile([]Spec{
+		testSpec("ok", ProtocolOpenAI, "m", "k"),
+		testSpec(" echo ", ProtocolOpenAI, "m", "k"),
+	})
+	if err == nil {
+		t.Fatal("Reconcile 含保留名 echo 应返回错误")
+	}
+	if len(rep.Failed) != 1 || rep.Failed[0] != " echo " || len(rep.Added) != 1 || rep.Added[0] != "ok" {
+		t.Fatalf("rep=%+v want Failed=[ echo ] Added=[ok]", rep)
+	}
+	if _, ok := r.specs["echo"]; ok {
+		t.Fatal("保留名 echo 不应进入注册表")
+	}
+
+	ch, err := r.Call(context.Background(), Request{Provider: "echo"})
+	if err != nil || ch == nil {
+		t.Fatalf("Call(echo) 应解析到内置兜底: ch=%v err=%v", ch, err)
+	}
+	for range ch { // 排空内置 echo 的流，避免 goroutine 泄漏
+	}
+
+	if caps := r.Capabilities(" echo "); !caps.Stream || caps.Tools {
+		t.Fatalf("Capabilities(echo)=%+v want 内置 Caps（仅 Stream）", caps)
 	}
 }
 

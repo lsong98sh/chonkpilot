@@ -35,6 +35,9 @@ const (
 // `dsl_run` 派生的子会话（同 `wire.SessionFromWire` 的保守口径）。
 const SessionKindSubSession = "sub_session"
 
+// errMainSessionExists 是 EnsureSession 扫描命中已有根会话的内部哨兵。
+var errMainSessionExists = errors.New("session: main exists")
+
 // ── 会话行可选属性 ─────────────────────────────────────────────
 
 // SessionAttrs 是 `sessions` 行的**可选属性列**（data 侧 `sessionRowFromEnsure` 的等价集）。
@@ -105,8 +108,10 @@ type EnsureSessionResult struct {
 // EnsureSession 幂等建会话：已存在 → 原样返回（`Created=false`，行**不变**，含 `updated_at`）；
 // 缺失 → 写一行会话（字段形状同 data 侧 `sessionRowFromEnsure`）。
 //
-// 对话库**必须已存在**：缺失 → 报错（**不静默建空库**）。「判存在 + 插入」在**单事务**内完成
-// （并发下不会覆盖：后到者看到已存在即放弃写入）。
+// 对话库**必须已存在**：缺失 → 报错（**不静默建空库**）。「判存在 + 主/父校验 + 插入」在
+// **单事务**内完成（并发下不会覆盖：后到者看到已存在即放弃写入），并保证：
+//   - 根会话（`parent_id == ""`）最多 1 个：库内已有其它根行 → `E_MAIN_LIMIT`；
+//   - 子会话的父行必须存在且在同一对话库 → 否则 `E_SESSION_NOT_FOUND`。
 func (c *Component) EnsureSession(cmd EnsureSessionCmd) (EnsureSessionResult, error) {
 	if cmd.DialogID == "" {
 		return EnsureSessionResult{}, Err(CodeDialogRequired, "dialog_id required")
@@ -130,12 +135,41 @@ func (c *Component) EnsureSession(cmd EnsureSessionCmd) (EnsureSessionResult, er
 		if ok {
 			return nil // 已存在：不覆盖、不重复写入
 		}
+		if cmd.ParentSessionID == "" {
+			// 根会话唯一：同一事务内扫描是否已有其它 parent_id=="" 行。
+			existingMain := ""
+			if err := tx.ForEach("sessions", func(k string, rec store.Record) error {
+				if sval(rec["parent_id"]) == "" {
+					existingMain = k
+					return errMainSessionExists
+				}
+				return nil
+			}); err != nil && !errors.Is(err, errMainSessionExists) {
+				return err
+			}
+			if existingMain != "" {
+				return Err(CodeMainLimit, "对话 %s 已有主会话 %s，不能再建根会话", cmd.DialogID, existingMain)
+			}
+		} else {
+			// 子会话：父行必须存在（tx.Get 与插入同库，天然满足「同库」）。
+			var parent store.Record
+			has, err := tx.Get("sessions", cmd.ParentSessionID, &parent)
+			if err != nil {
+				return err
+			}
+			if !has {
+				return Err(CodeSessionNotFound, "父会话 %s 不在对话 %s", cmd.ParentSessionID, cmd.DialogID)
+			}
+		}
 		if err := tx.Insert("sessions", cmd.SessionID, row); err != nil {
 			return err
 		}
 		created = true
 		return nil
 	}); err != nil {
+		if CodeOf(err) != "" {
+			return EnsureSessionResult{}, err
+		}
 		return EnsureSessionResult{}, Err(CodeBackend, "写 sessions: %v", err)
 	}
 	return EnsureSessionResult{DialogID: cmd.DialogID, SessionID: cmd.SessionID, Created: created}, nil

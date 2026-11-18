@@ -6,8 +6,22 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/lsong98sh/chonkpilot-agent/router/internal/adaptor/testutil"
 	"github.com/lsong98sh/chonkpilot-agent/router/internal/canon"
 )
+
+// loadToolCallFixtures 加载 testdata 下的 LR-5 素材（本包内的轻量包装，供聚合器用例复用）。
+func loadToolCallFixtures(t *testing.T) []*testutil.Fixture {
+	t.Helper()
+	fixtures, err := testutil.LoadDir("testdata")
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if len(fixtures) == 0 {
+		t.Fatal("testdata 下无素材")
+	}
+	return fixtures
+}
 
 // addFixtureToolCalls 把一条 OpenAI 兼容流式载荷里的 tool_calls 增量喂给聚合器（按 index）。
 func addFixtureToolCalls(t *testing.T, acc *ToolCallAccumulator, payload string) {
@@ -43,8 +57,8 @@ func addFixtureToolCalls(t *testing.T, acc *ToolCallAccumulator, payload string)
 // TestToolCallAccumulatorFixtureIndex：用 LR-5 金样本 `openai_toolcall_index` 驱动 ——
 // 两枚并行调用（index 0/1）交叉到达、arguments 断在 JSON 中间，定稿后各自完整。
 func TestToolCallAccumulatorFixtureIndex(t *testing.T) {
-	var fx *Fixture
-	for _, f := range loadTestFixtures(t) {
+	var fx *testutil.Fixture
+	for _, f := range loadToolCallFixtures(t) {
 		if f.Name == "openai_toolcall_index" {
 			fx = f
 		}
@@ -178,6 +192,30 @@ func TestToolCallAccumulatorInvalidJSON(t *testing.T) {
 	}
 	if _, err := acc.Events("m"); err == nil {
 		t.Fatal("Events 应透出定稿错误")
+	}
+}
+
+// TestToolCallAccumulatorRejectsEmptyName：只有空分片 / 空 name 的调用 → protocol，绝不产出
+// `EvToolCall`（空工具调用不得投出）。
+func TestToolCallAccumulatorRejectsEmptyName(t *testing.T) {
+	// 完全空的分片。
+	empty := NewToolCallAccumulator()
+	empty.Add(0, "", "", "")
+	if calls, err := empty.Complete(); err == nil || err.Kind != canon.ErrorProtocol || err.Retryable || calls != nil {
+		t.Fatalf("空分片 Complete=(%+v,%+v) want (nil, protocol)", calls, err)
+	}
+	if evs, err := empty.Events("m"); err == nil || evs != nil {
+		t.Fatalf("空分片 Events=(%+v,%v) want (nil, error)", evs, err)
+	}
+
+	// 有 id / arguments 但 name 为空（只有 arguments 的孤立片段不得被当成完整调用）。
+	noName := NewToolCallAccumulator()
+	noName.Add(1, "call_x", "  ", `{"path":"a"}`)
+	if calls, err := noName.Complete(); err == nil || err.Kind != canon.ErrorProtocol || calls != nil {
+		t.Fatalf("空 name Complete=(%+v,%+v) want (nil, protocol)", calls, err)
+	}
+	if evs, err := noName.Events("m"); err == nil || evs != nil {
+		t.Fatalf("空 name Events=(%+v,%v) want (nil, error)", evs, err)
 	}
 }
 

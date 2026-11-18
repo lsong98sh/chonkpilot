@@ -74,3 +74,38 @@ func TestDiscardConsumeAndTransitions(t *testing.T) {
 		t.Fatalf("Promote(next_turn)=%q want insert", got)
 	}
 }
+
+// TestLaneClassification：持久 lane 仅用户意图（next_turn / insert）；工具回执 / 通知 /
+// 控制 / 运行时事件均为易失 lane；未知类型不归入任一 lane（保守：不持久、不回放）。
+func TestLaneClassification(t *testing.T) {
+	cases := []struct {
+		typ   string
+		lane  Lane
+		known bool
+	}{
+		{TypeNextTurn, LaneDurable, true},
+		{TypeInsert, LaneDurable, true},
+		{TypeToolResult, LaneEphemeral, true},
+		{TypeNotify, LaneEphemeral, true},
+		{TypeControl, LaneEphemeral, true},
+		{TypeRuntime, LaneEphemeral, true},
+		{"", "", false},
+		{"unknown", "", false},
+	}
+	for _, c := range cases {
+		lane, ok := LaneOfType(c.typ)
+		if lane != c.lane || ok != c.known {
+			t.Fatalf("LaneOfType(%q)=(%q,%v) want (%q,%v)", c.typ, lane, ok, c.lane, c.known)
+		}
+		if got := IsDurableType(c.typ); got != (c.known && c.lane == LaneDurable) {
+			t.Fatalf("IsDurableType(%q)=%v", c.typ, got)
+		}
+		if got := IsEphemeralType(c.typ); got != (c.known && c.lane == LaneEphemeral) {
+			t.Fatalf("IsEphemeralType(%q)=%v", c.typ, got)
+		}
+	}
+	// 持久 lane 常量必须与既有 Kind 取值逐字一致（61 消息面兼容）。
+	if TypeNextTurn != string(NextTurn) || TypeInsert != string(Insert) {
+		t.Fatalf("持久 lane 常量与 Kind 不一致：%q/%q", TypeNextTurn, TypeInsert)
+	}
+}

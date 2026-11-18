@@ -13,14 +13,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lsong98sh/chonkpilot-agent/router/internal/adaptor"
+	"github.com/lsong98sh/chonkpilot-agent/router/internal/adaptor/testutil"
 	"github.com/lsong98sh/chonkpilot-agent/router/internal/canon"
 )
 
 // loadFixture 按名取 LR-5 金样本素材（缺 → 直接失败）。
-func loadFixture(t *testing.T, name string) *adaptor.Fixture {
+func loadFixture(t *testing.T, name string) *testutil.Fixture {
 	t.Helper()
-	fixtures, err := adaptor.LoadDir("../testdata")
+	fixtures, err := testutil.LoadDir("../testdata")
 	if err != nil {
 		t.Fatalf("LoadDir: %v", err)
 	}
@@ -61,7 +61,7 @@ type recordedRequest struct {
 }
 
 // playFixture 把素材分片原样写入响应（SSE；逐片 flush，末片后连接关闭 → 客户端见 EOF）。
-func playFixture(t *testing.T, w http.ResponseWriter, fx *adaptor.Fixture) {
+func playFixture(t *testing.T, w http.ResponseWriter, fx *testutil.Fixture) {
 	t.Helper()
 	w.Header().Set("Content-Type", "text/event-stream")
 	flusher, ok := w.(http.Flusher)
@@ -116,9 +116,8 @@ func userReq(text string) canon.Request {
 func TestCaps(t *testing.T) {
 	caps := New(Options{}).Caps()
 	if caps != (canon.Caps{
-		Stream: true, Tools: true, ToolChoice: true, ParallelToolCalls: true,
-		Reasoning: true, ReasoningEffort: true, Images: true, TopP: true,
-		MaxTokensRequired: false, UsageInStream: true, SystemRole: true,
+		Stream: true, Tools: true, Reasoning: true, ReasoningEffort: true,
+		Images: true, TopP: true, UsageInStream: true,
 	}) {
 		t.Fatalf("Caps=%+v", caps)
 	}
@@ -243,29 +242,26 @@ func TestRequestEncoding(t *testing.T) {
 	}
 }
 
-// TestMaxTokensParamSelection：`max_tokens` vs `max_completion_tokens` 按模型择一（含显式指定）。
+// TestMaxTokensParamSelection：`max_tokens` vs `max_completion_tokens` 按模型择一。
 func TestMaxTokensParamSelection(t *testing.T) {
 	fx := loadFixture(t, "openai_no_done")
 	maxTokens := 8
 	cases := []struct {
-		name     string
-		model    string
-		override string
-		wantKey  string
+		name    string
+		model   string
+		wantKey string
 	}{
-		{"兼容模型", "gpt-4o", "", "max_tokens"},
-		{"空模型", "", "", "max_tokens"},
-		{"o 系", "o3-mini", "", "max_completion_tokens"},
-		{"gpt-5 系", "gpt-5-codex", "", "max_completion_tokens"},
-		{"显式老口径", "o3-mini", MaxTokensParamLegacy, "max_tokens"},
-		{"显式新口径", "gpt-4o", MaxTokensParamCompletion, "max_completion_tokens"},
+		{"兼容模型", "gpt-4o", "max_tokens"},
+		{"空模型", "", "max_tokens"},
+		{"o 系", "o3-mini", "max_completion_tokens"},
+		{"gpt-5 系", "gpt-5-codex", "max_completion_tokens"},
 	}
 	for _, c := range cases {
 		var got recordedRequest
 		srv := newEndpoint(t, &got, func(w http.ResponseWriter) { playFixture(t, w, fx) })
 		req := userReq("hi")
 		req.Options = canon.CallOptions{Model: c.model, MaxTokens: &maxTokens}
-		if _, err := runStream(t, New(Options{MaxTokensParam: c.override}), baseSpec(srv), req); err != nil {
+		if _, err := runStream(t, New(Options{}), baseSpec(srv), req); err != nil {
 			t.Fatalf("%s: Stream: %v", c.name, err)
 		}
 		if _, ok := got.body[c.wantKey]; !ok {
@@ -474,6 +470,35 @@ func TestStreamSkipsNonJSONNoise(t *testing.T) {
 	}
 	if evs[len(evs)-1].Type != canon.EvDone {
 		t.Fatalf("事件=%v want 以 done 收尾", eventTypes(evs))
+	}
+}
+
+// TestStreamMalformedJSONIsProtocol：首字符是 JSON 起始符但解析失败（截断 / 非法载荷）→
+// protocol 错误，**不得**静默跳过；即使随后有 `[DONE]` 也不得当成成功。
+func TestStreamMalformedJSONIsProtocol(t *testing.T) {
+	cases := map[string]string{
+		"截断 JSON":        `{"choices":[{"delta":{"content":"hi"`,
+		"非法 JSON":        `{"choices": [}`,
+		"截断 + DONE":      `{"choices":[{"delta":{"content":"hi"}`,
+		"未知 JSON + DONE": `{"foo":1}`,
+	}
+	for name, bad := range cases {
+		t.Run(name, func(t *testing.T) {
+			var got recordedRequest
+			srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: "+bad+"\n\n")
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			})
+			evs, err := runStream(t, New(Options{}), baseSpec(srv), userReq("q"))
+			var ce *canon.Error
+			if !errors.As(err, &ce) || ce.Kind != canon.ErrorProtocol || ce.Retryable {
+				t.Fatalf("err=%v want *canon.Error{protocol, 不可重试}", err)
+			}
+			if len(evs) != 0 {
+				t.Fatalf("事件=%v want 空（不得投 done / text_delta）", eventTypes(evs))
+			}
+		})
 	}
 }
 
@@ -776,8 +801,26 @@ func equalTypes(got, want []canon.EventType) bool {
 	return true
 }
 
+// TestExtraParamsCoreKeyRejected：核心字段冲突 → invalid（不再静默忽略 / 不发请求）。
+func TestExtraParamsCoreKeyRejected(t *testing.T) {
+	fx := loadFixture(t, "openai_no_done")
+	var got recordedRequest
+	srv := newEndpoint(t, &got, func(w http.ResponseWriter) { playFixture(t, w, fx) })
+
+	spec := baseSpec(srv)
+	spec.ExtraParams = map[string]any{"model": "hijacked-model"}
+	_, err := runStream(t, New(Options{}), spec, userReq("hi"))
+	var ce *canon.Error
+	if !errors.As(err, &ce) || ce.Kind != canon.ErrorInvalid {
+		t.Fatalf("err=%v want *canon.Error{invalid}", err)
+	}
+	if got.path != "" {
+		t.Fatalf("核心字段冲突应在前置阶段失败、不发请求，实得 path=%q", got.path)
+	}
+}
+
 // TestExtraParamsAndHeadersMerge：用户「附加参数」合并进请求体（同名覆盖适配器值）、
-// 「头信息」合并进出站请求头（用户头优先于默认鉴权头）；核心字段 model/messages 不可被覆盖。
+// 「头信息」合并进出站请求头（用户头优先于默认鉴权头）；核心字段冲突见 TestExtraParamsCoreKeyRejected。
 func TestExtraParamsAndHeadersMerge(t *testing.T) {
 	fx := loadFixture(t, "openai_no_done")
 	var got recordedRequest
@@ -787,8 +830,6 @@ func TestExtraParamsAndHeadersMerge(t *testing.T) {
 	spec.ExtraParams = map[string]any{
 		"top_k":       float64(7),
 		"temperature": float64(0.2),
-		"model":       "hijacked-model", // 核心字段 → 忽略
-		"messages":    "hijacked",       // 核心字段 → 忽略
 	}
 	spec.ExtraHeaders = map[string]string{
 		"Authorization": "Bearer custom", // 覆盖默认鉴权头（大小写不敏感）

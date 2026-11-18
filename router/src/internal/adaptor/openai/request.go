@@ -14,15 +14,17 @@ import (
 	"github.com/lsong98sh/chonkpilot-agent/router/internal/canon"
 )
 
-// maxTokensParam 取值（Options.MaxTokensParam）。
+// maxTokensParam 取值（maxTokensParam 的返回值；不再提供构造期覆盖入口 —— 旧
+// `Options.MaxTokensParam` 在生产路径不可达，已删除）。
 const (
-	// MaxTokensParamAuto 按模型名择一（缺省行为）。
-	MaxTokensParamAuto = "auto"
-	// MaxTokensParamLegacy 强制 `max_tokens`（老口径，多数兼容端点）。
+	// MaxTokensParamLegacy 使用 `max_tokens`（老口径，多数兼容端点）。
 	MaxTokensParamLegacy = "max_tokens"
-	// MaxTokensParamCompletion 强制 `max_completion_tokens`（o 系 / gpt-5 系口径）。
+	// MaxTokensParamCompletion 使用 `max_completion_tokens`（o 系 / gpt-5 系口径）。
 	MaxTokensParamCompletion = "max_completion_tokens"
 )
+
+// completionTokenModelPrefixes 是要求 `max_completion_tokens` 的模型前缀表（**唯一一处**）。
+var completionTokenModelPrefixes = []string{"o1", "o3", "o4", "gpt-5"}
 
 // toolCallTypeFunction 是 wire 层 tool_calls[].type 的固定取值。
 const toolCallTypeFunction = "function"
@@ -101,7 +103,7 @@ type imageURL struct {
 
 // buildRequest 把 canonical 请求编码为 chat completions 请求体。
 // Model 为空 → 回落 `spec.DefaultModel`；BaseURL 为空 → invalid（明确报错，不发请求）。
-func buildRequest(spec canon.Spec, req canon.Request, caps canon.Caps, maxTokensParamOverride string) (*chatRequest, *canon.Error) {
+func buildRequest(spec canon.Spec, req canon.Request, caps canon.Caps) (*chatRequest, *canon.Error) {
 	if strings.TrimSpace(spec.BaseURL) == "" {
 		return nil, canon.NewError(canon.ErrorInvalid, "provider 未配置 baseUrl")
 	}
@@ -127,7 +129,7 @@ func buildRequest(spec canon.Spec, req canon.Request, caps canon.Caps, maxTokens
 		body.ReasoningEffort = req.Options.Reasoning.Effort
 	}
 	if req.Options.MaxTokens != nil {
-		if maxTokensParam(model, maxTokensParamOverride) == MaxTokensParamCompletion {
+		if maxTokensParam(model) == MaxTokensParamCompletion {
 			body.MaxCompletion = req.Options.MaxTokens
 		} else {
 			body.MaxTokens = req.Options.MaxTokens
@@ -136,16 +138,12 @@ func buildRequest(spec canon.Spec, req canon.Request, caps canon.Caps, maxTokens
 	return body, nil
 }
 
-// maxTokensParam 选择输出上限的字段名：`override` 显式指定时直接采用；否则按模型名判定
+// maxTokensParam 选择输出上限的字段名（按模型名判定）：
 // —— `o1*` / `o3*` / `o4*` / `gpt-5*`（新系，OpenAI 要求 `max_completion_tokens`）→ 新字段；
 // 其余（兼容端点主流口径）→ `max_tokens`。
-func maxTokensParam(model, override string) string {
-	switch override {
-	case MaxTokensParamLegacy, MaxTokensParamCompletion:
-		return override
-	}
+func maxTokensParam(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
-	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5"} {
+	for _, prefix := range completionTokenModelPrefixes {
 		if strings.HasPrefix(m, prefix) {
 			return MaxTokensParamCompletion
 		}

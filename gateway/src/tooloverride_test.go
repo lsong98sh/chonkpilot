@@ -93,10 +93,4 @@ func TestSandboxMCPOverridesGatewaySide(t *testing.T) {
 	if g.sandboxMCPOn("ext") {
 		t.Fatal("executors 表不应写入 mcps")
 	}
-
-	// 读取时迁移：旧 mcps[].sandbox=true 并入 mcps（connectServer 调用 mergeLegacySandboxMCP）
-	g.mergeLegacySandboxMCP("legacy-mcp")
-	if !g.sandboxMCPOn("legacy-mcp") {
-		t.Fatal("旧 mcps[].sandbox 迁移后应命中")
-	}
 }

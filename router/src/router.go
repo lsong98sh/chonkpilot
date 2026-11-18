@@ -17,10 +17,10 @@ import (
 
 // builtinFallback 是**内置兜底 provider**（D-30）：协议 echo（不发 HTTP、回显最后一条真实用户消息）。
 //
-// 启用时机 = **没有任何可用 LLM provider 时** —— `Call` 的 `Request.Provider` 为空（llm 侧
-// 「未配置可用 provider」的信号）或等于本保留名（兼容既有 usr `defaultLLM: "echo"` 记录）时回落
-// 到它；**未注册的 provider 名仍报 `invalid`**（LR-2 契约不变）。它**不进入 `specs`**，故
-// `Reconcile` 永不注销它（兜底恒定可用），也不出现在任何「可配置 provider 列表」中。
+// 启用时机 = **没有任何可用 LLM provider 时** —— 仅 `Call` 的 `Request.Provider` 为空（llm 侧
+// 「未配置可用 provider」的信号）时回落到它。`echo` 是**保留名**：`Register` / `Reconcile` 拒绝
+// （invalid），显式请求 `Provider=="echo"` 同样报 `invalid`（不静默覆盖）。它**不进入 `specs`**，
+// 故 `Reconcile` 永不注销它（兜底恒定可用），也不出现在任何「可配置 provider 列表」中。
 var builtinFallback = Spec{
 	Name:         "echo",
 	Protocol:     canon.ProtocolEcho,
@@ -55,11 +55,16 @@ func New(cfg Config) *Router {
 		specs:    make(map[string]Spec),
 		adapters: make(map[string]adaptor.Adapter),
 	}
-	// 内置协议实现：协议名在适配器内为常量（非空），故注册不会失败。
-	_ = r.registerAdapter(openai.New(openai.Options{HTTPClient: cfg.HTTPClient}))
-	_ = r.registerAdapter(openai.NewResponsesAdapter(openai.Options{HTTPClient: cfg.HTTPClient}))
-	_ = r.registerAdapter(anthropic.New(anthropic.Options{HTTPClient: cfg.HTTPClient}))
-	_ = r.registerAdapter(echo.New())
+	// 内置协议实现：协议名在适配器内为常量（非空），注册不应失败；构造期失败不可恢复 → panic。
+	mustRegister := func(a adaptor.Adapter) {
+		if err := r.registerAdapter(a); err != nil {
+			panic("router: 注册内置适配器失败: " + err.Error())
+		}
+	}
+	mustRegister(openai.New(openai.Options{HTTPClient: cfg.HTTPClient}))
+	mustRegister(openai.NewResponsesAdapter(openai.Options{HTTPClient: cfg.HTTPClient}))
+	mustRegister(anthropic.New(anthropic.Options{HTTPClient: cfg.HTTPClient}))
+	mustRegister(echo.New())
 	return r
 }
 
@@ -115,8 +120,9 @@ func (r *Router) Unregister(name string) error {
 // 返回的通道由本方法负责关闭（适配器 Stream 返回即关闭）；消费方需持续读取直至关闭。
 // Options.Model 为空 → 回落到 Spec.DefaultModel。
 //
-// **内置兜底**（D-30）：`Request.Provider` 为空或等于内置保留名（`echo`）→ 回落内置 echo provider
-// （见 `builtinFallback`）；**其它未注册名仍报 invalid**（不静默兜底）。
+// **内置兜底**（D-30）：仅 `Request.Provider` 为空（无可用 provider）→ 回落内置 echo provider
+// （见 `builtinFallback`）；显式 `echo` 是保留名（注册被拒）→ `invalid`，其它未注册名同样报
+// `invalid`（不静默兜底）。
 //
 // **报文级重试**（RETRY-2）：`CallOptions.MaxRetries` 为 nil 时保持旧行为（仅 `network` 透明重发
 // ≤1 次）；设置后按 `Emitted` + `Kind`/`Phase` 分流，次数上限 = `*MaxRetries`（不含首次），
@@ -136,7 +142,8 @@ func (r *Router) Call(ctx context.Context, req Request) (<-chan Event, error) {
 		ad = r.adapters[spec.Protocol]
 	}
 
-	// 内置兜底（D-30）：无可用 provider（空名）或命中内置保留名 → 走内置 echo。
+	// 内置兜底（D-30）：空名（无可用 provider）或保留名 echo → 走内置 echo。
+	// echo 不可注册（normalizeSpec 拒绝），因此这里不会覆盖用户配置。
 	if req.Provider == "" || req.Provider == builtinFallback.Name {
 		spec, ok = builtinFallback, true
 		ad = r.adapters[builtinFallback.Protocol]
@@ -199,16 +206,23 @@ func (r *Router) autoCandidatesLocked(base string, names []string) []callTarget 
 	return out
 }
 
-// Capabilities 返回某 provider 的能力矩阵；provider 未注册或其协议无适配器 → 零值 Caps。
+// Capabilities 返回某 provider 的能力矩阵；provider 名去首尾空白后查询。
+//
+// provider 未注册或其协议无适配器 → 零值 Caps；保留名 `echo`（不进入注册表）→ 返回内置 echo
+// 适配器声明的 Caps（仅 Stream）。
 func (r *Router) Capabilities(provider string) Caps {
+	provider = strings.TrimSpace(provider)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	spec, ok := r.specs[provider]
-	if !ok {
-		return Caps{}
+	var ad adaptor.Adapter
+	if ok {
+		ad = r.adapters[spec.Protocol]
 	}
-	ad, ok := r.adapters[spec.Protocol]
-	if !ok {
+	if !ok && provider == builtinFallback.Name {
+		ad = r.adapters[builtinFallback.Protocol]
+	}
+	if ad == nil {
 		return Caps{}
 	}
 	return ad.Caps()
@@ -221,6 +235,10 @@ func normalizeSpec(spec Spec) (Spec, *Error) {
 	spec.Name = strings.TrimSpace(spec.Name)
 	if spec.Name == "" {
 		return spec, newError(ErrorInvalid, "provider 名不能为空")
+	}
+	if spec.Name == builtinFallback.Name {
+		// `echo` 是内置兜底保留名：注册即拒绝（避免与兜底语义冲突），Reconcile 计入 Failed。
+		return spec, newError(ErrorInvalid, fmt.Sprintf("provider 名 %q 为内置保留名，不可注册", spec.Name))
 	}
 	spec.Protocol = normalizeProtocol(spec.Protocol)
 	if spec.Protocol == "" {

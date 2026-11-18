@@ -37,7 +37,10 @@ func (g *Gateway) eachPrimitive(instance string, all bool, fn func(nodeName, sco
 	var items []item
 	for _, key := range g.reg.providerKeys() {
 		ps, ok := g.reg.provider(key)
-		if !ok || ps == nil || ps.status != "connected" || ps.prov == nil {
+		if !ok || ps == nil || ps.prov == nil {
+			continue
+		}
+		if st, ok := g.reg.statusOf(key); !ok || st != "connected" {
 			continue
 		}
 		src, ok := ps.prov.(primitiveSource)

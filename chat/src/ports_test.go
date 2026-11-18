@@ -20,10 +20,11 @@ func (f *fakeHost) SaveMessage(context.Context, Message) error { return nil }
 func (f *fakeHost) CommitInbox(context.Context, string, Message) error {
 	return nil
 }
-func (f *fakeHost) AppendEvent(context.Context, TurnEvent) error { return nil }
-func (f *fakeHost) Now() time.Time                               { return time.Unix(0, 0) }
-func (f *fakeHost) After(d time.Duration) <-chan time.Time       { return time.After(d) }
-func (f *fakeHost) Emit(_ context.Context, ev Event)             { f.emitted = append(f.emitted, ev) }
+func (f *fakeHost) SavePendingTool(context.Context, ToolCall, string) error { return nil }
+func (f *fakeHost) AppendEvent(context.Context, TurnEvent) error            { return nil }
+func (f *fakeHost) Now() time.Time                                          { return time.Unix(0, 0) }
+func (f *fakeHost) After(d time.Duration) <-chan time.Time                  { return time.After(d) }
+func (f *fakeHost) Emit(_ context.Context, ev Event)                        { f.emitted = append(f.emitted, ev) }
 func (f *fakeHost) Dispatch(_ context.Context, call ToolCall) (ToolOutcome, error) {
 	return ToolOutcome{Result: ToolResult{CallID: call.ID, Content: "ok"}}, nil
 }

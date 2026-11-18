@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	llmtypes "github.com/lsong98sh/chonkpilot-agent/types"
 )
 
 // TaskKind 任务节点类型（21-llm-server：kind=工具/llm/ask_user）。
@@ -44,14 +46,15 @@ const (
 	TaskKindDslStep     = "dsl_step"
 )
 
-// TaskState 任务节点状态（终态 done/error/cancelled/interrupted，对齐 21-llm-server）。
+// TaskState 任务节点状态（唯一来源 = types.TaskState*；终态 done/error/cancelled/interrupted，
+// 对齐 21-llm-server）。保留既有导出名以兼容调用方。
 const (
-	TaskStatePending     = "pending"     // 转后台（gateway 返回 pending{task_id}）
-	TaskStateRunning     = "running"     // 执行中（tasks.started 初始态）
-	TaskStateDone        = "done"        // 完成
-	TaskStateError       = "error"       // 失败
-	TaskStateCancelled   = "cancelled"   // 用户主动取消（task-stop 级联）
-	TaskStateInterrupted = "interrupted" // 进程重启遗留（启动恢复标注；可重试，同 cancelled 语义）
+	TaskStatePending     = string(llmtypes.TaskStatePending)     // 转后台（gateway 返回 pending{task_id}）
+	TaskStateRunning     = string(llmtypes.TaskStateRunning)     // 执行中（tasks.started 初始态）
+	TaskStateDone        = string(llmtypes.TaskStateDone)        // 完成
+	TaskStateError       = string(llmtypes.TaskStateError)       // 失败
+	TaskStateCancelled   = string(llmtypes.TaskStateCancelled)   // 用户主动取消（task-stop 级联）
+	TaskStateInterrupted = string(llmtypes.TaskStateInterrupted) // 进程重启遗留（启动恢复标注；可重试，终态但非活动）
 )
 
 // DslStepRecord 是 DSL 作业的一次 LLM 步骤执行记录（DSL-3：`dsl_job.steps[]` 元素，扁平、
@@ -133,9 +136,9 @@ func (n *TaskNode) ToolArgs() map[string]any { return n.args }
 // SetToolArgs 设置工具调用参数（tool-retry 重跑用；不随事件广播）。
 func (n *TaskNode) SetToolArgs(args map[string]any) { n.args = args }
 
-// TerminalState 判断是否终态（done/error/cancelled；防重复广播）。
+// TerminalState 判断是否终态（done/error/cancelled/interrupted；防重复广播）。
 func TerminalState(state string) bool {
-	return state == TaskStateDone || state == TaskStateError || state == TaskStateCancelled
+	return llmtypes.TaskStateTerminal(llmtypes.TaskState(state))
 }
 
 // IsAskTool 判断工具是否为 ask 型（ask_user / user_ask / 含 ask_user）。
@@ -166,7 +169,7 @@ func TaskKindOf(tool string) string {
 // TaskDisplay 任务节点展示字段（标题取值优先级，对齐 34-任务 / I-38）：
 //
 //	① 调用参数注入的展示名 tool_call_display_name（gateway 注入、LLM 必填）——最优先（name/purpose）；
-//	② 回退工具契约名（调用方须传 **契约名**：网关暴露名 self_<契约名> 已剥前缀）。
+//	② 回退工具契约名（网关暴露名 = 契约名）。
 //
 // simplified=简短摘要（气泡直取；ask 型取问题文本）。返回 (name, purpose, simplified)。
 func TaskDisplay(tool string, args map[string]any) (string, string, string) {
@@ -195,10 +198,11 @@ const maxNodes = 200
 const maxActiveNodes = 50
 
 // matchInstance 判定任务节点的实例归属是否命中（2026-09-19 缺口 3）：
-// instanceID 为空 = 不校验（旧调用方 / 旧语义，行为与引入前一致）；非空 → 节点须同 instance。
+// instanceID 须与节点归属精确相等（空只命中空归属，不再作通配）。
 // 任务节点一律携带 InstanceID（turn.go / jobdsl.go / domainmcp.go 建节点时从 turn 继承）。
+// 归属判定按精确值；空 instance 不再作为通配符。
 func matchInstance(instanceID, nodeInstance string) bool {
-	return instanceID == "" || nodeInstance == instanceID
+	return nodeInstance == instanceID
 }
 
 // GWTaskBinding 是节点与 gateway 异步任务的绑定结果（宿主据此登记任务层执行句柄）。
@@ -276,7 +280,11 @@ func (tt *TaskTree) Clear() {
 // 2026-09-19 缺口 3：活跃数按 instance 归属统计，一个 instance 打满不再阻塞其他 instance。
 // 落库由宿主任务层订阅 tasks.started 完成（本组件不自写库）。
 func (tt *TaskTree) Start(n *TaskNode) (*TaskNode, error) {
-	n.TaskID = "tk-" + newTaskID()
+	id, err := newTaskID()
+	if err != nil {
+		return nil, err
+	}
+	n.TaskID = "tk-" + id
 	n.State = TaskStateRunning
 	n.StartedAt = time.Now().UTC().Format(time.RFC3339)
 	n.started = time.Now()
@@ -292,7 +300,7 @@ func (tt *TaskTree) Start(n *TaskNode) (*TaskNode, error) {
 	// 活跃任务数检查（running/pending 非终态；限本 instance 归属，缺口 3）
 	active := 0
 	for _, on := range tt.nodes {
-		if !TerminalState(on.State) && matchInstance(n.InstanceID, on.InstanceID) {
+		if llmtypes.TaskStateActive(llmtypes.TaskState(on.State)) && matchInstance(n.InstanceID, on.InstanceID) {
 			active++
 		}
 	}
@@ -333,12 +341,12 @@ func (tt *TaskTree) Get(taskID string) *TaskNode {
 	return n.Clone()
 }
 
-// ActiveBySession 报告该会话是否仍有**活动**任务节点（running / pending）。
+// ActiveBySession 报告该会话是否仍有**活动**任务节点（pending/running/started/detached）。
 //
 // 用途 = 运行态归属的空闲判定（SCOPE-1「同一 dialog 不得在两个窗口打开」：释放条件之一 =
 // 「无 async task」，见 docs/spec/40-roadmap/49-待实现项.md §2.4）：异步工具转后台后节点为
 // pending、仍在其宿主会话上跑，此时该会话不得判为空闲。
-// interrupted 是**进程重启遗留**标注（已不再执行），按非活动处理。
+// interrupted 是**进程重启遗留**标注（已不再执行，终态且非活动）。
 func (tt *TaskTree) ActiveBySession(sessionID string) bool {
 	if sessionID == "" {
 		return false
@@ -349,7 +357,7 @@ func (tt *TaskTree) ActiveBySession(sessionID string) bool {
 		if n.SessionID != sessionID {
 			continue
 		}
-		if n.State == TaskStateRunning || n.State == TaskStatePending {
+		if llmtypes.TaskStateActive(llmtypes.TaskState(n.State)) {
 			return true
 		}
 	}
@@ -404,7 +412,7 @@ func (tt *TaskTree) SetGWTask(taskID, gwTaskID string) (GWTaskBinding, bool) {
 	return binding, true
 }
 
-// NodeIn 按 task_id 取节点并校验实例归属（缺口 3）：instanceID 空 = 不校验（旧语义）；
+// NodeIn 按 task_id 取节点并校验实例归属（缺口 3）：归属须精确相等；
 // 节点不存在或归属不符 → nil。用于「已知调用方实例」的直取路径（不跨 instance 命中）。
 func (tt *TaskTree) NodeIn(instanceID, taskID string) *TaskNode {
 	tt.mu.Lock()
@@ -417,7 +425,7 @@ func (tt *TaskTree) NodeIn(instanceID, taskID string) *TaskNode {
 }
 
 // FindByGWTask 按 gateway 任务 id 找节点快照（异步完成回报定位；未登记 → nil）。
-// instanceID 非空 → 只命中**该 instance 归属**的节点（缺口 3：回报按实例隔离）。
+// 只命中归属精确相等的节点（缺口 3：回报按实例隔离）。
 func (tt *TaskTree) FindByGWTask(instanceID, gwTaskID string) *TaskNode {
 	if gwTaskID == "" {
 		return nil
@@ -434,7 +442,7 @@ func (tt *TaskTree) FindByGWTask(instanceID, gwTaskID string) *TaskNode {
 }
 
 // FindByToolCall 按 LLM tool-call id 找任务节点（G-17 转后台门控反查工具名；未命中 → nil）。
-// instanceID 非空 → 只命中该 instance 归属的节点（缺口 3）。
+// 只命中归属精确相等的节点（缺口 3）。
 func (tt *TaskTree) FindByToolCall(instanceID, toolCallID string) *TaskNode {
 	if toolCallID == "" {
 		return nil
@@ -468,7 +476,7 @@ func (tt *TaskTree) Find(taskID string) *TaskNode {
 //   - 回落（既有语义）：kind=llm 且 SessionID=子会话 的节点（jobdsl 历史 / 单测手工构造）。
 //
 // 取最近创建（order 插入序逆序首个）；未命中 → nil（退化为顶层）。
-// instanceID 非空 → 只命中该 instance 归属的节点（缺口 3：不跨 instance 挂错父节点）。
+// 只命中归属精确相等的节点（缺口 3：不跨 instance 挂错父节点）。
 func (tt *TaskTree) LatestLLMSessionNode(instanceID, topSession, session string) *TaskNode {
 	if session == "" {
 		return nil
@@ -525,7 +533,7 @@ func (tt *TaskTree) UnbindSubSessions(sessions []string) {
 // （可重试；done/error/cancelled = 已有结果/主动取消不重跑，running/pending = 仍在执行不重试）；
 // 多候选取最近启动（order 逆序首个，同前端"最后一条 interrupted"语义）。
 // 返回节点快照（含内部 args，重跑用）；未命中 → nil。
-// instanceID 非空 → 只命中该 instance 归属的节点（缺口 3：不跨 instance 重跑他人任务）。
+// 只命中归属精确相等的节点（缺口 3：不跨 instance 重跑他人任务）。
 func (tt *TaskTree) FindRetryTarget(instanceID, session, turn, toolCallID string) *TaskNode {
 	tt.mu.Lock()
 	defer tt.mu.Unlock()
@@ -616,7 +624,8 @@ func (tt *TaskTree) Progress(taskID string, progress float64, output string) {
 }
 
 // Done 终态（done/error/cancelled）：写 finished_at/elapsed/success → 广播 tasks.done（完整结构）。
-// 幂等：已终态不重复广播。落库由宿主任务层订阅 tasks.done 完成（本组件不自写库）。
+// 幂等：已终态不重复广播；但 `interrupted` 是可重试终态 → 允许它再次收敛到 done/error
+// （tool-retry 成功或失败、宿主启动恢复后的显式收口）。落库由任务层订阅 tasks.done 完成。
 func (tt *TaskTree) Done(taskID, state, summary, errMsg string) {
 	tt.mu.Lock()
 	n, ok := tt.nodes[taskID]
@@ -624,7 +633,7 @@ func (tt *TaskTree) Done(taskID, state, summary, errMsg string) {
 		tt.mu.Unlock()
 		return
 	}
-	if TerminalState(n.State) {
+	if TerminalState(n.State) && n.State != TaskStateInterrupted {
 		tt.mu.Unlock()
 		return
 	}
@@ -650,7 +659,7 @@ func (tt *TaskTree) Done(taskID, state, summary, errMsg string) {
 }
 
 // Subtree 返回该节点及全部后代（级联定位：沿 parent_id 遍历）。
-// instanceID 非空 → 根与后代都须同 instance（缺口 3：不跨 instance 级联到他人节点）。
+// 根与后代都须同 instance（缺口 3：不跨 instance 级联到他人节点）。
 func (tt *TaskTree) Subtree(instanceID, rootID string) []*TaskNode {
 	tt.mu.Lock()
 	defer tt.mu.Unlock()
@@ -678,7 +687,7 @@ func (tt *TaskTree) Subtree(instanceID, rootID string) []*TaskNode {
 //
 // 层对该根节点一无所知（跨进程未登记 / 无数据面）时**退化为内存视图判定**（既有行为等价），
 // 并直接下发执行侧取消（不经层回调）。
-// instanceID 非空 → 只取消该 instance 归属的子树节点（缺口 3：不跨 instance 取消他人任务）。
+// 只取消归属精确相等的子树节点（缺口 3：不跨 instance 取消他人任务）。
 func (tt *TaskTree) CancelSubtree(instanceID, rootID string) int {
 	nodes := tt.Subtree(instanceID, rootID)
 	if len(nodes) == 0 {
@@ -731,7 +740,7 @@ func (tt *TaskTree) CancelSubtree(instanceID, rootID string) int {
 
 // CancelByTurn 取消某轮次在飞的**全部**任务节点（I-35：llm-cancel 级联，不再只终止轮次）。
 // 按 (instance, TurnID) 归属定位非终态节点 → 逐个 CancelSubtree（含其子树；done 幂等，重叠子树
-// 不重复广播）。instanceID 非空 → 只命中该 instance（缺口 3：同名 turn 跨 instance 不互相取消）。
+// 不重复广播）。只命中归属精确相等的节点（缺口 3：同名 turn 跨 instance 不互相取消）。
 // 返回取消节点数（执行侧取消经层回调下发，不再逐个回传 gateway task id）。
 func (tt *TaskTree) CancelByTurn(instanceID, turnID string) int {
 	if turnID == "" {
@@ -794,7 +803,7 @@ func (tt *TaskTree) CleanupTerminal() {
 }
 
 // RecoverStale 启动 / 首个 llm-start 的遗留清理（R2，与 data-session-cleanup-stale 同触发点）：
-// 交任务层把库中**非终态**（pending/running/awaiting/detached）节点一律标 `interrupted`
+// 交任务层把库中**非终态**（pending/running/started/detached）节点一律标 `interrupted`
 // （可重试；**不自动重跑**），closed 等既有标记原样保留。返回标注条数。
 func (tt *TaskTree) RecoverStale(instanceID string) int {
 	if instanceID == "" || tt.store == nil {
@@ -832,8 +841,10 @@ func (tt *TaskTree) emitDone(n *TaskNode) {
 }
 
 // newTaskID 生成任务节点 id（格式 `tk-<8 字节 hex>`，与宿主既有 id 口径一致）。
-func newTaskID() string {
+func newTaskID() (string, error) {
 	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }

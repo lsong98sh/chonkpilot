@@ -14,8 +14,8 @@
 //     **「透明重发」（对上层不可见、语义不变）归本包** —— 仅当**尚未向上层输出过任何事件**且属
 //     连接层失败（`Kind: network`）时透明重发 **≤1 次**（毫秒级退避，见 `retry.go`）；
 //     **「需要决策或可见的重试」全归 llm**（超时 / 已输出后失败 / 上报「重试中」/ cancel / 次数
-//     用尽处置）；**判定与退避值**（`Error.Retryable` / `RetryAfter` / `RetryWait`）由本包出，
-//     决策归 llm —— 总量归 llm 掌管（router ≤1 + llm `retryCount` = 总额上限，不放大）；
+//     用尽处置）；**判定与退避判决**（`Error.Retryable` / `RetryAfter` / `DefaultPolicy.Decide`）
+//     由本包出，决策归 llm —— 总量归 llm 掌管（router ≤1 + llm `retryCount` = 总额上限，不放大）；
 //   - 协议实现：内置适配器 `openai`（chat completions）/ `responses`（OpenAI Responses API，D-29）/
 //     `anthropic`（`/v1/messages`）/ `echo`（**内置兜底**：无可用 provider 时启用，D-30）；
 //   - 命名：本包用 Spec 表示「LLM 服务商」；**不引入 Provider 标识符** —— gateway.Provider 是

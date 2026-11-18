@@ -1,22 +1,24 @@
 // events.go —— 组件事件（2G §4.3）。Sink 同步回调：只入队、不 panic、不长阻塞。
 //
-// P1a 只发目录类事件（DialogCreated / DialogDeleted / SessionCreated / TitleChanged）；
-// 内容类（MessageAppended / TurnOpened / TurnClosed / SnapshotSet / Finished）随 P1b 接入。
+// 目录类事件（DialogCreated / DialogDeleted / SessionCreated / TitleChanged）；
+// 内容类中仅 SnapshotSet 仍由显式存储操作发射（SetSnapshot）。
+// TurnOpened / TurnClosed / Finished 随批次 3 删除旧 turn API 后一并移除（无发射点）。
+// MessageAppended 随 2026-11-16 Dispatcher 决策层删除一并移除（无发射点）。
 package component
 
 // EventKind 是事件类型。
 type EventKind string
 
 const (
-	EventDialogCreated   EventKind = "DialogCreated"
-	EventDialogDeleted   EventKind = "DialogDeleted"
-	EventSessionCreated  EventKind = "SessionCreated"
-	EventTitleChanged    EventKind = "TitleChanged"
-	EventMessageAppended EventKind = "MessageAppended"
-	EventTurnOpened      EventKind = "TurnOpened"
-	EventTurnClosed      EventKind = "TurnClosed"
-	EventSnapshotSet     EventKind = "SnapshotSet"
-	EventFinished        EventKind = "Finished"
+	EventDialogCreated  EventKind = "DialogCreated"
+	EventDialogDeleted  EventKind = "DialogDeleted"
+	EventSessionCreated EventKind = "SessionCreated"
+	EventTitleChanged   EventKind = "TitleChanged"
+	// EventTurnOpened 无组件内发射点；仅作宿主 sessionmq 测试的内容类事件样本保留。
+	EventTurnOpened  EventKind = "TurnOpened"
+	EventTurnClosed  EventKind = "TurnClosed" // 无发射点（旧 CloseTurn / Finish / Abort 已删）
+	EventSnapshotSet EventKind = "SnapshotSet"
+	EventFinished    EventKind = "Finished" // 无发射点（旧 Finish / Abort 已删）
 )
 
 // Event 是一个组件事件（字段按事件类型取舍；空字段省略）。

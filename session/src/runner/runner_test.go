@@ -3,8 +3,8 @@ package runner
 import "testing"
 
 func TestKey(t *testing.T) {
-	if got := Key("", "s1"); got != "s1" {
-		t.Fatalf("空 instance 应原样返回：%q", got)
+	if got := Key("", "s1"); got != "\x00s1" {
+		t.Fatalf("空 instance 应按原值组合：%q", got)
 	}
 	if got := Key("ins", "s1"); got != "ins\x00s1" {
 		t.Fatalf("组合键不符：%q", got)

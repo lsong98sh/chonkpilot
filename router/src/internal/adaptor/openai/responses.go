@@ -19,7 +19,7 @@
 //	思考强度 `reasoning.effort`（非顶层）       `Options.Reasoning.Effort` → `reasoning:{effort}`
 //	函数调用按 **item_id** 聚合（无 `index`）    首次出现的 item_id 顺序即 canonical `Index`
 //	事件**语义化**（无 `[DONE]`）               `response.*.delta` / `output_item.*` /
-//	                                            `function_call_arguments.*` → canonical 七类事件
+//	                                            `function_call_arguments.*` → canonical 流式事件
 //	终态：completed / incomplete / failed       completed → done(stop|tool_calls)；incomplete →
 //	                                            done(length)；failed → 分类错误（**不投 done**）
 //	usage 在 `response.completed`               → `usage` 事件（终态前一条）
@@ -31,6 +31,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/lsong98sh/chonkpilot-agent/router/internal/adaptor"
@@ -74,23 +75,9 @@ func NewResponsesAdapter(opts Options) *ResponsesAdapter { return &ResponsesAdap
 // Protocol 返回归一协议名（canon.ProtocolResponses）。
 func (a *ResponsesAdapter) Protocol() string { return canon.ProtocolResponses }
 
-// Caps 返回 Responses 协议的能力矩阵（LR-7 声明式降级据此进行）：与 chat completions 同族，差别
-// 仅在思考强度字段（`reasoning.effort`）与工具定义为扁平形态（对外能力等价）。
-func (a *ResponsesAdapter) Caps() canon.Caps {
-	return canon.Caps{
-		Stream:            true,
-		Tools:             true,
-		ToolChoice:        true,
-		ParallelToolCalls: true,
-		Reasoning:         true,
-		ReasoningEffort:   true,
-		Images:            true,
-		TopP:              true,
-		MaxTokensRequired: false,
-		UsageInStream:     true,
-		SystemRole:        true,
-	}
-}
+// Caps 返回 Responses 协议的能力矩阵（取自 `canon.CapsFor` 的唯一表）：与 chat completions 同族，
+// 对 canonical `Request` 的能力等价（差异仅在请求形状，由编码器吸收）。
+func (a *ResponsesAdapter) Caps() canon.Caps { return canon.CapsFor(canon.ProtocolResponses) }
 
 // Stream 组装请求 → 发送 → 解析语义化 SSE → 按序写 canonical 事件（细节见文件头）。
 // 失败返回分类错误（Router 据此投唯一一条 error 事件）；成功路径投且只投一条 done。
@@ -105,7 +92,10 @@ func (a *ResponsesAdapter) Stream(ctx context.Context, spec canon.Spec, req cano
 	}
 
 	model := body.Model
-	payload := adaptor.MergeExtraParams(body, spec.ExtraParams)
+	payload, perr := adaptor.MergeExtraParams(body, spec.ExtraParams)
+	if perr != nil {
+		return perr
+	}
 	headers := adaptor.MergeHeaders(authHeaders(spec.APIKey), spec.ExtraHeaders)
 	ex := adaptor.NewExchange(a.opts.HTTPClient, req.Options.ResponseTimeout, req.Options.StreamTimeout)
 	acc := adaptor.NewToolCallAccumulator()
@@ -113,6 +103,7 @@ func (a *ResponsesAdapter) Stream(ctx context.Context, spec canon.Spec, req cano
 	var terminal bool
 	var finish string
 	var usage *canon.Usage
+	recognized, ignored := 0, 0
 
 	err := ex.PostJSON(ctx, responsesEndpoint(spec.BaseURL), headers, payload, func(payload []byte) error {
 		if adaptor.IsDone(payload) {
@@ -122,39 +113,51 @@ func (a *ResponsesAdapter) Stream(ctx context.Context, spec canon.Spec, req cano
 			finish = "stop"
 			return adaptor.ErrStreamDone
 		}
+		if !adaptor.PayloadStartsJSON(payload) {
+			ignored++ // 心跳 / 纯文本提示等噪声载荷：跳过，不断流
+			return nil
+		}
 		var ev responsesEvent
-		if json.Unmarshal(payload, &ev) != nil {
-			return nil // 非 JSON 噪声载荷：跳过，不断流
+		if err := json.Unmarshal(payload, &ev); err != nil {
+			// 首字符已是 JSON 起始符却解析失败 = 截断 / 非法载荷 → protocol（不得静默当成功）。
+			return adaptor.MalformedPayloadError("responses", payload, err)
 		}
 		if m := ev.Model(); m != "" {
 			model = m
 		}
 		switch ev.Type {
 		case evResponsesOutputTextDelta:
+			recognized++
 			if ev.Delta != "" {
 				if err := adaptor.Emit(ctx, out, canon.Event{Type: canon.EvTextDelta, Text: ev.Delta, Model: model}); err != nil {
 					return err
 				}
 			}
 		case evResponsesReasoningDelta:
+			recognized++
 			if ev.Delta != "" {
 				if err := adaptor.Emit(ctx, out, canon.Event{Type: canon.EvReasoningDelta, Text: ev.Delta, Model: model}); err != nil {
 					return err
 				}
 			}
 		case evResponsesItemAdded:
+			recognized++
 			if ev.Item.Type == itemFunctionCall {
 				acc.Add(idx.of(ev.Item.ID), ev.Item.CallID, ev.Item.Name, ev.Item.Arguments)
 			}
 		case evResponsesArgsDelta:
+			recognized++
 			acc.Add(idx.of(ev.ItemID), "", "", ev.Delta)
 		case evResponsesArgsDone:
+			recognized++
 			acc.Set(idx.of(ev.ItemID), ev.Arguments)
 		case evResponsesItemDone:
+			recognized++
 			if ev.Item.Type == itemFunctionCall {
 				acc.Set(idx.of(ev.Item.ID), ev.Item.Arguments)
 			}
 		case evResponsesCompleted:
+			recognized++
 			terminal = true
 			finish = "stop"
 			if u := ev.Response.Usage.canon(); u != nil {
@@ -162,11 +165,14 @@ func (a *ResponsesAdapter) Stream(ctx context.Context, spec canon.Spec, req cano
 			}
 			return adaptor.ErrStreamDone // 终态事件 → 立即收尾（不等上游关连接）
 		case evResponsesIncomplete:
+			recognized++
 			terminal = true
 			finish = responsesLengthFinish(ev.Response.IncompleteDetails.Reason)
 			return adaptor.ErrStreamDone // 终态事件 → 立即收尾
 		case evResponsesFailed:
 			return responsesFailureError(&ev)
+		default:
+			ignored++ // 未知事件类型：计数（终态时若无任何可识别事件 → protocol）
 		}
 		return nil
 	})
@@ -175,6 +181,10 @@ func (a *ResponsesAdapter) Stream(ctx context.Context, spec canon.Spec, req cano
 	}
 	if !terminal {
 		return canon.NewError(canon.ErrorNetwork, "流在终态事件（completed/incomplete/failed）前结束（断链）").WithPhase(canon.PhaseStream)
+	}
+	if recognized == 0 {
+		return canon.NewError(canon.ErrorProtocol,
+			fmt.Sprintf("responses 流内未识别到任何有效事件或内容（忽略 %d 个载荷）", ignored))
 	}
 
 	// 终态（只投一次）：拼装完成的 tool_call → usage → done。

@@ -256,8 +256,7 @@ type procSlot struct {
 }
 
 type connSlot struct {
-	workdir  string // 归属 workdir（"" = 共享槽：isolate=false / workdir 缺失回落 / 控制面 ListTools）
-	instance string // 归属 instance（"" = 无 instance 维度；仅隔离槽非空）
+	workdir  string // 归属 workdir（"" = 共享槽：isolate=false / 控制面 ListTools）
 	conn     providerConn
 	proc     *procSlot
 	closing  atomic.Bool  // 主动关闭/重建中 → 退出观测静默
@@ -392,6 +391,16 @@ type CallCanceller interface {
 	CancelCall(ctx context.Context, callID string, grace time.Duration) (CancelReport, error)
 }
 
+// CallWithIDProvider 是 Call 的**可选**扩展：在实际登记 in-flight 后（冲突时 call_id 已加
+// `#n`）同步通知调用方实际 id，并在调用结束时返回它。执行池据此把实际 id 写入
+// ExecTask.CallID（取消 / progressToken / 池键共用同一标识）。
+//
+// **不加入 Provider 接口**：保持既有 `Call(ctx, tool, args)` 签名不动，宿主/测试的既有
+// Provider 实现无需改动；未实现本接口的 provider 由调用方回落 Call（CallID 保持基名）。
+type CallWithIDProvider interface {
+	CallWithID(ctx context.Context, tool string, args map[string]any, onRegistered func(callID string)) (*mcp.CallToolResult, string, error)
+}
+
 // 错误 kind（L6/L7/L8；设计稿 §6.1）。
 const (
 	ErrKindPoolTimeout  = "pool_timeout"  // 并发已满且排队超时
@@ -513,7 +522,6 @@ type proxyProvider struct {
 	keys      map[string]*keyPool      // workdir → 该键的动态池（isolate=true；见 pool.go）
 	callSlots map[string]*connSlot     // pool_key=call：call_id 键 → 独占实例
 	genSeq    atomic.Uint64            // 代际序号（每次重建递增；见 connSlot.gen / WaitExit）
-	noWd      atomic.Bool              // 「缺 workdir 回落共享」告警只记一次
 
 	closing  atomic.Bool // 网关主动关闭/重建中（Close/Invalidate）→ 退出观测静默
 	stopCh   chan struct{}
@@ -554,7 +562,7 @@ func newProxyProvider(entry *ServerEntry, callTimeout time.Duration, maxTasks in
 	if p.handlers.Progress != nil || p.handlers.Elicit != nil {
 		p.clientHooks = &clientHooks{progress: p.routeProgress, elicit: p.routeElicit}
 	}
-	shared, err := buildSlot(entry, sandboxOn, "", "", logf, p.clientHooks)
+	shared, err := buildSlot(entry, sandboxOn, "", logf, p.clientHooks)
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +600,7 @@ func sandboxEnabled(entry *ServerEntry, sandboxOn sandboxOnFunc) bool {
 	return sandboxOn(entry)
 }
 
-func buildSlot(entry *ServerEntry, sandboxOn sandboxOnFunc, workdir, instance string, logf func(string, ...any), hooks ...*clientHooks) (*connSlot, error) {
+func buildSlot(entry *ServerEntry, sandboxOn sandboxOnFunc, workdir string, logf func(string, ...any), hooks ...*clientHooks) (*connSlot, error) {
 	// 进程级写隔离的「允许写目录」须先打 Low IL 标签，否则 Low IL 子进程对其只能读不能写。
 	// stdio 才做（http/sse 无网关侧 stdio 子进程）；每槽一次（不随每次工具调用重复 icacls）。
 	if workdir != "" && sandboxEnabled(entry, sandboxOn) {
@@ -602,7 +610,7 @@ func buildSlot(entry *ServerEntry, sandboxOn sandboxOnFunc, workdir, instance st
 	if err != nil {
 		return nil, err
 	}
-	s := &connSlot{workdir: workdir, instance: instance, conn: conn, proc: newProcSlot(entry, cmd, done, exited)}
+	s := &connSlot{workdir: workdir, conn: conn, proc: newProcSlot(entry, cmd, done, exited)}
 	s.touch()
 	return s, nil
 }
@@ -921,53 +929,50 @@ func (p *proxyProvider) warn(format string, args ...any) {
 	}
 }
 
+// errProviderClosed 表示 provider 已进入 Close/Stop（或重建窗口）→ 拒绝发起新调用。
+// 隔离路径（isolate=true / pool_key=call）**不得回落共享槽**：共享槽同样处于关闭/重建中，
+// 复用只会把调用发到已断的连接上（语义错误的“成功”）。
+var errProviderClosed = errors.New("provider closed")
+
 // slotFor 取本次调用应使用的实例并**占用**（返回的 release 按动态池规则收口）：
 //   - isolate=false（http/sse 缺省 / 预连接会话）→ 共享槽（全 server 单连接，行为与改前一致）；
 //   - isolate=true + workdir 非空 → 该 workdir 的动态池（键 = (workdir, exe)；实例数按需
 //     0..maxConcurrent，同键等待队列；见 pool.go）；
-//   - isolate=true 但 workdir 缺失 → 回落共享槽 + warn（不报错，保持可用）。
+//   - isolate=true 但 workdir 缺失 → **明确参数错误**（不回落共享：隔离是显式语义）；
+//   - pool_key=call 但调用上下文无 call_id → **明确参数错误**（独占实例必须有键）。
 //
-// 建连（含 spawn + 握手，可数秒）在键锁**之外**进行——不同 workdir 互不阻塞。实例建连/握手
-// 失败 → warn 并回落共享槽（保证调用可用性，如 spawned http/sse 因固定端口无法按 workdir
-// 重复拉起时退化为共享）；排队超时（pool_timeout）/ 键关闭 → 明确返回错误。
+// 建连（含 spawn + 握手，可数秒）在键锁**之外**进行——不同 workdir 互不阻塞。建连/握手失败
+// → **返回错误**（不回落共享；共享槽是不同生命周期/不同隔离维度的连接，复用会破坏隔离语义）。
+// 排队超时（pool_timeout）/ 键关闭 / provider 已关闭 → 明确返回错误。
 func (p *proxyProvider) slotFor(ctx context.Context) (*connSlot, func(), error) {
 	none := func() {}
 	// L6.3：pool_key=call → 每次调用独占一条实例（键含 call_id），调用结束即销毁。
 	if p.poolMode == PoolKeyCall {
-		if callID := strings.TrimSpace(CallIDFromContext(ctx)); callID != "" {
-			s, rel := p.callSlotFor(ctx, callID)
-			return s, rel, nil
+		if p.closed() || p.closing.Load() {
+			return nil, none, errProviderClosed
 		}
-		if p.noWd.CompareAndSwap(false, true) {
-			p.warn("[gateway] %s: pool_key=call but call context has no call_id → fallback to shared conn", p.name)
+		callID := strings.TrimSpace(CallIDFromContext(ctx))
+		if callID == "" {
+			return nil, none, fmt.Errorf("provider %s: pool_key=call requires call_id in call context", p.name)
 		}
-		return p.sharedSlot(ctx), none, nil
+		return p.callSlotFor(ctx, callID)
 	}
 	if !p.isolate {
 		return p.sharedSlot(ctx), none, nil
 	}
+	if p.closed() || p.closing.Load() {
+		return nil, none, errProviderClosed
+	}
 	wd := strings.TrimSpace(WorkDirFromContext(ctx))
 	if wd == "" {
-		if p.noWd.CompareAndSwap(false, true) {
-			p.warn("[gateway] %s: isolate=true but call context has no work_dir → fallback to shared conn", p.name)
-		}
-		return p.sharedSlot(ctx), none, nil
+		return nil, none, fmt.Errorf("provider %s: isolate=true requires work_dir in call context", p.name)
 	}
-	// provider 已停（Close/Stop）/ 正在作废重建（closing）→ 不再 spawn 新子进程（避免停机后 spawn）。
-	if p.closed() || p.closing.Load() {
-		return p.sharedSlot(ctx), none, nil
-	}
-	inst := strings.TrimSpace(InstanceFromContext(ctx))
-	s, k, err := p.acquireInstance(ctx, wd, inst)
+	s, k, err := p.acquireInstance(ctx, wd)
 	if err != nil {
-		if errors.Is(err, errPoolKeyClosed) || ErrorKind(err) == ErrKindPoolTimeout {
-			return nil, none, err
-		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, none, ctxErr
 		}
-		p.warn("[gateway] %s: build instance for work_dir %q failed (%v) → fallback to shared conn", p.name, wd, err)
-		return p.sharedSlot(ctx), none, nil
+		return nil, none, err
 	}
 	return s, func() { p.releaseInstance(k, s) }, nil
 }
@@ -1027,24 +1032,23 @@ func callSlotKey(callID string) string { return "call\x00" + callID }
 
 // callSlotFor 为一次调用构建**独占**实例（L6.3 pool_key=call）：建连（spawn + 握手）后入表，
 // 返回的 release 在调用结束时关闭并移出（每调用一条，结束后不残留）。
-func (p *proxyProvider) callSlotFor(ctx context.Context, callID string) (*connSlot, func()) {
+// 建连/握手失败或 provider 已关闭 → **返回错误**（不回落共享连接）。
+func (p *proxyProvider) callSlotFor(ctx context.Context, callID string) (*connSlot, func(), error) {
 	key := callSlotKey(callID)
-	never := func() {}
 	p.mu.Lock()
 	if s := p.callSlots[key]; s != nil { // 同 call_id 重复进入（理论不该发生）→ 复用并按占用计数
 		s.inFlight.Add(1)
 		p.mu.Unlock()
-		return s, s.releaseFn()
+		return s, s.releaseFn(), nil
 	}
 	if p.closed() || p.closing.Load() {
 		p.mu.Unlock()
-		return p.shared.Load(), never
+		return nil, func() {}, errProviderClosed
 	}
 	p.mu.Unlock()
 
 	wd := strings.TrimSpace(WorkDirFromContext(ctx))
-	inst := strings.TrimSpace(InstanceFromContext(ctx))
-	slot, err := buildSlot(p.entry, p.sandboxOn, wd, inst, p.logf, p.clientHooks)
+	slot, err := buildSlot(p.entry, p.sandboxOn, wd, p.logf, p.clientHooks)
 	if err == nil {
 		err = slot.connect(ctx, p.endpoint)
 	}
@@ -1052,8 +1056,7 @@ func (p *proxyProvider) callSlotFor(ctx context.Context, callID string) (*connSl
 		if slot != nil {
 			_ = slot.Close()
 		}
-		p.warn("[gateway] %s: build per-call conn for %s failed (%v) → fallback to shared conn", p.name, callID, err)
-		return p.shared.Load(), never
+		return nil, func() {}, fmt.Errorf("provider %s: build per-call conn for %s: %w", p.name, callID, err)
 	}
 	slot.key = key
 	slot.gen = p.genSeq.Add(1)
@@ -1061,7 +1064,7 @@ func (p *proxyProvider) callSlotFor(ctx context.Context, callID string) (*connSl
 	if p.closing.Load() {
 		p.mu.Unlock()
 		_ = slot.Close()
-		return p.shared.Load(), never
+		return nil, func() {}, errProviderClosed
 	}
 	slot.inFlight.Add(1)
 	p.callSlots[key] = slot
@@ -1070,7 +1073,7 @@ func (p *proxyProvider) callSlotFor(ctx context.Context, callID string) (*connSl
 		slot.inFlight.Add(-1)
 		p.destroyCallSlot(key, slot)
 	}
-	return slot, release
+	return slot, release, nil
 }
 
 // releaseFn 返回释放占用的闭包（仅 per-call 独占实例用：无交接、不重复 spawn）。
@@ -1201,14 +1204,23 @@ func (p *proxyProvider) entryID() string {
 	return p.entry.ID
 }
 
+// Call 保持既有 Provider 签名（宿主/测试兼容）：内部走 CallWithID，忽略实际 call_id。
 func (p *proxyProvider) Call(ctx context.Context, tool string, args map[string]any) (*mcp.CallToolResult, error) {
+	res, _, err := p.CallWithID(ctx, tool, args, nil)
+	return res, err
+}
+
+// CallWithID 执行工具调用并返回本次**实际登记**的 call_id（冲突时带 `#n`）。
+// onRegistered 非 nil 时在实际 id 登记完成后、发起下游调用之前同步回调 —— 执行池据此在
+// 调用仍在飞时即可按实际 id 取消/路由 progress。
+func (p *proxyProvider) CallWithID(ctx context.Context, tool string, args map[string]any, onRegistered func(callID string)) (*mcp.CallToolResult, string, error) {
 	// 并发上限：isolate=false（共享单槽）/ pool_key=call 保留 **server 级**信号量（行为与改前一致）；
 	// isolate=true 改由**动态池按键**承担（每键 maxConcurrent 实例 + 该键等待队列）——不再叠
 	// server 级信号量，否则不同 workdir 会在这一个信号量上互相排队（违反「不同项目互不排队」）。
 	if !p.isolate || p.poolMode == PoolKeyCall {
 		releaseSem, err := p.acquireConcurrency(ctx)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		defer releaseSem()
 	}
@@ -1218,11 +1230,11 @@ func (p *proxyProvider) Call(ctx context.Context, tool string, args map[string]a
 	// mcp-server（spawned/proxied）同为 builtin，同样注入。
 	slot, release, err := p.slotFor(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer release()
 	if slot.conn == nil {
-		return nil, fmt.Errorf("no transport connection")
+		return nil, "", fmt.Errorf("no transport connection")
 	}
 	slot.touch()
 	var meta mcp.Meta
@@ -1245,6 +1257,9 @@ func (p *proxyProvider) Call(ctx context.Context, tool string, args map[string]a
 	// L8：登记调用级 in-flight（progressToken = call_id）→ 进度通知可精确路由、取消可精确定位。
 	// 登记内容含**实例**（slot/slotID）——`call_id → inflight{实例, 调用}` 是 progress 归位的依据。
 	infl, callCtx := p.registerCall(ctx, tool, slot)
+	if onRegistered != nil {
+		onRegistered(infl.callID)
+	}
 	defer p.unregisterCall(infl)
 
 	res, err := slot.conn.Call(callCtx, tool, args, meta, infl.callID)
@@ -1264,9 +1279,9 @@ func (p *proxyProvider) Call(ctx context.Context, tool string, args map[string]a
 	killed := infl.err
 	infl.mu.Unlock()
 	if killed != nil {
-		return nil, killed
+		return nil, infl.callID, killed
 	}
-	return res, err
+	return res, infl.callID, err
 }
 
 // sandboxMeta 组装 `_meta.chonkpilot.sandbox`（C3，2026-11-03）：
@@ -1419,6 +1434,26 @@ func (p *proxyProvider) forgetCall(c *inflightCall) {
 	p.callMu.Unlock()
 }
 
+// resolveCallLocked 在注册表内定位在飞调用：**全名精确优先**，未命中再按基名（去掉 `#n`）
+// 匹配（同基名多个并发调用时按 (startedAt, callID) 取最早者）。须在 p.callMu 内调用。
+func (p *proxyProvider) resolveCallLocked(id string) *inflightCall {
+	if c := p.calls[id]; c != nil {
+		return c
+	}
+	base := baseCallID(id)
+	var best *inflightCall
+	for _, c := range p.calls {
+		if baseCallID(c.callID) != base {
+			continue
+		}
+		if best == nil || c.startedAt.Before(best.startedAt) ||
+			(c.startedAt.Equal(best.startedAt) && c.callID < best.callID) {
+			best = c
+		}
+	}
+	return best
+}
+
 // CancelCall 按**调用**执行取消阶梯（L7；`onTaskCancel` 在调用方实现 CallCanceller 时走此路径）：
 //
 //	L0 该槽立刻标记「取消中 / 不可复用」（并发调用不得复用）；取消该调用 ctx → 官方 SDK 的
@@ -1440,11 +1475,14 @@ func (p *proxyProvider) CancelCall(ctx context.Context, callID string, grace tim
 	}
 	rep := CancelReport{CallID: callID}
 	p.callMu.Lock()
-	c := p.calls[callID]
+	c := p.resolveCallLocked(callID)
 	p.callMu.Unlock()
 	if c == nil {
 		return rep, nil // 已结束 / 未登记：无动作（幂等）
 	}
+	// 全名优先：基名引用（tool_call_id）在冲突时归一到实际登记 id（`base#n`），
+	// 后续阶梯 / cascade / 报告一律使用同一实际 id。
+	rep.CallID = c.callID
 	defer p.forgetCall(c)
 	// L0：标记槽不可复用 + 协议取消（ctx 取消 → SDK 发 notifications/cancelled）
 	c.mu.Lock()
@@ -1471,7 +1509,7 @@ func (p *proxyProvider) CancelCall(ctx context.Context, callID string, grace tim
 		rep.ConnClosed = true
 	}
 	// cascade-report：同槽其他在飞调用连带终止
-	rep.Cascaded = p.cascadeSlot(slot, callID)
+	rep.Cascaded = p.cascadeSlot(slot, c.callID)
 	// 收口：L2/L3 已关连接/杀进程 → 该槽不可再用，池槽移出（下次懒建）、共享槽异步重建
 	// （否则后续调用会复用已关闭的会话，且不能像旧 Terminate 那样同步重建阻塞取消路径）。
 	p.retireCancelledSlot(slot)
@@ -1529,6 +1567,7 @@ func (p *proxyProvider) retireCancelledSlot(slot *connSlot) {
 func (p *proxyProvider) rebuildShared() {
 	p.rebuildMu.Lock()
 	defer p.rebuildMu.Unlock()
+	// 二次复查（持锁后）：Close 可能已置 stopCh → 不再重建共享槽（Stop 后不 respawn 孤儿）。
 	if p.closed() {
 		return
 	}
@@ -1610,7 +1649,7 @@ func (p *proxyProvider) routeProgress(token string, params *mcp.ProgressNotifica
 		return
 	}
 	p.callMu.Lock()
-	c := p.calls[token]
+	c := p.resolveCallLocked(token)
 	p.callMu.Unlock()
 	if c == nil {
 		p.warn("[gateway] %s: progress token %q does not match any in-flight call → dropped", p.name, token)
@@ -1662,6 +1701,11 @@ func (p *proxyProvider) Invalidate(ctx context.Context) (bool, error) {
 	// 后写 shared 覆盖前者 → 前一子进程失去句柄成孤儿。持锁期间仍在 p.mu 内完成作废（closePooled）。
 	p.rebuildMu.Lock()
 	defer p.rebuildMu.Unlock()
+	// 二次复查（持 rebuildMu 后）：Close 可能在本方法等待锁期间关闭 stopCh → 不得再 spawn
+	// （否则 Stop 之后留下无人观测的孤儿进程）。
+	if p.closed() {
+		return false, fmt.Errorf("%s: provider closed", p.name)
+	}
 	p.closing.Store(true) // 作废/重建期间退出观测静默
 	p.closePooled()
 	_ = p.shared.Load().Close()
@@ -1743,6 +1787,10 @@ func (p *proxyProvider) Terminate(ctx context.Context, instanceID, workdir strin
 func (p *proxyProvider) Close() error {
 	p.closing.Store(true)
 	p.stopOnce.Do(func() { close(p.stopCh) })
+	// 持 rebuildMu：与并发的 Invalidate / rebuildShared 串行（它们会在重建前复查 closed）。
+	// 否则 Stop 关闭共享槽后，另一条取消路径仍可能在锁外建连并 storeShared → 孤儿进程。
+	p.rebuildMu.Lock()
+	defer p.rebuildMu.Unlock()
 	p.closePooled()
 	p.mu.Lock()
 	calls := p.callSlots

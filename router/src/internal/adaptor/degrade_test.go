@@ -10,9 +10,8 @@ import (
 // fullCaps 是全能力矩阵（什么都不降级）。
 func fullCaps() canon.Caps {
 	return canon.Caps{
-		Stream: true, Tools: true, ToolChoice: true, ParallelToolCalls: true,
-		Reasoning: true, ReasoningEffort: true, Images: true, TopP: true,
-		MaxTokensRequired: false, UsageInStream: true, SystemRole: true,
+		Stream: true, Tools: true, Reasoning: true, ReasoningEffort: true,
+		Images: true, TopP: true, UsageInStream: true,
 	}
 }
 

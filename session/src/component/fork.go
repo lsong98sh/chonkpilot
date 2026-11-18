@@ -11,6 +11,7 @@ package component
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/lsong98sh/chonkpilot-agent/session/store"
 )
@@ -268,24 +269,26 @@ func (c *Component) forkFull(newID string) (string, error) {
 
 // forkContext 空库 + 主 session 行 + 源主 session 的 snapshot（不拷消息）。
 func (c *Component) forkContext(srcDB store.DB, newID, srcMainID, title, kind string) (string, error) {
-	tdb, release, err := c.store.OpenDialog(newID)
-	if err != nil {
-		return "", err
-	}
-	defer release()
-
 	newMainID, err := c.store.NewID()
 	if err != nil {
 		return "", err
 	}
 	now := c.nowStr()
 
-	// 源快照（无 / 坏行 → 不复制，不阻断派生）。
+	// 源快照：读错误必须上抛（不得当成「无快照」）；只有 err==nil && !has 才是无快照。
+	// 快照读取先于建库：出错时不会留下半成品对话库（外层 ForkDialog 仍会兜底 DeleteDialog）。
 	var srcSnap store.Record
 	hasSnap, snapErr := srcDB.Table("snapshot").Get(srcMainID, &srcSnap)
 	if snapErr != nil {
-		hasSnap = false
+		return "", fmt.Errorf("读源快照: %w", snapErr)
 	}
+
+	tdb, release, err := c.store.OpenDialog(newID)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
 	if err := tdb.Update(func(tx store.Tx) error {
 		if err := tx.Insert("sessions", newMainID, store.Record{
 			"session_id": newMainID, "title": title, "kind": kind, "parent_id": "",

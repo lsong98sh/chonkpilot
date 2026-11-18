@@ -1,17 +1,20 @@
-// LR-5 白盒：fixture 规范与加载器（fixture.go + testdata/*.sse.json）——
+// LR-5 白盒：fixture 规范与加载器（fixture.go + ../testdata/*.sse.json）——
 // 素材加载、SSE 解码期望比对、错误体期望比对、tool_call 多段分片按 index 聚合、场景覆盖。
-package adaptor
+package testutil
 
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"testing"
+
+	"github.com/lsong98sh/chonkpilot-agent/router/internal/adaptor"
 )
 
-// loadTestFixtures 加载 testdata 下全部素材（不存在 → 直接失败）。
+// loadTestFixtures 加载 ../testdata 下全部素材（不存在 → 直接失败）。
 func loadTestFixtures(t *testing.T) []*Fixture {
 	t.Helper()
-	fixtures, err := LoadDir("testdata")
+	fixtures, err := LoadDir("../testdata")
 	if err != nil {
 		t.Fatalf("LoadDir: %v", err)
 	}
@@ -19,6 +22,53 @@ func loadTestFixtures(t *testing.T) []*Fixture {
 		t.Fatal("testdata 下无素材")
 	}
 	return fixtures
+}
+
+// decodeAll 用共享 SSE 解码器读空载荷序列（本地副本：不能引用 adaptor 的测试辅助函数）。
+func decodeAll(t *testing.T, r io.Reader) ([]string, error) {
+	t.Helper()
+	dec := adaptor.NewSSEDecoder(r)
+	var got []string
+	for {
+		p, err := dec.Next()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return got, nil
+			}
+			return got, err
+		}
+		got = append(got, string(p))
+	}
+}
+
+// chunkReader 严格按给定分片逐片返回（验证与上游 chunk 切分位置无关）。
+type chunkReader struct {
+	chunks []string
+	i      int
+}
+
+func (c *chunkReader) Read(p []byte) (int, error) {
+	for c.i < len(c.chunks) && len(c.chunks[c.i]) == 0 {
+		c.i++
+	}
+	if c.i >= len(c.chunks) {
+		return 0, io.EOF
+	}
+	n := copy(p, c.chunks[c.i])
+	c.chunks[c.i] = c.chunks[c.i][n:]
+	return n, nil
+}
+
+func eq(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("载荷条数=%d want %d\ngot=%q\nwant=%q", len(got), len(want), got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("载荷[%d]=%q want %q", i, got[i], want[i])
+		}
+	}
 }
 
 // TestFixturesLoadAll：全部素材可加载、name 唯一、kind 合法。
@@ -74,7 +124,7 @@ func TestFixturesSSEDecode(t *testing.T) {
 		got, err := decodeAll(t, &chunkReader{chunks: append([]string(nil), f.Chunks...)})
 		switch {
 		case f.Truncated:
-			if !errors.Is(err, ErrTruncated) {
+			if !errors.Is(err, adaptor.ErrTruncated) {
 				t.Fatalf("%s: err=%v want ErrTruncated", f.Name, err)
 			}
 		case err != nil:
@@ -90,7 +140,7 @@ func TestFixturesErrorMessages(t *testing.T) {
 		if f.EffectiveKind() != KindError {
 			continue
 		}
-		if got := ErrorMessage([]byte(f.Body)); got != f.ExpectError {
+		if got := adaptor.ErrorMessage([]byte(f.Body)); got != f.ExpectError {
 			t.Fatalf("%s: ErrorMessage=%q want %q", f.Name, got, f.ExpectError)
 		}
 	}
@@ -119,7 +169,7 @@ func TestFixtureToolCallsGroupByIndex(t *testing.T) {
 	got := map[int]*acc{}
 	var order []int
 	for _, p := range payloads {
-		if IsDone([]byte(p)) {
+		if adaptor.IsDone([]byte(p)) {
 			continue
 		}
 		var chunk struct {
@@ -175,7 +225,7 @@ func TestFixtureToolCallsGroupByIndex(t *testing.T) {
 
 // TestLoadDirMissingReturnsEmpty：目录不存在 → 空切片、无错误。
 func TestLoadDirMissingReturnsEmpty(t *testing.T) {
-	got, err := LoadDir("testdata/__nope__")
+	got, err := LoadDir("../testdata/__nope__")
 	if err != nil {
 		t.Fatalf("err=%v want nil", err)
 	}

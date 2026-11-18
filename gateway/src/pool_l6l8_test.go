@@ -27,10 +27,8 @@ func TestServerEntryPoolConfigParseAndDefaults(t *testing.T) {
 		"mcp.alias=pooled",
 		"pooled.runtime=node.exe",
 		"pooled.pool_key=call",
-		"pooled.pool_size=3",
 		"pooled.max_concurrent=9",
 		"pooled.grace_ms=500",
-		"pooled.kill_policy=cascade-report",
 		"",
 		"mcp.alias=plain",
 		"plain.url=http://127.0.0.1:1/mcp",
@@ -46,27 +44,20 @@ func TestServerEntryPoolConfigParseAndDefaults(t *testing.T) {
 	if got := e.PoolKeyMode(); got != PoolKeyCall {
 		t.Fatalf("PoolKeyMode = %q, want %q", got, PoolKeyCall)
 	}
-	if got := e.PoolSizeOrDefault(); got != 3 {
-		t.Fatalf("PoolSizeOrDefault = %d, want 3", got)
-	}
 	if got := e.MaxConcurrentOrDefault(); got != 9 {
 		t.Fatalf("MaxConcurrentOrDefault = %d, want 9", got)
 	}
 	if got := e.GraceOrDefault(); got != 500*time.Millisecond {
 		t.Fatalf("GraceOrDefault = %v, want 500ms", got)
 	}
-	if got := e.KillPolicyName(); got != KillPolicyCascadeReport {
-		t.Fatalf("KillPolicyName = %q, want %q", got, KillPolicyCascadeReport)
-	}
 
-	// 缺省：shared / 1 / 5 / 2000ms / cascade-report
+	// 缺省：shared / 5 / 2000ms
 	d := entries[1]
 	if got := d.PoolKeyMode(); got != PoolKeyShared {
 		t.Fatalf("缺省 PoolKeyMode = %q, want %q", got, PoolKeyShared)
 	}
-	if d.PoolSizeOrDefault() != defaultPoolSize || d.MaxConcurrentOrDefault() != defaultMaxConcurrent {
-		t.Fatalf("缺省 pool_size/max_concurrent = %d/%d, want %d/%d",
-			d.PoolSizeOrDefault(), d.MaxConcurrentOrDefault(), defaultPoolSize, defaultMaxConcurrent)
+	if d.MaxConcurrentOrDefault() != defaultMaxConcurrent {
+		t.Fatalf("缺省 max_concurrent = %d, want %d", d.MaxConcurrentOrDefault(), defaultMaxConcurrent)
 	}
 	if got := d.GraceOrDefault(); got != defaultGraceMs*time.Millisecond {
 		t.Fatalf("缺省 GraceOrDefault = %v, want %dms", got, defaultGraceMs)
@@ -641,5 +632,125 @@ func TestCallResultMapStructuredContentPassthrough(t *testing.T) {
 	// 下游未提供时不伪造
 	if _, exists := callResultMap(&mcp.CallToolResult{})["structuredContent"]; exists {
 		t.Fatalf("无 structuredContent 时不应凭空生成")
+	}
+}
+
+// ─── P0：call_id 冲突 → 实际登记 id（#n）可查且基名/全名定位正确 ───
+
+func TestCallIDConflictReturnsActualAndCancelResolves(t *testing.T) {
+	conn := newFakeNotifyConn()
+	p := newFakeConnProvider(conn, NotifyHandlers{}, t.Logf)
+	type callOut struct {
+		id  string
+		err error
+	}
+	outs := make(chan callOut, 2)
+	start := func() {
+		go func() {
+			_, id, err := p.CallWithID(withCallID(context.Background(), "dup"), "pid", map[string]any{}, nil)
+			outs <- callOut{id: id, err: err}
+		}()
+	}
+	start()
+	waitStarted(t, conn, "pid") // 第一个已完成登记
+	start()
+	waitStarted(t, conn, "pid")
+
+	// 两个调用均登记：基名 + `#2`。
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p.callMu.Lock()
+		n := len(p.calls)
+		keys := make([]string, 0, n)
+		for k := range p.calls {
+			keys = append(keys, k)
+		}
+		p.callMu.Unlock()
+		if n == 2 {
+			seen := map[string]bool{keys[0]: true, keys[1]: true}
+			if !seen["dup"] || !seen["dup#2"] {
+				t.Fatalf("冲突登记键 = %v，want dup 与 dup#2", keys)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("5s 内未登记两个调用（n=%d, keys=%v）", n, keys)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 全名优先：CancelCall("dup#2") 只作用于 #2，报告携带实际 id。
+	rep, err := p.CancelCall(context.Background(), "dup#2", 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("CancelCall(dup#2): %v", err)
+	}
+	if rep.CallID != "dup#2" {
+		t.Fatalf("CancelCall 报告 call_id = %q，want dup#2", rep.CallID)
+	}
+	select {
+	case o := <-outs:
+		if o.id != "dup#2" {
+			t.Fatalf("被取消调用返回 id = %q，want dup#2", o.id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("取消 #2 后调用未返回")
+	}
+
+	// 基名兜底：仅剩 "dup" 时 CancelCall("dup") 仍可定位（全名未命中 → 基名）。
+	rep2, err := p.CancelCall(context.Background(), "dup", 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("CancelCall(dup): %v", err)
+	}
+	if rep2.CallID != "dup" {
+		t.Fatalf("CancelCall 基名解析 call_id = %q，want dup", rep2.CallID)
+	}
+	select {
+	case o := <-outs:
+		if o.id != "dup" {
+			t.Fatalf("剩余调用返回 id = %q，want dup", o.id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("取消 dup 后调用未返回")
+	}
+}
+
+// ─── P0：注册工具结果转换保留 structuredContent / base64 只解码一次 / 未知类型报错 ───
+
+func TestToolResultFromReplyPreservesShape(t *testing.T) {
+	raw := []byte(`{"content":[{"type":"text","text":"hi"},{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}],"structuredContent":{"k":"v"}}`)
+	res, err := toolResultFromReply(raw)
+	if err != nil {
+		t.Fatalf("toolResultFromReply: %v", err)
+	}
+	if len(res.Content) != 2 {
+		t.Fatalf("content 数 = %d，want 2", len(res.Content))
+	}
+	img, ok := res.Content[1].(*mcp.ImageContent)
+	if !ok {
+		t.Fatalf("content[1] 类型 = %T，want *mcp.ImageContent", res.Content[1])
+	}
+	// JSON 的 base64 只解码一次：aGVsbG8= → hello
+	if string(img.Data) != "hello" {
+		t.Fatalf("image data = %q，want hello（应只解码一次）", img.Data)
+	}
+	sc, _ := res.StructuredContent.(map[string]any)
+	if sc == nil || sc["k"] != "v" {
+		t.Fatalf("structuredContent 丢失：%v", res.StructuredContent)
+	}
+	if _, err := toolResultFromReply([]byte(`{"content":[{"type":"video"}]}`)); err == nil {
+		t.Fatalf("未知 content 类型应显式报错")
+	}
+}
+
+// ─── P0：servers.list 数字/未知字段错误可见（带行号） ───
+
+func TestParseServersListRejectsBadNumberAndUnknownField(t *testing.T) {
+	_, err := ParseServersList([]byte("mcp.alias=a\na.timeout=abc\n"))
+	if err == nil || !strings.Contains(err.Error(), "line 2") {
+		t.Fatalf("非法数字应带行号报错，got %v", err)
+	}
+	_, err = ParseServersList([]byte("mcp.alias=a\na.no_such_field=1\n"))
+	if err == nil || !strings.Contains(err.Error(), "line 2") || !strings.Contains(err.Error(), "未知字段") {
+		t.Fatalf("未知字段应带行号报错，got %v", err)
 	}
 }

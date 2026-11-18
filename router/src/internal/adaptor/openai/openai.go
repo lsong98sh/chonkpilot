@@ -5,7 +5,7 @@
 //   - 请求：`messages[].role/content`（文本 → string；含图片 → `[{type:text},{type:image_url}]`）、
 //     `tools[].function.parameters`、`tool_choice=auto`、`stream:true`、`stream_options.include_usage`、
 //     `temperature` / `top_p`、上限字段 `max_tokens` 或 `max_completion_tokens`（按模型择一，可配）；
-//   - 响应：SSE `data:` 载荷（`choices[].delta`）→ canonical 七类事件；`usage` 在末片；
+//   - 响应：SSE `data:` 载荷（`choices[].delta`）→ canonical 流式事件；`usage` 在末片；
 //   - 非 2xx：状态码 + 体（含**非 JSON** 体）→ 分类错误（`adaptor.StatusError`）。
 //
 // 已知差异坑的处置（OpenAI 兼容端点的现实差异）：
@@ -13,20 +13,22 @@
 //	坑                                    处置
 //	reasoning_content（非标准扩展）         尽力解析：`reasoning_content` / `reasoning` / `thinking` 三种别名依次尝试
 //	                                        → reasoning_delta（都空 → 空，不当正文）
-//	max_tokens vs max_completion_tokens    按模型名择一（o1/o3/o4/gpt-5* → max_completion_tokens），
-//	                                       也可用 `Options.MaxTokensParam` 显式指定（见 maxTokensParam）
+//	max_tokens vs max_completion_tokens    按模型名择一（o1/o3/o4/gpt-5* → max_completion_tokens；前缀表
+//	                                        唯一处 = completionTokenModelPrefixes）
 //	无 `[DONE]` 的流                        `finish_reason` 出现过 → 以 **EOF** 收尾、终态照投；`[DONE]` 与
 //	                                        `finish_reason` **都未见** → 判为断链（`network`，可重试）
 //	错误体非 JSON（网关 HTML 兜底页）        `ErrorMessage` 原样取值 → 仍走完整 Kind/Retry-After 分类
 //	usage 在末片                            `stream_options.include_usage=true`；末片 usage 记为终态前唯一 usage 事件
 //	忽略 `stream=true` 回单发 JSON           `adaptor.Exchange` 按 Content-Type 判定：整体单发解析（`choices[].message`）
-//	data 行里的非 JSON 噪声                  跳过该载荷（不断流），与 llm 侧既有口径一致
+//	data 行里的噪声                        首字符非 `{`/`[` → 心跳 / 文本提示，跳过；首字符是 JSON 起始符却
+//	                                        解析失败（截断 / 非法）→ protocol 报错（不静默成功）
 //	上游把错误放进流内 `{"error":…}`        按 `error.type` 分类（`adaptor.ErrorTypeKind`）→ 返回错误（Router 投 error 事件）
 package openai
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -38,9 +40,6 @@ import (
 type Options struct {
 	// HTTPClient 出网客户端（nil = 自建默认客户端；连接池寿命由调用方决定）。
 	HTTPClient *http.Client
-	// MaxTokensParam 指定输出上限的字段名："" 或 "auto" → 按模型名择一；
-	// 也可显式 "max_tokens" / "max_completion_tokens"（见 maxTokensParam）。
-	MaxTokensParam string
 }
 
 // Adapter 是 OpenAI 兼容（chat completions）适配器。
@@ -54,27 +53,13 @@ func New(opts Options) *Adapter { return &Adapter{opts: opts} }
 // Protocol 返回归一协议名。
 func (a *Adapter) Protocol() string { return canon.ProtocolOpenAI }
 
-// Caps 返回 OpenAI 兼容协议的能力矩阵（LR-7 声明式降级据此进行）。
+// Caps 返回 OpenAI 兼容协议的能力矩阵（取自 `canon.CapsFor` 的唯一表；LR-7 声明式降级据此进行）。
 //
 // 说明：`ReasoningEffort` 声明为 true（下发 `reasoning_effort`）—— 与 llm 侧既有行为一致
 // （usr 配了 thinking/reasoningEffort 才下发）；严格 OpenAI 端点仅在 o 系模型接受该字段，
 // 是否配置由调用方（llm / usr 配置）决定，本适配器不擅自吞掉。读侧的 `reasoning_content`
 // 属非标准扩展，尽力解析、缺失不报错。
-func (a *Adapter) Caps() canon.Caps {
-	return canon.Caps{
-		Stream:            true,
-		Tools:             true,
-		ToolChoice:        true,
-		ParallelToolCalls: true,
-		Reasoning:         true,
-		ReasoningEffort:   true,
-		Images:            true,
-		TopP:              true,
-		MaxTokensRequired: false,
-		UsageInStream:     true,
-		SystemRole:        true,
-	}
-}
+func (a *Adapter) Caps() canon.Caps { return canon.CapsFor(canon.ProtocolOpenAI) }
 
 // Stream 组装请求 → 发送 → 解析流 → 按序写 canonical 事件（细节见包注释）。
 // 失败返回分类错误（Router 据此投唯一一条 error 事件）；成功路径投且只投一条 done。
@@ -83,28 +68,37 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 	if err := adaptor.Degrade(caps, &req); err != nil {
 		return err
 	}
-	body, berr := buildRequest(spec, req, caps, a.opts.MaxTokensParam)
+	body, berr := buildRequest(spec, req, caps)
 	if berr != nil {
 		return berr
 	}
 
 	model := body.Model
-	payload := adaptor.MergeExtraParams(body, spec.ExtraParams)
+	payload, perr := adaptor.MergeExtraParams(body, spec.ExtraParams)
+	if perr != nil {
+		return perr
+	}
 	headers := adaptor.MergeHeaders(authHeaders(spec.APIKey), spec.ExtraHeaders)
 	ex := adaptor.NewExchange(a.opts.HTTPClient, req.Options.ResponseTimeout, req.Options.StreamTimeout)
 	acc := adaptor.NewToolCallAccumulator()
 	var sawDone bool
 	var finish string
 	var usage *canon.Usage
+	recognized, ignored := 0, 0
 
 	err := ex.PostJSON(ctx, endpoint(spec.BaseURL), headers, payload, func(payload []byte) error {
 		if adaptor.IsDone(payload) {
 			sawDone = true
 			return adaptor.ErrStreamDone // `[DONE]`：终止标记 → 立即收尾（不等上游关连接）；终态事件在本方法末尾统一投一次
 		}
+		if !adaptor.PayloadStartsJSON(payload) {
+			ignored++ // 心跳 / 纯文本提示等噪声载荷（兼容端点偶发）：跳过，不断流
+			return nil
+		}
 		var chunk chatChunk
-		if json.Unmarshal(payload, &chunk) != nil {
-			return nil // 非 JSON 噪声载荷（兼容端点心跳 / 文本提示）：跳过，不断流
+		if err := json.Unmarshal(payload, &chunk); err != nil {
+			// 首字符已是 JSON 起始符却解析失败 = 截断 / 非法载荷 → protocol（不得静默当成功）。
+			return adaptor.MalformedPayloadError("openai chat", payload, err)
 		}
 		if chunk.Error != nil {
 			return canon.NewError(adaptor.ErrorTypeKind(chunk.Error.Type), "上游流内错误: "+chunk.Error.Message)
@@ -114,6 +108,11 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 		}
 		if u := chunk.Usage.canon(); u != nil {
 			usage = u // 末片 usage（stream_options.include_usage）
+		}
+		if len(chunk.Choices) > 0 || chunk.Usage != nil {
+			recognized++
+		} else {
+			ignored++ // 合法 JSON 但不承载任何 chat 语义（如纯心跳 JSON）
 		}
 		for i := range chunk.Choices {
 			c := chunk.Choices[i]
@@ -149,6 +148,11 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 	// 截断（EOF 落在事件边界上，SSE 层无法察觉）→ network（可重试），由 llm 侧走断链续写。
 	if !sawDone && finish == "" {
 		return canon.NewError(canon.ErrorNetwork, "流在 [DONE]/finish_reason 前结束（断链）").WithPhase(canon.PhaseStream)
+	}
+	// 终态前回看：整条流没有任何可识别的 chat 事件/内容 → protocol（未知 / 噪声载荷不得静默成功）。
+	if recognized == 0 {
+		return canon.NewError(canon.ErrorProtocol,
+			fmt.Sprintf("openai 流内未识别到任何有效事件或内容（忽略 %d 个载荷）", ignored))
 	}
 
 	// 终态（只投一次）：拼装完成的 tool_call → usage（末片）→ done。

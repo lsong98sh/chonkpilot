@@ -1,4 +1,7 @@
-// zones.go —— 三段上下文边界与预存 token 对齐（纯函数；压缩侧与组装侧共用的唯一实现）。
+// zones.go —— 三段上下文边界与预存 token 对齐（纯函数）。
+//
+// **非生产路径**：`Composer.Build` 已不再调度旧三段投影（批次 3），本文件仅供
+// `Project` 诊断 / 测试直调；生产投影见 `project.go` 的 `ProjectSimplified` / `ModeFull`。
 //
 // 2026-10-24（Persist Provider 改造）：自 `chonkpilot-data` 内化到本组件，算法逐字不变。
 package session

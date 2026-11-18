@@ -138,7 +138,7 @@ func TestEngineAutoContinueOnLength(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.Finish != "stop" || res.FinalText != "part1done" || rt.State().Status != TurnStatusCompleted {
+	if res.Finish != "stop" || res.FinalText != "part1done" || rt.State().Status != TurnStatusComplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 
@@ -170,7 +170,7 @@ func TestEngineAutoContinueOnLength(t *testing.T) {
 }
 
 // TestEngineAutoContinueOnce：连续两次 `length` + AutoContinueMax=1 → 第二次中断后不再续写，
-// 按 length 语义 completed；StepRequest 恰为 2 次。
+// 按 length 语义 incomplete（与宿主 DecisionTerminal 同词表）；StepRequest 恰为 2 次。
 func TestEngineAutoContinueOnce(t *testing.T) {
 	llm := &fakeLLM{scripts: [][]StepEvent{
 		{{Type: StepEventDelta, Text: "p1"}, done("length")},
@@ -187,7 +187,7 @@ func TestEngineAutoContinueOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.Finish != "length" || res.FinalText != "p1p2" || rt.State().Status != TurnStatusCompleted {
+	if res.Finish != "length" || res.FinalText != "p1p2" || rt.State().Status != TurnStatusIncomplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 	if len(llm.reqs) != 2 {
@@ -217,7 +217,7 @@ func TestEngineAutoContinueCancelledByInsert(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.FinalText != "part1插话回答done" || rt.State().Status != TurnStatusCompleted {
+	if res.FinalText != "part1插话回答done" || rt.State().Status != TurnStatusComplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 	if len(llm.reqs) != 3 {
@@ -243,7 +243,7 @@ func TestEngineAutoContinueCancelledByInsert(t *testing.T) {
 }
 
 // TestEngineAutoContinueDisabled：AutoContinue=false（零值）+ length → 行为同现状
-// （无 session_interrupted / 无续写消息，length 语义 completed）。
+// （无 session_interrupted / 无续写消息，length 语义 incomplete）。
 func TestEngineAutoContinueDisabled(t *testing.T) {
 	llm := &fakeLLM{scripts: [][]StepEvent{
 		{{Type: StepEventDelta, Text: "p1"}, done("length")},
@@ -257,7 +257,7 @@ func TestEngineAutoContinueDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.Finish != "length" || res.FinalText != "p1" || rt.State().Status != TurnStatusCompleted {
+	if res.Finish != "length" || res.FinalText != "p1" || rt.State().Status != TurnStatusIncomplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 	if len(llm.reqs) != 1 || len(store.messages) != 1 {
@@ -279,7 +279,7 @@ func TestEngineAutoContinueEventDriven(t *testing.T) {
 	inbox := &fakeInbox{waiting: make(chan struct{}, 1)}
 	store := &fakeTurnStore{}
 	rt := newEngine(t, llm, &fakeTools{}, &fakeSink{}, store, RuntimeConfig{
-		AutoContinue: true, AutoContinueDelay: 10 * time.Millisecond, PollInterval: 50 * time.Millisecond,
+		AutoContinue: true, AutoContinueDelay: 10 * time.Millisecond,
 	})
 	rt.deps.Inbox = inbox
 	rt.deps.Clock = newContinueClock() // 宽限期永不到点：只能靠 Push 唤醒
@@ -306,7 +306,7 @@ func TestEngineAutoContinueEventDriven(t *testing.T) {
 		if out.err != nil {
 			t.Fatalf("RunTurn: %v", out.err)
 		}
-		if out.res.FinalText != "part1插话回答done" || rt.State().Status != TurnStatusCompleted {
+		if out.res.FinalText != "part1插话回答done" || rt.State().Status != TurnStatusComplete {
 			t.Fatalf("res=%+v state=%+v", out.res, rt.State())
 		}
 	case <-time.After(2 * time.Second):
@@ -321,17 +321,16 @@ func TestEngineAutoContinueEventDriven(t *testing.T) {
 }
 
 // TestEngineAutoContinueSingleGraceTimer：无输入时宽限期到点只靠一个 timer（AutoContinueDelay），
-// 不再创建任何 PollInterval 间隔定时器。
+// 不创建任何轮询间隔定时器。
 func TestEngineAutoContinueSingleGraceTimer(t *testing.T) {
 	const delay = 10 * time.Millisecond
-	const poll = 50 * time.Millisecond
 	llm := &fakeLLM{scripts: [][]StepEvent{
 		{{Type: StepEventDelta, Text: "part1"}, done("length")},
 		{{Type: StepEventDelta, Text: "done"}, done("stop")},
 	}}
 	store := &fakeTurnStore{}
 	rt := newEngine(t, llm, &fakeTools{}, &fakeSink{}, store, RuntimeConfig{
-		AutoContinue: true, AutoContinueDelay: delay, PollInterval: poll,
+		AutoContinue: true, AutoContinueDelay: delay,
 	})
 	rt.deps.Inbox = &fakeInbox{}
 	clock := newRecordingClock(delay)
@@ -341,7 +340,7 @@ func TestEngineAutoContinueSingleGraceTimer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
-	if res.FinalText != "part1done" || rt.State().Status != TurnStatusCompleted {
+	if res.FinalText != "part1done" || rt.State().Status != TurnStatusComplete {
 		t.Fatalf("res=%+v state=%+v", res, rt.State())
 	}
 	got := clock.durations()
@@ -371,7 +370,7 @@ func TestEngineInterruptedWithPartialText(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunTurn: %v", err)
 		}
-		if res.Finish != "stop" || res.FinalText != "part1done" || rt.State().Status != TurnStatusCompleted {
+		if res.Finish != "stop" || res.FinalText != "part1done" || rt.State().Status != TurnStatusComplete {
 			t.Fatalf("res=%+v state=%+v", res, rt.State())
 		}
 		if len(llm.reqs) != 2 {
@@ -399,7 +398,7 @@ func TestEngineInterruptedWithPartialText(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "stream broken") {
 			t.Fatalf("err=%v want 流错误透传", err)
 		}
-		if rt.State().Status != TurnStatusFailed {
+		if rt.State().Status != TurnStatusError {
 			t.Fatalf("state=%+v want failed", rt.State())
 		}
 		if len(llm.reqs) != 1 {

@@ -7,6 +7,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -324,6 +325,26 @@ func TestResponsesDoneCompatAndNoise(t *testing.T) {
 	}
 }
 
+// TestResponsesMalformedJSONIsProtocol：首字符是 JSON 起始符但解析失败 → protocol（不得静默跳过）；
+// 兼容实现的 `[DONE]` 也不能把非法载荷变成成功。
+func TestResponsesMalformedJSONIsProtocol(t *testing.T) {
+	var got recordedRequest
+	srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
+		playChunks(t, w,
+			"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"\n\n",
+			"data: [DONE]\n\n",
+		)
+	})
+	evs, err := runResponsesStream(t, NewResponsesAdapter(Options{}), baseResponsesSpec(srv), userReq("q"))
+	var ce *canon.Error
+	if !errors.As(err, &ce) || ce.Kind != canon.ErrorProtocol || ce.Retryable {
+		t.Fatalf("err=%v want *canon.Error{protocol, 不可重试}", err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("事件=%v want 空", eventTypes(evs))
+	}
+}
+
 // TestResponsesStopsAtCompletedWithoutEOF：`response.completed` 即终止 —— 上游**不关闭** keep-alive
 // 连接时也必须立即收尾（不等 EOF/`streamTimeout`），见 `adaptor.ErrStreamDone`。
 func TestResponsesStopsAtCompletedWithoutEOF(t *testing.T) {
@@ -516,7 +537,7 @@ func TestResponsesParallelFunctionCallItems(t *testing.T) {
 }
 
 // TestResponsesExtraParamsAndHeadersMerge：Responses 适配器同样合并附加参数 / 头信息
-// （用户头覆盖默认 Authorization；核心字段 input 不被覆盖）。
+// （用户头覆盖默认 Authorization；核心字段冲突见 TestResponsesExtraParamsCoreKeyRejected）。
 func TestResponsesExtraParamsAndHeadersMerge(t *testing.T) {
 	var got recordedRequest
 	srv := newEndpoint(t, &got, func(w http.ResponseWriter) {
@@ -526,7 +547,6 @@ func TestResponsesExtraParamsAndHeadersMerge(t *testing.T) {
 	spec := baseResponsesSpec(srv)
 	spec.ExtraParams = map[string]any{
 		"top_k": float64(3),
-		"input": "hijacked", // 核心字段 → 忽略
 	}
 	spec.ExtraHeaders = map[string]string{
 		"authorization": "Bearer r-custom",
@@ -537,9 +557,6 @@ func TestResponsesExtraParamsAndHeadersMerge(t *testing.T) {
 	}
 	if got.body["top_k"] != float64(3) {
 		t.Fatalf("附加参数 top_k 未合并：%v", got.body["top_k"])
-	}
-	if _, ok := got.body["input"].([]any); !ok {
-		t.Fatalf("核心字段 input 不应被覆盖：%T", got.body["input"])
 	}
 	if got.auth != "Bearer r-custom" {
 		t.Fatalf("用户 Authorization 头未生效：%q", got.auth)

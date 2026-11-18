@@ -13,7 +13,8 @@
 //   - `toolcall.go` = LR-6 按 `index` 的 tool_call 增量聚合器；
 //   - `usage.go` = LR-9 的 usage 归一唯一入口（`NormalizeUsage`：三协议 → canonical `Usage`）；
 //   - `degrade.go` = LR-7 声明式降级（硬不支持 → 明确报错；软不支持 → 显式省略）；
-//   - `fixture.go` + `testdata/*.sse.json` = 可复用的 SSE 分片测试素材格式与加载器（各协议白盒共用）；
+//   - `testutil/fixture.go` + `testdata/*.sse.json` = 可复用的 SSE 分片测试素材格式与加载器
+//     （仅测试用；各协议白盒共用）；
 //   - `openai/` = OpenAI 家族两协议（`openai.go` = chat completions；`responses.go` = Responses API）；
 //     `anthropic/` = `/v1/messages`；`echo/` = **内置兜底**（不发 HTTP，D-30）。
 //

@@ -133,8 +133,8 @@ type catalogAsset struct {
 const assetMaxBytes = 4 << 20
 
 // assetContentBytes 取资产内容字节（RB-4 ①，2026-09-22）：`path` 非空 → **实时读盘**（内容不驻留）；
-// 无 `path` → 返回注册载荷携带的 `content`（内嵌域 agent 等无运行时落点的资产，兼容兜底）。
-// 读盘失败 → (nil, nil)（有 path 即视为唯一来源，不回退陈旧副本）；超上限 → 报错（调用方转工具错误）。
+// 无 `path` → 返回注册载荷携带的 `content`（内嵌域 agent 等无运行时落点的资产）。
+// 读盘失败 → 返回错误（有 path 即视为唯一来源，不回退陈旧副本）；超上限 → 报错（调用方转工具错误）。
 // 返回**原始字节**：资源外部文件可为二进制（如 png），调用方按 mimetype 决定经 text 还是 blob 承载。
 //
 // 沙箱豁免（RB-4 ①）：`path` 来自**装配层注册的资产元信息**（非用户 DSL/工具入参），
@@ -146,14 +146,14 @@ func assetContentBytes(a *catalogAsset) ([]byte, error) {
 	if a.Path != "" {
 		fi, err := os.Stat(a.Path)
 		if err != nil {
-			return nil, nil
+			return nil, fmt.Errorf("asset stat failed: %w", err)
 		}
 		if fi.Size() > assetMaxBytes {
 			return nil, fmt.Errorf("asset content exceeds %d bytes: %s", assetMaxBytes, a.Path)
 		}
 		b, err := os.ReadFile(a.Path)
 		if err != nil {
-			return nil, nil
+			return nil, fmt.Errorf("asset read failed: %w", err)
 		}
 		return b, nil
 	}
@@ -204,23 +204,61 @@ func (r *registry) registerProvider(ps *providerState, proxyTools []*mcp.Tool, n
 func (r *registry) registerProviderScoped(ps *providerState, proxyTools []*mcp.Tool, nsPrefix string, scopeOf func(*mcp.Tool) string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.registerProviderScopedLocked(ps, proxyTools, nsPrefix, scopeOf, false)
+}
 
+// replaceProvider 是**原子替换**某 provider 路由（gateway/reload / 注册工具刷新用）：
+// 先在锁内构建并校验全部新路由（含与其他 provider 的冲突检查），**全部成功后才**删除旧路由
+// 并一次性写入新路由；任一工具冲突 → 返回错误且**旧路由原样保留**（不留下半套陈旧路由）。
+func (r *registry) replaceProvider(ps *providerState, proxyTools []*mcp.Tool, nsPrefix string, scopeOf func(*mcp.Tool) string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.registerProviderScopedLocked(ps, proxyTools, nsPrefix, scopeOf, true)
+}
+
+// registerProviderScopedLocked 构建并提交路由（须在 r.mu 内调用）。
+// ignoreOwned=true 时允许复用本 provider 当前占用的路由键（原子替换语义），
+// 其他 provider 的同名路由仍视为冲突。
+func (r *registry) registerProviderScopedLocked(ps *providerState, proxyTools []*mcp.Tool, nsPrefix string, scopeOf func(*mcp.Tool) string, replace bool) error {
 	var tools []*mcp.Tool
 	if proxyTools != nil {
 		tools = proxyTools
 	}
 
-	// 原子性（C-07）：任一步骤失败时回滚**本次已写**的路由与 ps.tools，避免部分路由残留
-	// （既有的 registerFailed 登记保持不变 → 连接失败仍可见状态，符合 :1750 设计）。
-	origTools := len(ps.tools)
-	written := make([]string, 0, len(tools))
-	rollback := func() {
-		for _, k := range written {
-			delete(r.routes, k)
-		}
-		ps.tools = ps.tools[:origTools]
+	routes, err := r.buildProviderRoutesLocked(ps, tools, nsPrefix, scopeOf, replace)
+	if err != nil {
+		return err
 	}
+	if replace {
+		// 原子替换：删除本 provider 旧路由（仅限仍指向本 provider 的键，避免误删并发注册者）。
+		for _, rt := range ps.tools {
+			key := routeKey(rt.Scope, rt.Name)
+			if cur, ok := r.routes[key]; ok && cur.Provider == ps.key {
+				delete(r.routes, key)
+			}
+		}
+	}
+	for _, rt := range routes {
+		r.routes[routeKey(rt.Scope, rt.Name)] = rt
+	}
+	if replace {
+		ps.tools = routes
+	} else {
+		ps.tools = append(ps.tools, routes...)
+	}
+	sort.Slice(ps.tools, func(i, j int) bool { return ps.tools[i].Name < ps.tools[j].Name })
+	if _, ok := r.providers[ps.key]; !ok {
+		r.order = append(r.order, ps.key)
+	}
+	r.providers[ps.key] = ps
+	return nil
+}
 
+// buildProviderRoutesLocked 构建某 provider 的全部路由（深拷贝工具 → 暴露名/alias/hot/展示名注入），
+// 并在写入前完成冲突校验（含同一批内的重复暴露名）。失败返回错误，调用方不提交任何变更。
+func (r *registry) buildProviderRoutesLocked(ps *providerState, tools []*mcp.Tool, nsPrefix string, scopeOf func(*mcp.Tool) string, ignoreOwned bool) ([]*toolRoute, error) {
+	out := make([]*toolRoute, 0, len(tools))
+	seen := make(map[string]struct{}, len(tools))
 	for _, t := range tools {
 		if t == nil {
 			continue
@@ -248,10 +286,14 @@ func (r *registry) registerProviderScoped(ps *providerState, proxyTools []*mcp.T
 		} else {
 			name = nsPrefix + orig
 		}
-		// 冲突按 (scope, 暴露名) 判定：global 与各 instance scoped 是独立名字空间
-		if existing, dup := r.routes[routeKey(sc, name)]; dup {
-			rollback()
-			return fmt.Errorf("tool 名冲突 %q（%s 与 %s，来源 %s/%s，scope=%q）：用 servers.list alias 改名或配对", name, existing.Provider, ps.key, existing.Provider, ps.key, sc)
+		// 冲突按 (scope, 暴露名) 判定：global 与各 instance scoped 是独立名字空间。
+		key := routeKey(sc, name)
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("tool 名重复 %q（来源 %s，scope=%q）：同一 provider 的 tools 列表内暴露名必须唯一", name, ps.key, sc)
+		}
+		seen[key] = struct{}{}
+		if existing, dup := r.routes[key]; dup && !(ignoreOwned && existing.Provider == ps.key) {
+			return nil, fmt.Errorf("tool 名冲突 %q（%s 与 %s，来源 %s/%s，scope=%q）：用 servers.list alias 改名或配对", name, existing.Provider, ps.key, existing.Provider, ps.key, sc)
 		}
 		t.Name = name
 		// hot 标记（21-llm-server）：HotTools 含 "*"=全部 hot / 含原名=单工具 hot；
@@ -268,17 +310,9 @@ func (r *registry) registerProviderScoped(ps *providerState, proxyTools []*mcp.T
 		// Hot 取 `_meta.hot` 真值（而非「Meta 非 nil」）：Meta 可能因其它扩展字段（category/async/
 		// display 等）非空但并非 hot，按真值判定避免把非 hot 工具误标（nil map 读取安全 → false）。
 		hot, _ := t.Meta["hot"].(bool)
-		route := &toolRoute{Name: name, Original: orig, Provider: ps.key, Tool: t, Hot: hot, Scope: sc}
-		r.routes[routeKey(sc, name)] = route
-		written = append(written, routeKey(sc, name))
-		ps.tools = append(ps.tools, route)
+		out = append(out, &toolRoute{Name: name, Original: orig, Provider: ps.key, Tool: t, Hot: hot, Scope: sc})
 	}
-	sort.Slice(ps.tools, func(i, j int) bool { return ps.tools[i].Name < ps.tools[j].Name })
-	if _, ok := r.providers[ps.key]; !ok {
-		r.order = append(r.order, ps.key)
-	}
-	r.providers[ps.key] = ps
-	return nil
+	return out, nil
 }
 
 // registerFailed 登记一个连接失败的提供方（仅状态可见，无工具注册）——
@@ -423,6 +457,16 @@ func (r *registry) provider(key string) (*providerState, bool) {
 	return ps, ok
 }
 
+// providerToolCount 返回某提供方当前已注册路由数（锁内快照；reload 统计用）。
+func (r *registry) providerToolCount(key string) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if ps, ok := r.providers[key]; ok {
+		return len(ps.tools)
+	}
+	return 0
+}
+
 // providerKeys 返回全部提供方 key 副本（重载/停用遍历用）。
 func (r *registry) providerKeys() []string {
 	r.mu.RLock()
@@ -441,6 +485,18 @@ func (r *registry) setStatus(key, status string) {
 	if ps, ok := r.providers[key]; ok {
 		ps.status = status
 	}
+}
+
+// statusOf 返回提供方状态的**锁内快照**（并发调用一律经此读取，避免与 setStatus/register 竞争）。
+// 第二个返回值 false = provider 不存在。
+func (r *registry) statusOf(key string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ps, ok := r.providers[key]
+	if !ok {
+		return "", false
+	}
+	return ps.status, true
 }
 
 // removeProvider 移除一个提供方及其全部工具路由（mcp/unregister 清理缓存用，

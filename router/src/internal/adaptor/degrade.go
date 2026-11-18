@@ -9,11 +9,12 @@
 //	Reasoning       Options.Reasoning 非空          软：Reasoning 清零（省略思考，回落上游默认）
 //	ReasoningEffort Options.Reasoning 非空          软：仅 Effort 清零（**保留 Reasoning**；仅 Anthropic 支持档位）
 //	TopP            Options.TopP 非空               软：清零
-//	MaxTokensRequired Options.MaxTokens 为空        caps 为 true → 各适配器补缺省（见 defaultMaxTokens）
 //	UsageInStream   —                               caps 为 false → 编码器不下发 stream_options
 //	Stream          —                               非流式协议（Caps.Stream=false）不适配本 Router 契约
 //	                                                （Router 只提供流式 Call）→ 由适配器自报，不在本表
-//	ToolChoice / ParallelToolCalls                  canonical `Request` 无对应字段（只表达必需项）→ 不参与降级
+//
+// 已删除的 Caps 字段（ToolChoice / ParallelToolCalls / MaxTokensRequired / SystemRole）在 canonical
+// `Request` 中无对应关系、无读取者；其协议差异由各适配器编码器处理（见 `canon.Caps` 注释）。
 //
 // 适配器在自己的 `Stream` 入口调用本函数；返回 nil 表示请求已按 caps 可发。
 package adaptor

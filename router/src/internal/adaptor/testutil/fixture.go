@@ -1,5 +1,8 @@
 // SSE fixture 规范与加载器（LR-5 前置物）—— LR-3 / LR-4 / LR-6 共用的**金样本素材**。
 //
+// 落位：`internal/adaptor/testutil` —— 仅供 `router/src` 内白盒测试加载；素材文件仍位于
+// `internal/adaptor/testdata/`。
+//
 // 素材格式（每条 = 一个 `*.sse.json` 文件，落 `testdata/`）：
 //
 //	{
@@ -18,7 +21,7 @@
 //
 // 说明：`payloads` 是 **SSE 层**的期望（与解析件一一对应）；到 canonical 事件的映射由各协议适配器
 // 在 LR-3 / LR-4 断言（本包不替适配器做协议语义）。
-package adaptor
+package testutil
 
 import (
 	"encoding/json"

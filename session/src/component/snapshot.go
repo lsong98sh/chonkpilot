@@ -105,3 +105,14 @@ func (c *Component) GetSnapshot(cmd GetSnapshotCmd) (Snapshot, error) {
 	}
 	return out, nil
 }
+
+// touchSession 事务内刷新 session.updated_at（行不存在 → 忽略）。
+func touchSession(tx store.Tx, sessionID, now string) error {
+	rec := store.Record{}
+	ok, err := tx.Get("sessions", sessionID, &rec)
+	if err != nil || !ok {
+		return err
+	}
+	rec["updated_at"] = now
+	return tx.Put("sessions", sessionID, rec)
+}

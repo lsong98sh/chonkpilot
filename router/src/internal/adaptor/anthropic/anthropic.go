@@ -7,7 +7,7 @@
 //   - 响应：SSE（`event:` 行由 `data:` 载荷内的 `type` 字段承载）—— `message_start` /
 //     `content_block_start` / `content_block_delta`（`text_delta` / `thinking_delta` /
 //     `input_json_delta`）/ `content_block_stop` / `message_delta`（`stop_reason` + usage）/
-//     `message_stop` / `ping` / `error` → canonical 七类事件。
+//     `message_stop` / `ping` / `error` → canonical 流式事件。
 //
 // 与 canonical 的**双向**映射及其差异（逐条处置）：
 //
@@ -32,6 +32,7 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -56,22 +57,9 @@ func New(opts Options) *Adapter { return &Adapter{opts: opts} }
 // Protocol 返回归一协议名。
 func (a *Adapter) Protocol() string { return canon.ProtocolAnthropic }
 
-// Caps 返回 Anthropic 协议的能力矩阵（LR-7 声明式降级据此进行）。
-func (a *Adapter) Caps() canon.Caps {
-	return canon.Caps{
-		Stream:            true,
-		Tools:             true,
-		ToolChoice:        true,
-		ParallelToolCalls: true,
-		Reasoning:         true,
-		ReasoningEffort:   true, // 档位 → thinking.budget_tokens（见 thinkingBudget）
-		Images:            true,
-		TopP:              true,
-		MaxTokensRequired: true, // max_tokens 必填 → 缺值补 defaultMaxTokens
-		UsageInStream:     true,
-		SystemRole:        true,
-	}
-}
+// Caps 返回 Anthropic 协议的能力矩阵（取自 `canon.CapsFor` 的唯一表；LR-7 声明式降级据此进行）。
+// `max_tokens` 必填等协议差异由请求编码器处理（缺值补 defaultMaxTokens），不在能力矩阵重复声明。
+func (a *Adapter) Caps() canon.Caps { return canon.CapsFor(canon.ProtocolAnthropic) }
 
 // Stream 组装请求 → 发送 → 解析流 → 按序写 canonical 事件（细节见包注释）。
 // 失败返回分类错误（Router 据此投唯一一条 error 事件）；成功路径投且只投一条 done。
@@ -86,7 +74,10 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 	}
 
 	model := body.Model
-	payload := adaptor.MergeExtraParams(body, spec.ExtraParams)
+	payload, perr := adaptor.MergeExtraParams(body, spec.ExtraParams)
+	if perr != nil {
+		return perr
+	}
 	headersOut := adaptor.MergeHeaders(headers(spec.APIKey), spec.ExtraHeaders)
 	ex := adaptor.NewExchange(a.opts.HTTPClient, req.Options.ResponseTimeout, req.Options.StreamTimeout)
 	acc := adaptor.NewToolCallAccumulator()
@@ -95,17 +86,24 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 	var signature strings.Builder // 思考块签名（signature_delta 增量拼接，D-31）
 	var promptTokens, completionTokens, cachedTokens int
 	var hasUsage bool
+	recognized, ignored := 0, 0
 
 	err := ex.PostJSON(ctx, endpoint(spec.BaseURL), headersOut, payload, func(payload []byte) error {
+		if !adaptor.PayloadStartsJSON(payload) {
+			ignored++ // 心跳 / 纯文本提示等噪声载荷：跳过，不断流
+			return nil
+		}
 		var ev streamEvent
-		if json.Unmarshal(payload, &ev) != nil {
-			return nil // 非 JSON 噪声载荷：跳过，不断流
+		if err := json.Unmarshal(payload, &ev); err != nil {
+			// 首字符已是 JSON 起始符却解析失败 = 截断 / 非法载荷 → protocol（不得静默当成功）。
+			return adaptor.MalformedPayloadError("anthropic", payload, err)
 		}
 		if ev.Model != "" {
 			model = ev.Model
 		}
 		switch ev.Type {
 		case eventMessageStart:
+			recognized++
 			if ev.Message != nil {
 				if ev.Message.Model != "" {
 					model = ev.Message.Model
@@ -117,6 +115,7 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 				}
 			}
 		case eventContentBlockStart:
+			recognized++
 			// tool_use 块起始：id / name 只在此出现 → 先按 content block index 落位
 			// （后续 input_json_delta 只有参数片段，且共享同一 index）；
 			// thinking 块起始若已带签名 → 先落位（后续 signature_delta 继续追加）。
@@ -129,6 +128,7 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 				}
 			}
 		case eventContentBlockDelta:
+			recognized++
 			if ev.Delta == nil {
 				return nil
 			}
@@ -153,6 +153,7 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 				signature.WriteString(ev.Delta.Signature)
 			}
 		case eventMessageDelta:
+			recognized++
 			if ev.Delta != nil && ev.Delta.StopReason != "" {
 				stopReason = ev.Delta.StopReason
 			}
@@ -161,6 +162,7 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 				hasUsage = true
 			}
 		case eventMessageStop:
+			recognized++
 			stopped = true
 			return adaptor.ErrStreamDone // 终态事件 → 立即收尾（不等上游关连接）
 		case eventError:
@@ -169,7 +171,9 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 			}
 			return canon.NewError(adaptor.ErrorTypeKind(ev.Error.Type), "上游流内错误: "+ev.Error.Message)
 		case eventPing:
-			// 心跳：无载荷语义
+			recognized++ // 心跳：合法但无载荷语义
+		default:
+			ignored++ // 未知事件类型：计数（终态时若无任何可识别事件 → protocol）
 		}
 		return nil
 	})
@@ -180,6 +184,10 @@ func (a *Adapter) Stream(ctx context.Context, spec canon.Spec, req canon.Request
 	// 两者都没有 = 流被截断（EOF 落在事件边界上，SSE 层无法察觉）→ network（可重试）。
 	if !stopped && stopReason == "" {
 		return canon.NewError(canon.ErrorNetwork, "流在 message_stop 前结束（断链）").WithPhase(canon.PhaseStream)
+	}
+	if recognized == 0 {
+		return canon.NewError(canon.ErrorProtocol,
+			fmt.Sprintf("anthropic 流内未识别到任何有效事件或内容（忽略 %d 个载荷）", ignored))
 	}
 
 	// 终态（只投一次）：拼装完成的 tool_call → usage → done（含思考签名）。

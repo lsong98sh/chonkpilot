@@ -231,7 +231,10 @@ func (c *Component) GroupRoundTargetsSave(cmd GroupRoundTargetsSaveCmd) error {
 		return Err(CodeBackend, "打开目录库: %v", err)
 	}
 	defer release()
-	rec := store.Record{"session_id": cmd.SessionID, "round": cmd.Round, "agents": agents}
+	rec := store.Record{
+		"session_id": cmd.SessionID, "round": cmd.Round, "agents": agents,
+		"updated_at": c.nowStr(),
+	}
 	if err := cat.Table(groupRoundTargetsTable).Upsert(groupRoundTargetKey(cmd.SessionID, cmd.Round), rec); err != nil {
 		return Err(CodeBackend, "写投递对象: %v", err)
 	}

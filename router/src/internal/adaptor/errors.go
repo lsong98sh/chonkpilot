@@ -7,13 +7,15 @@
 //   - 本文件 = 「取值」（ErrorMessage）+ 「归类」（StatusError / TransportError / ErrorTypeKind）
 //   - 「Retry-After 解析」（ParseRetryAfter）；
 //   - Kind → Retryable 的唯一判定（`canon.RetryableFor`）与 Kind 常量归 `internal/canon`；
-//   - **退避值计算归根包 `router.RetryWait`，执行重试循环归 llm**（本文件只出判定与退避入参）。
+//   - **退避值计算归 `canon.DefaultPolicy`（唯一实现），执行重试循环归 router/llm**（本文件只出
+//     判定与退避入参）。
 package adaptor
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -45,6 +47,16 @@ func ErrorMessage(body []byte) string {
 		}
 	}
 	return s
+}
+
+// MalformedPayloadError 把「本应是 JSON 的 SSE data 载荷」解析失败归为 protocol 错误。
+//
+// hint 标识协议 / 事件类型（如 "openai chat" / "anthropic message_start"）；错误信息带载荷片段摘要，
+// 便于定位截断或非法 JSON。**调用方不得对这类失败静默跳过**（区别于心跳 / 纯文本噪声，
+// 见 PayloadStartsJSON）。
+func MalformedPayloadError(hint string, payload []byte, err error) *canon.Error {
+	return canon.NewError(canon.ErrorProtocol,
+		fmt.Sprintf("%s: SSE data 载荷 JSON 解析失败（片段 %q）: %v", hint, PayloadSnippet(payload), err))
 }
 
 // StatusError 把非 2xx 响应（状态码 + 头 + 原始体）归一为分类错误：

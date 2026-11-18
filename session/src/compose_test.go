@@ -34,8 +34,6 @@ type fakeTools struct{ tools []ToolSchema }
 
 func (f fakeTools) Tools(context.Context) []ToolSchema { return f.tools }
 
-func oneInt(v int) *int { return &v }
-
 // TestComposerBuildOrderAndZones：`[资产, 记忆, system, 历史轮…, 本轮…]`；
 // reasoning 规则生效；Zones / LastTurnID / Usage 口径与搬出前一致。
 func TestComposerBuildOrderAndZones(t *testing.T) {
@@ -60,7 +58,7 @@ func TestComposerBuildOrderAndZones(t *testing.T) {
 		Policy: fakePolicy{turns: 2, budget: 10000},
 		Tools:  fakeTools{tools: tools},
 	}
-	res := c.Build(context.Background(), Request{CurrentTurnID: "t-cur"})
+	res := c.Build(context.Background(), Request{CurrentTurnID: "t-cur", Mode: ModeFull})
 
 	want := []Message{
 		{Role: "system", Content: "【知识库资产】A"},
@@ -120,7 +118,7 @@ func TestComposerEmptyGuides(t *testing.T) {
 		Policy: fakePolicy{turns: 1, budget: 10000},
 		Tools:  fakeTools{},
 	}
-	res := c.Build(context.Background(), Request{CurrentTurnID: "t1"})
+	res := c.Build(context.Background(), Request{CurrentTurnID: "t1", Mode: ModeFull})
 	want := []Message{{Role: "user", Kind: "text", Content: "q1"}}
 	if !reflect.DeepEqual(res.Context.Messages, want) {
 		t.Fatalf("空指引不应插入: %+v", res.Context.Messages)
@@ -133,45 +131,5 @@ func TestComposerEmptyGuides(t *testing.T) {
 	}
 	if wantHist := EstimateTokensOfMessages(toDataMessages(want)); res.Usage.History != wantHist {
 		t.Fatalf("Usage.History = %d, want %d", res.Usage.History, wantHist)
-	}
-}
-
-// TestComposerForceFull：ForceFull（重试 / 恢复轮）→ 最后一段强制全量。
-func TestComposerForceFull(t *testing.T) {
-	hist := twoTurnHist()[1:] // T1 + T2（无前导 system）
-	c := &Composer{
-		History: fakeHistory{h: History{Messages: hist, TurnTokens: []TurnToken{
-			{TurnID: "t1", Full: oneInt(1000)}, {TurnID: "t2", Full: oneInt(1000)},
-		}}},
-		Layers: fakeLayers{},
-		Guides: &fakeGuides{},
-		// 完整区只留 1 轮 + 简化预算 0 → T1 本应简化；ForceFull 只影响最后一段。
-		Policy: fakePolicy{turns: 1},
-		Tools:  fakeTools{},
-	}
-	res := c.Build(context.Background(), Request{CurrentTurnID: "t2", ForceFull: true})
-	// T1 简化态（问1 / 中间文本1 / 结论1）+ T2 全量（5 条）
-	if len(res.Context.Messages) != 3+5 {
-		t.Fatalf("ForceFull 下最后一段应全量: %d %+v", len(res.Context.Messages), res.Context.Messages)
-	}
-	if res.HistTurns() != 2 {
-		t.Fatalf("历史轮数应为 2（无当前轮消息），got %d", res.HistTurns())
-	}
-}
-
-// TestNewJob：压缩任务 = payload 全量 + 保留段（仅历史轮）。
-func TestNewJob(t *testing.T) {
-	res := Result{
-		Assembly:   Assembly{LastTurnID: "t1", Context: Context{Messages: []Message{{Role: "system", Content: "S"}}}},
-		turnMsgs:   [][]Message{{{Role: "user", Content: "q1"}}, {{Role: "user", Content: "q2"}}},
-		histTurns:  1,
-		retainFrom: 0,
-	}
-	job := NewJob(res, "ins", "s", "t2")
-	if job.InstanceID != "ins" || job.SessionID != "s" || job.TurnID != "t2" || job.Anchor != "t1" {
-		t.Fatalf("任务身份不符: %+v", job)
-	}
-	if len(job.Payload) != 1 || len(job.Retain) != 1 || job.Retain[0].Content != "q1" {
-		t.Fatalf("payload / 保留段不符: %+v", job)
 	}
 }

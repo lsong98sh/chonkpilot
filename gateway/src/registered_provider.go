@@ -114,7 +114,11 @@ func (p *registeredProvider) Call(ctx context.Context, tool string, args map[str
 	if c := turnContextPayload(ctx); len(c) > 0 {
 		payload["context"] = c
 	}
-	raw, err := p.disp.Call(ctx, Op(rt.HandlerSubject), marshal(payload))
+	body, err := marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("exec %s: encode payload: %w", tool, err)
+	}
+	raw, err := p.disp.Call(ctx, Op(rt.HandlerSubject), body)
 	if err != nil {
 		return nil, fmt.Errorf("exec %s: %w", tool, err)
 	}
@@ -173,84 +177,19 @@ func turnContextPayload(ctx context.Context) map[string]string {
 }
 
 // toolResultFromReply 把订阅方返回的结果 JSON 归一为 *mcp.CallToolResult。
-// 支持 {content, isError} 与 mcp.CallToolResult 同形；空结果（无订阅/超时）→ 失败。
+// 直接反序列化到官方类型（mcp.CallToolResult.UnmarshalJSON）：
+//   - 保留完整 content（text/image/audio/resource_link/resource）与 structuredContent；
+//   - image/audio 的 base64 只解码一次（官方 wire 类型为 []byte + encoding/json）；
+//   - 不支持/未知 content type → **显式报错**（不再臆造 text、不静默丢字段）。
 func toolResultFromReply(raw []byte) (*mcp.CallToolResult, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("exec timeout after no result")
 	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, fmt.Errorf("exec reply: unexpected result %s", string(raw))
+	var res mcp.CallToolResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, fmt.Errorf("exec reply: unexpected result %s: %w", string(raw), err)
 	}
-	res := &mcp.CallToolResult{}
-	if content, ok := m["content"]; ok {
-		res.Content = contentList(content)
-	}
-	if isErr, ok := m["isError"].(bool); ok {
-		res.IsError = isErr
-	}
-	return res, nil
-}
-
-// contentList 把订阅者写回的 content（[]mcp.Content / []any / []map，每项 {type,...}）
-// 归一为官方 SDK Content 列表——接口切片不可直接 JSON 反序列化，须按 type 构造具体类型。
-func contentList(content any) []mcp.Content {
-	var out []mcp.Content
-	if typed, ok := content.([]mcp.Content); ok {
-		for _, c := range typed {
-			out = append(out, contentFromItem(c))
-		}
-		return out
-	}
-	items, ok := content.([]any)
-	if !ok {
-		if ms, ok := content.([]map[string]any); ok {
-			items = make([]any, len(ms))
-			for i, m := range ms {
-				items[i] = m
-			}
-		} else {
-			return nil
-		}
-	}
-	for _, it := range items {
-		m, ok := it.(map[string]any)
-		if !ok {
-			if c, ok := it.(mcp.Content); ok {
-				out = append(out, contentFromItem(c))
-			}
-			continue
-		}
-		switch m["type"] {
-		case "text":
-			text, _ := m["text"].(string)
-			out = append(out, &mcp.TextContent{Text: text})
-		case "image":
-			data, _ := m["data"].(string)
-			mime, _ := m["mimeType"].(string)
-			out = append(out, &mcp.ImageContent{Data: []byte(data), MIMEType: mime})
-		case "resource":
-			// 嵌入式资源：原文透传（JSON 兜底为文本）
-			raw, _ := json.Marshal(it)
-			out = append(out, &mcp.TextContent{Text: string(raw)})
-		default:
-			raw, _ := json.Marshal(it)
-			out = append(out, &mcp.TextContent{Text: string(raw)})
-		}
-	}
-	return out
-}
-
-// contentFromItem 透传已构造的官方 Content（官方 Content 实现均为指针形态，值类型不做分支）。
-func contentFromItem(c mcp.Content) mcp.Content {
-	switch v := c.(type) {
-	case *mcp.TextContent:
-		return &mcp.TextContent{Text: v.Text, Meta: v.Meta, Annotations: v.Annotations}
-	case *mcp.ImageContent:
-		return &mcp.ImageContent{Data: v.Data, MIMEType: v.MIMEType, Meta: v.Meta, Annotations: v.Annotations}
-	default:
-		return c
-	}
+	return &res, nil
 }
 
 // Close 释放资源（无操作，注册工具不维护独立生命周期）。
