@@ -3,12 +3,12 @@ package bridge
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/url"
 	"strings"
 	"time"
 
 	mq "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/bus"
+	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/buscall"
 	msgkeys "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/topics"
 )
 
@@ -268,63 +268,13 @@ func handleData(ctx context.Context, sess *Session, args json.RawMessage, write 
 // EmitData 调一次数据面主题并等待其应答。
 //
 // 数据面（persist）采用「同主题应答」：请求带 `req_id`，应答 = {req_id, ok, result|error}
-// 再次发布到同一主题（见 data/persist envelope）。故这里先挂一个临时订阅（order 100，
-// 在业务订阅者之后执行）收应答，再 Emit 请求；首个匹配 req_id 的应答即结果。
+// 再次发布到同一主题（见 data/persist envelope）。
+// 2026-11-19（总线 promise 退场）：改走共享 buscall（长驻订阅按 req_id 路由；
+// 30s 超时口径保留——桥调用面向插件，插件侧调用可能较慢）。
 func EmitData(ctx context.Context, bus mq.Bus, topic string, payload map[string]any) (any, error) {
-	reqID, _ := payload["req_id"].(string)
-	if reqID == "" {
-		reqID = fmt.Sprintf("plg-%d", time.Now().UnixNano())
-		payload["req_id"] = reqID
-	}
-	replies := make(chan map[string]any, 4)
-	sub, err := bus.On(topic, 100, func(_ context.Context, _ string, v *mq.Value) error {
-		var env struct {
-			ReqID  string          `json:"req_id"`
-			OK     *bool           `json:"ok"`
-			Result json.RawMessage `json:"result"`
-			Error  string          `json:"error"`
-		}
-		if json.Unmarshal(v.Payload, &env) != nil || env.OK == nil {
-			return nil // 请求载荷（无顶层 ok）不处理
-		}
-		if env.ReqID != "" && env.ReqID != reqID {
-			return nil
-		}
-		out := map[string]any{"ok": *env.OK}
-		if len(env.Result) > 0 && string(env.Result) != "null" {
-			var r any
-			if json.Unmarshal(env.Result, &r) == nil {
-				out["result"] = r
-			}
-		}
-		if env.Error != "" {
-			out["error"] = env.Error
-		}
-		select {
-		case replies <- out:
-		default:
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = sub.Unsubscribe() }()
-
-	if err := bus.Emit(ctx, topic, payload).Wait().Err(); err != nil {
-		return nil, err
-	}
-	select {
-	case r := <-replies:
-		if ok, _ := r["ok"].(bool); !ok {
-			return nil, fmt.Errorf("%v", r["error"])
-		}
-		return r["result"], nil
-	case <-time.After(30 * time.Second):
-		return nil, fmt.Errorf("data: %s 无应答", topic)
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	c := buscall.New(bus)
+	defer c.Close()
+	return c.CallWithTimeout(ctx, 30*time.Second, topic, payload)
 }
 
 // DataTopic 把「资源.操作」映射到既有数据面主题（闭集；未列出 = 不支持）。
