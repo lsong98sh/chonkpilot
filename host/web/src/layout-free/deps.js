@@ -39,6 +39,12 @@ const state = {
   /** 宿主全局对话框服务（既有 `components/dialog` 的 `dialog` 单例） */
   dialog: null,
   /**
+   * 宿主前端状态注册表（阶段1）：`{ definitions(), ref(key), getSync(key), set(key, value) }`。
+   * 注入后 `stores/keys.js` 的动态变量清单 / 读取 / 写回都走它；未注入（standalone / 单测）
+   * 继续使用 `config/keys.js#KEY_DEFINITIONS` 的 fallback，行为不变。
+   */
+  state: null,
+  /**
    * 宿主「布局档案」编辑保存钩子（WIN-026）：`({ profileId, draft, validate }) => Promise<object|null|false>`。
    * 返回真值 = 已由宿主处理（机制层不再走默认 save / 落 `layout.free`）；
    * 返回 `null` / `false` = 未处理 → 走传统保存路径。
@@ -71,6 +77,11 @@ export function getMq() {
 /** 宿主全局对话框服务（未注入 → null，调用方自行降级）。 */
 export function getDialog() {
   return state.dialog
+}
+
+/** 宿主前端状态注册表（未注入 → null；keys store 据此切换动态 / fallback）。 */
+export function getState() {
+  return state.state
 }
 
 /** 宿主「布局档案」编辑保存钩子（未注入 → null）。 */

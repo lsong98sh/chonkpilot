@@ -28,7 +28,6 @@ import (
 // 宿主注入的环境变量。
 const (
 	EnvAddr     = "CHONKPILOT_PLUGIN_ADDR"
-	EnvPluginID = "CHONKPILOT_PLUGIN_ID"
 	EnvRoot     = "CHONKPILOT_PLUGIN_ROOT"
 	EnvDataDir  = "CHONKPILOT_PLUGIN_DATA_DIR"
 	EnvWorkDir  = "CHONKPILOT_PLUGIN_WORK_DIR"
@@ -43,10 +42,14 @@ const (
 )
 
 // Options 是 New 的参数。
+//
+// 插件身份（id / name / version）只有一个来源：**内嵌 manifest**。
+// SDK 不接受单独 id / 名称 / 版本入参（避免与 manifest 双写漂移）。
 type Options struct {
-	ID      string
-	Name    string
-	Version string
+	// Manifest 是插件**内嵌**的完整 manifest 原始 JSON（构建期注入，例如 go:embed）。
+	// 必填：id / name / version 均从这里派生；随 `plugin.hello` 的 `manifest` 字段原样上报。
+	// SDK 不运行时读 `<EnvRoot>/manifest.json`。
+	Manifest []byte
 	// Features 随 plugin.hello 上报（可选）。
 	Features map[string]any
 	// Addr 覆盖 CHONKPILOT_PLUGIN_ADDR（可选）。
@@ -108,6 +111,11 @@ type Plugin struct {
 	conn transport.Conn
 	log  *slog.Logger
 
+	// id / name / version 由内嵌 manifest 派生（New 中唯一赋值点）。
+	id      string
+	name    string
+	version string
+
 	mu        sync.Mutex
 	subs      []map[string]any
 	tools     []*toolDef
@@ -122,7 +130,7 @@ type Plugin struct {
 	cfg   *Config
 	mf    *Manifest
 
-	// manifestRaw = 插件自读的完整 manifest（D12）：随 `plugin.hello` 上报给宿主。
+	// manifestRaw = 插件**内嵌**的完整 manifest（Options.Manifest）：随 `plugin.hello` 原样上报。
 	manifestRaw json.RawMessage
 
 	httpSrv  *http.Server
@@ -137,15 +145,21 @@ type eventSub struct {
 
 // New 连接插件桥并完成 plugin.hello。
 func New(opts Options) (*Plugin, error) {
-	opts.ID = strings.TrimSpace(opts.ID)
-	if opts.ID == "" {
-		opts.ID = strings.TrimSpace(os.Getenv(EnvPluginID))
+	if len(opts.Manifest) == 0 {
+		return nil, errors.New("pluginsdk: Options.Manifest 不能为空（插件必须内嵌 manifest）")
 	}
-	if opts.ID == "" {
-		return nil, errors.New("pluginsdk: Options.ID 不能为空")
+	mf, err := parseManifest(opts.Manifest)
+	if err != nil {
+		return nil, fmt.Errorf("pluginsdk: Options.Manifest 解析失败: %w", err)
 	}
-	if opts.Version == "" {
-		opts.Version = "0.0.0"
+	if strings.TrimSpace(mf.ID) == "" {
+		return nil, errors.New("pluginsdk: manifest.id 不能为空")
+	}
+	if strings.TrimSpace(mf.Name) == "" {
+		return nil, errors.New("pluginsdk: manifest.name 不能为空")
+	}
+	if strings.TrimSpace(mf.Version) == "" {
+		return nil, errors.New("pluginsdk: manifest.version 不能为空")
 	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = defaultWait
@@ -172,15 +186,18 @@ func New(opts Options) (*Plugin, error) {
 		return nil, fmt.Errorf("pluginsdk: 连接插件桥 %s: %w", addr, err)
 	}
 	p := &Plugin{
-		opts:     opts,
-		conn:     conn,
-		log:      opts.Logger,
-		requests: map[string]RequestFunc{},
-		subjects: map[string]SubjectHandler{},
-		ui:       map[string]any{},
+		opts:        opts,
+		conn:        conn,
+		log:         opts.Logger,
+		id:          strings.TrimSpace(mf.ID),
+		name:        strings.TrimSpace(mf.Name),
+		version:     strings.TrimSpace(mf.Version),
+		mf:          mf,
+		manifestRaw: append(json.RawMessage(nil), opts.Manifest...),
+		requests:    map[string]RequestFunc{},
+		subjects:    map[string]SubjectHandler{},
+		ui:          map[string]any{},
 	}
-	// D12：完整 manifest 由插件自读，随 hello 上报（宿主不再读目录里的完整 manifest）。
-	p.manifestRaw, p.mf = loadManifestRaw()
 	if err := p.hello(dialCtx); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -201,7 +218,8 @@ func New(opts Options) (*Plugin, error) {
 }
 
 func (p *Plugin) hello(ctx context.Context) error {
-	payload := map[string]any{"id": p.opts.ID, "name": p.opts.Name, "version": p.opts.Version}
+	// 名称 / 版本不再出现在 hello 顶层：由 `manifest` 自述。
+	payload := map[string]any{"id": p.id}
 	if p.opts.Features != nil {
 		payload["features"] = p.opts.Features
 	}
@@ -221,8 +239,14 @@ func (p *Plugin) hello(ctx context.Context) error {
 // Client 返回底层连接（高级用法）。
 func (p *Plugin) Client() transport.Conn { return p.conn }
 
-// ID 返回插件 id。
-func (p *Plugin) ID() string { return p.opts.ID }
+// ID 返回插件 id（唯一来源 = manifest.id）。
+func (p *Plugin) ID() string { return p.id }
+
+// Name 返回插件显示名（唯一来源 = manifest.name）。
+func (p *Plugin) Name() string { return p.name }
+
+// Version 返回插件版本（唯一来源 = manifest.version）。
+func (p *Plugin) Version() string { return p.version }
 
 // Logger 返回日志器。
 func (p *Plugin) Logger() *slog.Logger { return p.log }
@@ -467,7 +491,7 @@ func (p *Plugin) Run(ctx context.Context) error {
 		return err
 	}
 	_ = p.ReportStatus(ctx, "running", "")
-	p.log.Info("plugin ready", "id", p.opts.ID, "tools", len(p.tools), "subs", len(subs))
+	p.log.Info("plugin ready", "id", p.id, "tools", len(p.tools), "subs", len(subs))
 
 	for {
 		select {
@@ -563,7 +587,7 @@ func (p *Plugin) handleRequest(f transport.Frame) {
 
 // startMCP 启动 Streamable HTTP MCP server 并登记到 gateway。
 func (p *Plugin) startMCP() error {
-	ms := mcp.NewServer(&mcp.Implementation{Name: p.opts.ID, Version: p.opts.Version}, nil)
+	ms := mcp.NewServer(&mcp.Implementation{Name: p.name, Version: p.version}, nil)
 	p.mu.Lock()
 	tools := append([]*toolDef(nil), p.tools...)
 	custom := append([]func(*mcp.Server) error(nil), p.mcpCustom...)

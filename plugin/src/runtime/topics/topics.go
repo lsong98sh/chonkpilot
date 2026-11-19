@@ -31,18 +31,15 @@ const (
 
 	// ── 配置 ──
 	// TopicDataPrjConfigLoad 读项目配置单键（请求-应答，应答回到同主题）。
-	TopicDataPrjConfigLoad   = "data-prj-config-load"
-	TopicDataPrjConfigList   = "data-prj-config-list"
-	TopicDataPrjConfigSave   = "data-prj-config-save"
-	TopicDataPrjConfigDelete = "data-prj-config-delete"
+	TopicDataPrjConfigLoad    = "data-prj-config-load"
+	TopicDataPrjConfigList    = "data-prj-config-list"
+	TopicDataPrjConfigSave    = "data-prj-config-save"
+	TopicDataPrjConfigDelete  = "data-prj-config-delete"
 	TopicDataUserConfigLoad   = "data-user-config-load"
 	TopicDataUserConfigSave   = "data-user-config-save"
 	TopicDataUserConfigDelete = "data-user-config-delete"
-	TopicDataPromptLoad      = "data-prompt-load"
-	TopicDataPromptSave      = "data-prompt-save"
-	TopicDataFilelistList    = "data-filelist-list"
-	TopicDataFilelistPut     = "data-filelist-put"
-	TopicDataFilelistDel     = "data-filelist-del"
+	TopicDataPromptLoad       = "data-prompt-load"
+	TopicDataPromptSave       = "data-prompt-save"
 
 	// ── 记忆 / 知识 ──
 	TopicDataMemoryList        = "data-memory-list"
@@ -54,11 +51,11 @@ const (
 	TopicDataKnowledgeRead     = "data-knowledge-read"
 
 	// ── 任务 ──
-	TopicDataTasktreeList = "data-tasktree-list"
+	TopicDataTasktreeList  = "data-tasktree-list"
 	TopicDataTasktreeTasks = "data-tasktree-tasks"
-	TopicTaskStop         = "task-stop"
-	TopicTaskBackground   = "task-background"
-	TopicTaskVerify       = "task-verify"
+	TopicTaskStop          = "task-stop"
+	TopicTaskBackground    = "task-background"
+	TopicTaskVerify        = "task-verify"
 
 	// TopicToolNotify 工具/插件进度通知面（插件发布，前端与宿主订阅）。
 	TopicToolNotify = "tool-notify"

@@ -170,6 +170,78 @@ export function findTabsHosts(root, viewKey = 'free-tabs') {
   return collectLeaves(root).filter((l) => l.view?.viewKey === viewKey)
 }
 
+/* ── 视图池 key 收集（纯函数；不 import stores/viewPool 避免环）────── */
+
+/**
+ * 视图池统一 key = `${viewKey}|${instanceKey ?? ''}`。
+ * 与 `stores/viewPool.js#viewPoolKey` 同口径；在此自拼是为了让 utils 保持零依赖。
+ */
+export function poolKeyOf(viewKey, instanceKey) {
+  return `${viewKey || ''}|${instanceKey ?? ''}`
+}
+
+/**
+ * 收集布局树里会进入视图池的 key：`leaf.view` + `leaf.tabs[]`。
+ * 允许传入已有 `out` 累积（去重），也允许自定义 `keyOf(viewKey, instanceKey)`。
+ */
+export function collectViewKeys(root, out = [], keyOf = poolKeyOf) {
+  const add = (ref) => {
+    if (!ref || !ref.viewKey) return
+    const key = keyOf(ref.viewKey, ref.instanceKey)
+    if (!out.includes(key)) out.push(key)
+  }
+  walk(root, (node) => {
+    if (!isLeaf(node)) return
+    add(node.view)
+    if (Array.isArray(node.tabs)) node.tabs.forEach(add)
+  })
+  return out
+}
+
+/** 栏条目（含菜单 children 递归）里的 `kind:'view'` 条目 → 池 key */
+function collectBarItemViewKeys(items, out, keyOf) {
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item) continue
+    if (item.kind === 'view' && item.viewKey) {
+      const key = keyOf(item.viewKey, item.instanceKey)
+      if (!out.includes(key)) out.push(key)
+    }
+    if (Array.isArray(item.children)) collectBarItemViewKeys(item.children, out, keyOf)
+  }
+  return out
+}
+
+/** 栏对象（或旧数组形态）的条目 */
+function barItems(bar) {
+  return Array.isArray(bar) ? bar : bar?.items
+}
+
+/**
+ * 收集整个布局文档里会进入视图池的 view key（去重，返回 string[]）：
+ *   - `doc.layout` 树（leaf.view / leaf.tabs）
+ *   - `doc.topToolbar.items` / `doc.statusbar.items`（kind='view'；菜单 children 递归）
+ *   - `doc.toolbars[].items`（同上）
+ *   - `doc.drawers[].tabs[]`
+ */
+export function collectDocViewKeys(doc, keyOf = poolKeyOf) {
+  const out = []
+  if (!doc || typeof doc !== 'object') return out
+  collectViewKeys(doc.layout, out, keyOf)
+  collectBarItemViewKeys(barItems(doc.topToolbar), out, keyOf)
+  collectBarItemViewKeys(barItems(doc.statusbar), out, keyOf)
+  for (const toolbar of Array.isArray(doc.toolbars) ? doc.toolbars : []) {
+    collectBarItemViewKeys(toolbar?.items, out, keyOf)
+  }
+  for (const drawer of Array.isArray(doc.drawers) ? doc.drawers : []) {
+    for (const tab of Array.isArray(drawer?.tabs) ? drawer.tabs : []) {
+      if (!tab || !tab.viewKey) continue
+      const key = keyOf(tab.viewKey, tab.instanceKey)
+      if (!out.includes(key)) out.push(key)
+    }
+  }
+  return out
+}
+
 export function cloneTree(value) {
   return JSON.parse(JSON.stringify(value))
 }

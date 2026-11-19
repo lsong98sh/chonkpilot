@@ -3,6 +3,7 @@ package mgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	pluginbridge "github.com/lsong98sh/chonkpilot-plugin-framework/bridge"
 	"github.com/lsong98sh/chonkpilot-plugin-framework/protocol"
 	mq "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/bus"
+	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/topics"
 )
 
 // 前端 ↔ server 消息（相对主题；新增见设计稿 §10.2）。
@@ -51,7 +53,7 @@ const (
 type Options struct {
 	Bus     mq.Bus
 	DataDir string
-	// Roots 是**插件根**（优先级从高到低），每个根下直接是 `<id>/plugin.json`
+	// Roots 是**插件根**（优先级从高到低），每个根下直接是 `<id>/plugin.ini`
 	// （2026-11-02：与 capability 同级，如 <exeDir>/plugins、~/.chonkpilot/plugins）。
 	Roots []string
 	Logf  func(format string, args ...any)
@@ -78,16 +80,21 @@ type Options struct {
 	// `plugin/v1/data.kv.*` / `data.bucket.*` / `prj.users.list` / `session.export`。
 	// 零值 = 该能力不可用（桥回 method_not_found）。
 	Data pluginbridge.PluginDataHooks
+
+	// Topics 是 MQ 主题注册表（阶段 3a）：插件 manifest 声明的 topics 在 hello 后
+	// 以 owner=plugin:<id> 登记；插件停用/退出时按 owner 清掉（订阅保留）。
+	// nil = 未启用注册表（不登记、不清理）。
+	Topics *topics.Registry
 }
 
 // Plugin 是一个 manifest 插件的运行态。
 type Plugin struct {
 	ID   string
 	Root string
-	// Meta = 极简 plugin.json（D12：启动所需信息，发现阶段即有）。
+	// Meta = 极简 plugin.ini（启动所需信息，发现阶段即有）。
 	Meta *PluginMeta
 	// Manifest = 插件进程在 `plugin.hello` 上报的完整 manifest（D12/D13）；
-	// 上报前只有 Meta 带来的 id/name/icon 骨架（入口先可见、页面显示「启动中」）。
+	// 上报前只有 id（+ plugin_state 里缓存的 name/icon）骨架（入口先可见、页面显示「启动中」）。
 	Manifest *Manifest
 
 	mu          sync.Mutex
@@ -154,9 +161,13 @@ type Manager struct {
 	mu      sync.Mutex
 	plugins map[string]*Plugin
 	order   []string
-	enabled map[string]bool
 	subs    []mq.Sub
 	started bool
+
+	// state 是插件启停状态（plugin_state）端口；未注入 ConfigStore 时 = 内存 fallback。
+	// 是否 spawn **只看**这里的 enabled（不再有 enabled.json）。
+	stateMu sync.Mutex
+	state   pluginStateStore
 
 	// cfgStore 是插件配置的权威存储端口（宿主注入；主仓 = usr 层 chonkpilot.db）；
 	// 未注入或打不开则降级为文件态。
@@ -165,6 +176,10 @@ type Manager struct {
 
 	// startSlots 是启动并发闸门（D9：spawn → hello 段上限 2）。
 	startSlots chan struct{}
+
+	// wg 跟踪守护（supervise）与健康检查 goroutine；Stop 在 cancel / stopPlugin 后
+	// 等待它们退出（带超时），避免进程退出后仍有后台 goroutine 写状态 / 日志。
+	wg sync.WaitGroup
 
 	// refreshMu / refreshCur 是 `plugin-refresh` 的单飞状态。
 	refreshMu  sync.Mutex
@@ -179,7 +194,7 @@ func New(o Options) *Manager {
 	return &Manager{
 		opts:       o,
 		plugins:    map[string]*Plugin{},
-		enabled:    map[string]bool{},
+		state:      newMemStateStore(),
 		startSlots: make(chan struct{}, startConcurrency),
 	}
 }
@@ -206,9 +221,11 @@ func (m *Manager) Start(ctx context.Context) error {
 			m.logf("plugin-config: 打开配置库失败（降级文件态）: %v", err)
 		} else {
 			m.cfgStore, m.cfgRelease = store, release
+			m.setStateStore(configStateStore{store: store})
 		}
 	}
-	m.loadEnabled()
+	// 旧 enabled.json 不再迁移：直接删除，启停状态只看 plugin_state。
+	m.removeLegacyEnabled()
 	m.discover()
 	m.installMessages()
 
@@ -255,10 +272,13 @@ func (m *Manager) Stop() {
 	for _, p := range list {
 		m.stopPlugin(p, false)
 	}
+	// 等待守护 / 健康 goroutine 真正退出（超时只留痕，不改变 Stop 签名 / 阻塞宿主）。
+	m.waitGoroutines(10 * time.Second)
 	if m.cfgRelease != nil {
 		m.cfgRelease()
 		m.cfgRelease = nil
 		m.cfgStore = nil
+		m.setStateStore(newMemStateStore())
 	}
 }
 
@@ -279,7 +299,7 @@ func (m *Manager) Hooks() pluginbridge.PluginHooks {
 	}
 }
 
-// scan 同步扫描全部插件根（只读极简 `plugin.json`），返回 id → 运行态骨架（尚未拉起）。
+// scan 同步扫描全部插件根（只认 `<id>/plugin.ini`），返回 id → 运行态骨架（尚未拉起）。
 func (m *Manager) scan() (map[string]*Plugin, []string) {
 	found := map[string]*Plugin{}
 	for _, base := range m.opts.Roots {
@@ -303,14 +323,20 @@ func (m *Manager) scan() (map[string]*Plugin, []string) {
 			root := filepath.Join(dir, id)
 			meta, err := loadPluginMeta(root, id)
 			if err != nil {
-				m.logf("plugin: 跳过 %s: %v", root, err)
+				// 没有 plugin.ini = 普通目录（不是插件），静默跳过；其余错误留痕。
+				if !errors.Is(err, os.ErrNotExist) {
+					m.logf("plugin: 跳过 %s: %v", root, err)
+				}
 				continue
 			}
 			found[id] = &Plugin{
 				ID: id, Root: root, Meta: meta, status: StatusDiscovered,
-				// 上报前的 manifest 骨架：入口先可见（仅 id/name/icon）。
-				Manifest: &Manifest{ID: id, Name: meta.Name, Icon: meta.Icon},
+				// 上报前 manifest 骨架只有 id；name/icon 由 plugin_state 缓存补齐（reconcile）。
+				Manifest: &Manifest{ID: id},
 				helloSig: make(chan struct{}),
+				// 缺省启用；reconcile 成功时以 plugin_state 的 enabled 覆盖（DB 为权威）。
+				// DB 暂不可用（List 失败）时按默认 true 保持可用，而不是全量停用。
+				enabled: true,
 			}
 		}
 	}
@@ -324,17 +350,12 @@ func (m *Manager) scan() (map[string]*Plugin, []string) {
 
 func (m *Manager) discover() {
 	found, ids := m.scan()
+	if err := m.reconcilePluginState(found); err != nil {
+		m.logf("plugin_state: 收敛失败: %v", err)
+	}
 	m.mu.Lock()
 	m.plugins = found
 	m.order = ids
-	for _, id := range ids {
-		p := found[id]
-		v, ok := m.enabled[id]
-		if !ok {
-			v = p.Meta.Enabled == nil || *p.Meta.Enabled
-		}
-		p.enabled = v
-	}
 	m.mu.Unlock()
 }
 
@@ -385,10 +406,17 @@ func (m *Manager) refresh(ctx context.Context) []pluginView {
 	return res
 }
 
-// doRefresh 重扫插件根并做差量收敛：新增登记 + 拉起，消失注销 + 停进程，未变化不动作。
+// doRefresh 重扫插件根并做差量收敛：新增登记 + 拉起，消失注销 + 停进程，
+// 目录/命令变化同步到 plugin_state；未变化不动作。
 func (m *Manager) doRefresh(ctx context.Context) []pluginView {
 	found, ids := m.scan()
-	var added, removed, waiting []*Plugin
+	reconciled := true
+	if err := m.reconcilePluginState(found); err != nil {
+		// DB 暂不可用：新插件按默认启用，已有插件保持当前启停意图（不误停/误启）。
+		reconciled = false
+		m.logf("plugin_state: 收敛失败: %v", err)
+	}
+	var added, removed, waiting, toEnable, toDisable []*Plugin
 
 	m.mu.Lock()
 	for id, p := range m.plugins {
@@ -399,16 +427,30 @@ func (m *Manager) doRefresh(ctx context.Context) []pluginView {
 	for _, id := range ids {
 		np := found[id]
 		if old, ok := m.plugins[id]; ok {
-			found[id] = old // 未变化：保留运行态，不发事件（D3）
+			// 未变化：保留运行态；只刷新启动描述与 DB 启停标记（不无条件重启）。
+			old.mu.Lock()
+			old.Meta = np.Meta
+			old.Root = np.Root
+			enabledChanged := reconciled && old.enabled != np.enabled
+			if reconciled {
+				old.enabled = np.enabled
+			}
+			old.mu.Unlock()
+			if enabledChanged {
+				if np.enabled {
+					old.mu.Lock()
+					old.stopReq = false
+					old.mu.Unlock()
+					toEnable = append(toEnable, old)
+				} else {
+					toDisable = append(toDisable, old)
+				}
+			}
+			found[id] = old
 			continue
 		}
-		v, ok := m.enabled[id]
-		if !ok {
-			v = np.Meta.Enabled == nil || *np.Meta.Enabled
-		}
-		np.enabled = v
 		added = append(added, np)
-		if v {
+		if np.enabled {
 			waiting = append(waiting, np)
 		}
 	}
@@ -420,6 +462,14 @@ func (m *Manager) doRefresh(ctx context.Context) []pluginView {
 		m.broadcast(TopicUnregistered, map[string]any{"id": p.ID})
 		m.logf("plugin-refresh: 目录已消失 id=%s（注销并停止进程）", p.ID)
 		go m.stopPlugin(p, false)
+	}
+	for _, p := range toDisable {
+		m.logf("plugin-refresh: plugin_state enabled=false id=%s（停止进程）", p.ID)
+		go m.stopPlugin(p, true)
+	}
+	for _, p := range toEnable {
+		m.publishRegistered(p)
+		m.startSupervise(p)
 	}
 	for _, p := range added {
 		m.publishRegistered(p)
@@ -449,6 +499,12 @@ func (m *Manager) doRefresh(ctx context.Context) []pluginView {
 // acquireStartSlot 占用一个启动槽（阻塞直到有空位或宿主退出）。
 func (m *Manager) acquireStartSlot(p *Plugin) bool {
 	if m.ctx != nil {
+		// 优先响应宿主退出（避免 select 在 ctx 已结束但槽位有空时随机选中发送）。
+		select {
+		case <-m.ctx.Done():
+			return false
+		default:
+		}
 		select {
 		case <-m.ctx.Done():
 			return false
@@ -500,6 +556,20 @@ func (m *Manager) startSupervise(p *Plugin) {
 	}
 	p.supervising = true
 	p.mu.Unlock()
+
+	// 与 Stop 的 wg.Wait 互斥：Stop 置 started=false 后不再接受新守护登记，
+	// 避免 WaitGroup 在 Wait 期间被 Add（Go 明确禁止 0 → >0 的 Add 与 Wait 并发）。
+	m.mu.Lock()
+	if !m.started || (m.ctx != nil && m.ctx.Err() != nil) {
+		m.mu.Unlock()
+		p.mu.Lock()
+		p.supervising = false
+		p.mu.Unlock()
+		return
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+
 	go m.supervise(p)
 }
 
@@ -508,6 +578,7 @@ func (m *Manager) supervise(p *Plugin) {
 		p.mu.Lock()
 		p.supervising = false
 		p.mu.Unlock()
+		m.wg.Done()
 	}()
 	// D15：监管参数宿主默认 + 上报可选覆盖（每轮重读 manifest，hello 后按上报值生效）。
 	var (
@@ -548,6 +619,15 @@ func (m *Manager) supervise(p *Plugin) {
 		if !m.acquireStartSlot(p) {
 			return
 		}
+		// 占槽后复核「停止意图」：Stop 的 stopPlugin 可能与上面的检查并发，
+		// 此时不得再拉起新进程（否则会在宿主收尾后留下孤儿进程）。
+		p.mu.Lock()
+		stopNow := p.stopReq
+		p.mu.Unlock()
+		if stopNow {
+			m.releaseStartSlot(p)
+			return
+		}
 		err := m.runOnce(p)
 		// 进程退出：无论是否上报过都必须放槽 + 唤醒 refresh 等待，避免刷新被卡住。
 		m.signalHello(p)
@@ -555,6 +635,7 @@ func (m *Manager) supervise(p *Plugin) {
 		genNow := p.gen
 		seqNow := p.lifeSeq
 		stopping := p.stopReq
+		enabled := p.enabled
 		// 快速「停用 → 重新启用」下，本次进程可能已被新代次取代（`setEnabled` 另起
 		// supervise 拉起新进程，gen 至少 +2）或启停意图已被后续 setEnabled 覆盖
 		// （lifeSeq 变化）→ 旧 supervise 不得再写状态 / 再拉起，
@@ -566,20 +647,37 @@ func (m *Manager) supervise(p *Plugin) {
 		n := p.restarts
 		p.mu.Unlock()
 		if stale {
+			// 已被新代次 / 新启停意图取代：新进程可能已重新注册 MCP / topics，
+			// 旧守护不得清理（否则会误删新进程刚注册的资源）。
 			return
 		}
-		if err == nil {
-			m.setStatus(p, StatusStopped, "")
-			return
-		}
+
+		// 本代进程已退出（崩溃或干净退出）。插件销毁口径：注销 MCP + manifest 主题
+		// （topic 消失、订阅表保留）；若随后重启，新进程 hello 会重新注册。
+		m.cleanupPluginRegistration(p)
+
 		if stopping {
 			m.setStatus(p, StatusStopped, "")
 			return
 		}
+		// 干净退出且插件已禁用 → 正常停止态；不重启。
+		if err == nil && !enabled {
+			m.setStatus(p, StatusStopped, "")
+			return
+		}
 		if n > maxFails {
-			m.setStatus(p, StatusError, err.Error())
+			detail := ""
+			if err != nil {
+				detail = err.Error()
+			}
+			m.setStatus(p, StatusError, detail)
 			m.logf("plugin-failed id=%s restarts=%d err=%v", p.ID, n-1, err)
 			return
+		}
+		// 干净退出但仍 enabled = 进程主动退出（非显式停用）→ 与异常退出走同一重启路径
+		// （同一 backoff / maxFails 口径），避免插件「悄悄消失」而 UI 仍显示 enabled。
+		if err == nil {
+			m.logf("plugin-exited id=%s（进程干净退出，enabled=true → 按重启策略重启）", p.ID)
 		}
 		m.setStatus(p, StatusStarting, fmt.Sprintf("异常退出，%s 后重启（%d/%d）", backoff, n, maxFails))
 		select {
@@ -595,12 +693,16 @@ func (m *Manager) supervise(p *Plugin) {
 }
 
 func (m *Manager) runOnce(p *Plugin) error {
-	// 启动命令来自极简 plugin.json 的 `cmd`（D12）：可以是插件目录内的 exe，
+	// 启动命令来自 plugin.ini 的 `cmd`：可以是插件目录内的 exe，
 	// 也可以是 PATH 上的解释器（如 python / node）。
-	exe, args := p.Meta.command()
+	p.mu.Lock()
+	meta := p.Meta
+	root := p.Root
+	p.mu.Unlock()
+	exe, args := meta.command()
 	if filepath.IsAbs(exe) || strings.ContainsAny(exe, `/\`) || strings.HasSuffix(strings.ToLower(exe), ".exe") {
 		if !filepath.IsAbs(exe) {
-			exe = filepath.Join(p.Root, exe)
+			exe = filepath.Join(root, exe)
 		}
 	}
 	dataDir := filepath.Join(m.opts.DataDir, "plugins", p.ID)
@@ -617,13 +719,12 @@ func (m *Manager) runOnce(p *Plugin) error {
 		return err
 	}
 	cmd := exec.Command(exe, args...)
-	cmd.Dir = p.Root
+	cmd.Dir = root
 	// 插件 exe 为 console 子系统：宿主是 windowsgui 子系统，不隐藏会闪控制台黑框
 	// （stdout/stderr 已重定向到插件日志文件，隐藏控制台不影响通信）。
 	cmd.SysProcAttr = protocol.SysProcAttr()
 	cmd.Env = append(os.Environ(),
 		"CHONKPILOT_PLUGIN_ADDR="+m.pluginAddr(),
-		"CHONKPILOT_PLUGIN_ID="+p.ID,
 		"CHONKPILOT_PLUGIN_ROOT="+p.Root,
 		"CHONKPILOT_PLUGIN_DATA_DIR="+dataDir,
 		"CHONKPILOT_PLUGIN_CONFIG="+filepath.Join(dataDir, "config.json"),
@@ -659,7 +760,11 @@ func (m *Manager) runOnce(p *Plugin) error {
 	// 由 supervise 走退避重启（与崩溃同一收口路径）。
 	stopHealth := make(chan struct{})
 	if m.opts.RequestPlugin != nil {
-		go m.healthLoop(p, cmd, stopHealth)
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			m.healthLoop(p, cmd, stopHealth)
+		}()
 	}
 	err = cmd.Wait()
 	close(stopHealth)
@@ -788,7 +893,7 @@ func (m *Manager) stopPlugin(p *Plugin, disabled bool) {
 	reEnabled := !p.stopReq
 	p.mu.Unlock()
 	if !reEnabled {
-		m.unregisterMCP(context.Background(), p.ID)
+		m.cleanupPluginRegistration(p)
 	}
 	p.mu.Lock()
 	p.stopping = false
@@ -803,6 +908,79 @@ func (m *Manager) stopPlugin(p *Plugin, disabled bool) {
 		}
 	} else {
 		m.setStatus(p, StatusStopped, "")
+	}
+}
+
+// cleanupPluginRegistration 清理插件销毁后的注册资源（MCP + manifest topics）。
+//
+// 口径：插件进程消失（显式停用 / 崩溃 / 干净退出）→ MCP server 注销、topic 按 owner
+// 删除；订阅表保留，重新启用并 hello 后会重新登记。两处均幂等（重复调用无副作用）。
+func (m *Manager) cleanupPluginRegistration(p *Plugin) {
+	if err := m.unregisterMCP(context.Background(), p.ID); err != nil {
+		m.logf("plugin-cleanup: 注销 MCP 失败 id=%s err=%v", p.ID, err)
+	}
+	if m.opts.Topics != nil {
+		if n := m.opts.Topics.UnregisterOwner("plugin:" + p.ID); n > 0 {
+			m.logf("plugin-topics: 插件 %s 退出，注销 %d 个主题", p.ID, n)
+		}
+	}
+}
+
+// waitGoroutines 等待守护 / 健康检查 goroutine 退出；超时只留痕（不阻塞宿主退出）。
+func (m *Manager) waitGoroutines(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		m.logf("pluginmgr: 等待后台 goroutine 退出超时（%s）", timeout)
+	}
+}
+
+// ── 插件声明的 MQ 主题（阶段 3a，纯元数据）────────────────────────
+
+// topicScopeGlobal 是 manifest topics[].scope 的缺省值（normalizeManifest 补齐）。
+const topicScopeGlobal = string(topics.ScopeGlobal)
+
+// registerPluginTopics 把 manifest 声明的 topics 登记到主题注册表（owner=plugin:<id>）。
+// 尽力而为：scope 非法 / 注册冲突只记日志，不阻塞 hello（不强制拦截 publish/subscribe）。
+func (m *Manager) registerPluginTopics(pluginID string, decls []TopicDecl) {
+	if m.opts.Topics == nil {
+		return
+	}
+	owner := "plugin:" + pluginID
+	for _, d := range decls {
+		scope, ok := parseTopicScope(d.Scope)
+		if !ok {
+			m.logf("plugin-topics: 插件 %s 主题 %q 的 scope 非法(%q)，跳过", pluginID, d.Topic, d.Scope)
+			continue
+		}
+		if err := m.opts.Topics.Register(topics.Spec{Topic: d.Topic, Scope: scope}, owner); err != nil {
+			m.logf("plugin-topics: 插件 %s 注册主题 %q 失败: %v", pluginID, d.Topic, err)
+		}
+	}
+}
+
+// parseTopicScope 解析 manifest 的 scope（允许 inventory 的 instance-required/optional 别名）。
+func parseTopicScope(s string) (topics.Scope, bool) {
+	switch strings.TrimSpace(s) {
+	case "global":
+		return topics.ScopeGlobal, true
+	case "workdir":
+		return topics.ScopeWorkdir, true
+	case "instance", "instance-required", "instance-optional":
+		return topics.ScopeInstance, true
+	case "session":
+		return topics.ScopeSession, true
+	case "local":
+		return topics.ScopeLocal, true
+	default:
+		return "", false
 	}
 }
 
@@ -859,7 +1037,7 @@ type pluginView struct {
 	Product     bool   `json:"product"`
 	PID         int    `json:"pid"`
 	StartedAt   string `json:"started_at"`
-	// Command 是启动命令（来自极简 plugin.json 的 cmd），插件维护卡片展示用。
+	// Command 是启动命令（来自 plugin.ini 的 cmd），插件维护卡片展示用。
 	Command string `json:"command"`
 	// ConfigView 是配置视图 id（约定 ui.views 中 id=config；空 = 未注册配置页 → 不显示配置按钮）。
 	ConfigView string `json:"config_view"`
@@ -881,14 +1059,15 @@ func (m *Manager) view(p *Plugin) pluginView {
 	status, detail, pid, started, enabled := p.status, p.detail, p.pid, p.startedAt, p.enabled
 	ui := p.ui
 	tools := append([]string(nil), p.tools...)
-	// 上报前 manifest 只有 Meta 骨架（id/name/icon）；上报后整体替换指针。
+	// 上报前 manifest 只有 id（+ 缓存 name/icon）；上报后整体替换指针。
 	mf := p.Manifest
+	command := p.Meta.launchCommand()
 	p.mu.Unlock()
 	v := pluginView{
 		ID: p.ID, Name: mf.Name, Version: mf.Version, Icon: mf.Icon,
 		Description: mf.Description, Status: status, Detail: detail, Enabled: enabled,
 		Product: mf.Product, PID: pid, Tools: tools,
-		Command:      p.Meta.launchCommand(),
+		Command:      command,
 		ConfigView:   mf.configViewID(),
 		SelfServe:    mf.UI.SelfServe,
 		Views:        mf.UI.Views,

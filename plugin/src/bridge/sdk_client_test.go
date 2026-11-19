@@ -64,10 +64,8 @@ func TestSDKClientContract(t *testing.T) {
 	defer cancel()
 
 	cli, err := sdk.New(sdk.Options{
-		ID:      "test.frame.bot",
-		Name:    "frame-bot",
-		Version: "1.0",
-		Addr:    srv.Addr(),
+		Addr:     srv.Addr(),
+		Manifest: []byte(`{"schema":"chonkpilot.plugin/v1","id":"test.frame.bot","name":"test frame bot","version":"1.0.0"}`),
 	})
 	if err != nil {
 		t.Fatalf("sdk.New: %v", err)

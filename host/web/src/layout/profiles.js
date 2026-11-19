@@ -23,11 +23,15 @@ import {
 } from './profiles-core.js'
 import { applyDocToConfig, defaultLayoutDoc, parseFreeDoc, toFreeString } from './persist.js'
 import { normalize } from '../layout-free/config/config-normalize.js'
-import { cloneTree, collectLeaves } from '../layout-free/utils/layout.js'
+import { cloneTree, collectDocViewKeys, collectLeaves } from '../layout-free/utils/layout.js'
 import { useConfigStore } from '../layout-free/stores/config.js'
 import { useEditStore } from '../layout-free/stores/edit.js'
 import { useRuntimeStore } from '../layout-free/stores/runtime.js'
-import { captureViewRects, playViewTransitions } from '../layout-free/stores/viewPool.js'
+import {
+  captureViewRects,
+  playViewTransitions,
+  retainViewKeys,
+} from '../layout-free/stores/viewPool.js'
 import { getHostDeps } from '../host-deps.js'
 import { dialog } from '../components/dialog/index.js'
 
@@ -107,7 +111,11 @@ export const useProfileStore = defineStore('layoutProfiles', {
       this.persist()
       config.saveLiveLayout()
       runtime.pruneTabs(collectLeaves(config.live.layout).map((l) => l.id))
-      nextTick(() => playViewTransitions(before))
+      // 过渡期保留：新布局需要的 key 常驻；旧布局独有的 key 等动画结束再销毁
+      nextTick(() => {
+        retainViewKeys(collectDocViewKeys(doc))
+        playViewTransitions(before)
+      })
       runtime.setHint(`已切换到布局「${p.name}」`)
       return true
     },
@@ -163,8 +171,14 @@ export const useProfileStore = defineStore('layoutProfiles', {
         const doc = parseFreeDoc(res.profile.doc)
         if (doc) {
           const config = useConfigStore()
+          const before = captureViewRects()
           applyDocToConfig(config, doc)
           config.saveLiveLayout()
+          runtime.pruneTabs(collectLeaves(config.live.layout).map((l) => l.id))
+          nextTick(() => {
+            retainViewKeys(collectDocViewKeys(doc))
+            playViewTransitions(before)
+          })
         }
       }
       useRuntimeStore().setHint(`布局「${res.profile.name}」已恢复初始内容`)
@@ -252,9 +266,15 @@ export async function profileEditorSave({ profileId, draft, validate }) {
   store.list = res.list
 
   if (profileId === store.activeId) {
+    const before = captureViewRects()
     applyDocToConfig(config, snapshot)
     config.saveLiveLayout()
     runtime.pruneTabs(collectLeaves(config.live.layout).map((l) => l.id))
+    // 保存应用 = 结构真正切换：同样做过渡期保留 + FLIP
+    nextTick(() => {
+      retainViewKeys(collectDocViewKeys(snapshot))
+      playViewTransitions(before)
+    })
     runtime.setHint('布局已保存并应用')
   } else {
     runtime.setHint('布局已保存（未切换；在布局列表中选择后生效）')

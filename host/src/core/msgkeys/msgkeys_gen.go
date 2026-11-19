@@ -28,6 +28,11 @@ const (
 	TopicGuiSelectedDir                   = "gui.selected-dir"
 	TopicGuiShowDialog                    = "gui.show-dialog"
 	TopicGuiDirOpen                       = "gui.dir.open"
+	TopicGuiProjectAdd                    = "gui.project.add"
+	TopicGuiProjectRemove                 = "gui.project.remove"
+	TopicGuiProjectList                   = "gui.project.list"
+	TopicGuiScopeSubscribe                = "gui.scope.subscribe"
+	TopicGuiScopeUnsubscribe              = "gui.scope.unsubscribe"
 	TopicGuiRecentList                    = "gui.recent.list"
 	TopicGuiRecentRemove                  = "gui.recent.remove"
 	TopicGuiConsoleOpen                   = "gui.console.open"
@@ -206,7 +211,6 @@ const (
 	TopicToolNotify                       = "tool-notify"
 	TopicMcpToolsList                     = "mcp-tools-list"
 	TopicMcpToolsCall                     = "mcp-tools-call"
-	TopicMcpToolsWait                     = "mcp-tools-wait"
 	TopicMcpToolsRegister                 = "mcp-tools-register"
 	TopicMcpToolsUnregister               = "mcp-tools-unregister"
 	TopicMcpPromptsList                   = "mcp-prompts-list"
@@ -252,7 +256,6 @@ const (
 // ── 客户端 topic 常量（schema clientTopic；前端 type ↔ 总线相对主题 的键；JS 侧 = MsgClientTopics）──
 const (
 	MsgClientTopicsToolsList     = "tools-list"
-	MsgClientTopicsMcpToolsWait  = "mcp-tools-wait"
 	MsgClientTopicsPromptsList   = "prompts-list"
 	MsgClientTopicsResourcesList = "resources-list"
 )
@@ -393,6 +396,47 @@ const (
 
 	// gui.dir.open · result
 	GuiDirOpenResultOk = "ok"
+
+	// gui.project.add · payload
+	GuiProjectAddPayloadDataDir = "data_dir"
+	GuiProjectAddPayloadWorkDir = "work_dir"
+
+	// gui.project.add · result
+	GuiProjectAddResultOk      = "ok"
+	GuiProjectAddResultProject = "project"
+
+	// gui.project.remove · payload
+	GuiProjectRemovePayloadWorkDir = "work_dir"
+
+	// gui.project.remove · result
+	GuiProjectRemoveResultOk      = "ok"
+	GuiProjectRemoveResultRemoved = "removed"
+
+	// gui.project.list · result
+	GuiProjectListResultOk       = "ok"
+	GuiProjectListResultProjects = "projects"
+
+	// gui.scope.subscribe · payload
+	GuiScopeSubscribePayloadDialogId   = "dialog_id"
+	GuiScopeSubscribePayloadSessionId  = "session_id"
+	GuiScopeSubscribePayloadTaskId     = "task_id"
+	GuiScopeSubscribePayloadToolCallId = "tool_call_id"
+	GuiScopeSubscribePayloadTurnId     = "turn_id"
+	GuiScopeSubscribePayloadWorkDir    = "work_dir"
+
+	// gui.scope.subscribe · result
+	GuiScopeSubscribeResultOk = "ok"
+
+	// gui.scope.unsubscribe · payload
+	GuiScopeUnsubscribePayloadDialogId   = "dialog_id"
+	GuiScopeUnsubscribePayloadSessionId  = "session_id"
+	GuiScopeUnsubscribePayloadTaskId     = "task_id"
+	GuiScopeUnsubscribePayloadToolCallId = "tool_call_id"
+	GuiScopeUnsubscribePayloadTurnId     = "turn_id"
+	GuiScopeUnsubscribePayloadWorkDir    = "work_dir"
+
+	// gui.scope.unsubscribe · result
+	GuiScopeUnsubscribeResultOk = "ok"
 
 	// gui.recent.list · result
 	GuiRecentListResultDefaultDir = "default_dir"
@@ -668,11 +712,13 @@ const (
 	DataUserConfigChangedEventData = "data"
 
 	// data-user-config-refresh · event
+	DataUserConfigRefreshEventDataDir    = "data_dir"
 	DataUserConfigRefreshEventId         = "id"
 	DataUserConfigRefreshEventIds        = "ids"
 	DataUserConfigRefreshEventInstanceId = "instance_id"
 	DataUserConfigRefreshEventList       = "list"
 	DataUserConfigRefreshEventOp         = "op"
+	DataUserConfigRefreshEventWorkDir    = "work_dir"
 
 	// data-prj-config-list · result
 	DataPrjConfigListResultList = "list"
@@ -697,11 +743,13 @@ const (
 	DataPrjConfigDeleteResultOk = "ok"
 
 	// data-prj-config-refresh · event
+	DataPrjConfigRefreshEventDataDir    = "data_dir"
 	DataPrjConfigRefreshEventId         = "id"
 	DataPrjConfigRefreshEventIds        = "ids"
 	DataPrjConfigRefreshEventInstanceId = "instance_id"
 	DataPrjConfigRefreshEventList       = "list"
 	DataPrjConfigRefreshEventOp         = "op"
+	DataPrjConfigRefreshEventWorkDir    = "work_dir"
 
 	// data-prj-security-list · result
 	DataPrjSecurityListResultList = "list"
@@ -726,11 +774,13 @@ const (
 	DataPrjSecurityDeleteResultOk = "ok"
 
 	// data-prj-security-refresh · event
+	DataPrjSecurityRefreshEventDataDir    = "data_dir"
 	DataPrjSecurityRefreshEventId         = "id"
 	DataPrjSecurityRefreshEventIds        = "ids"
 	DataPrjSecurityRefreshEventInstanceId = "instance_id"
 	DataPrjSecurityRefreshEventList       = "list"
 	DataPrjSecurityRefreshEventOp         = "op"
+	DataPrjSecurityRefreshEventWorkDir    = "work_dir"
 
 	// data-prompt-list · result
 	DataPromptListResultList = "list"
@@ -755,11 +805,13 @@ const (
 	DataPromptDeleteResultOk = "ok"
 
 	// data-prompt-refresh · event
+	DataPromptRefreshEventDataDir    = "data_dir"
 	DataPromptRefreshEventId         = "id"
 	DataPromptRefreshEventIds        = "ids"
 	DataPromptRefreshEventInstanceId = "instance_id"
 	DataPromptRefreshEventList       = "list"
 	DataPromptRefreshEventOp         = "op"
+	DataPromptRefreshEventWorkDir    = "work_dir"
 
 	// data-scenario-list · result
 	DataScenarioListResultList = "list"
@@ -788,11 +840,13 @@ const (
 	DataScenarioDeleteResultOk = "ok"
 
 	// data-scenario-refresh · event
+	DataScenarioRefreshEventDataDir    = "data_dir"
 	DataScenarioRefreshEventId         = "id"
 	DataScenarioRefreshEventIds        = "ids"
 	DataScenarioRefreshEventInstanceId = "instance_id"
 	DataScenarioRefreshEventList       = "list"
 	DataScenarioRefreshEventOp         = "op"
+	DataScenarioRefreshEventWorkDir    = "work_dir"
 
 	// data-mcp-list · result
 	DataMcpListResultList = "list"
@@ -823,11 +877,13 @@ const (
 	DataMcpDeleteResultOk = "ok"
 
 	// data-mcp-refresh · event
+	DataMcpRefreshEventDataDir    = "data_dir"
 	DataMcpRefreshEventId         = "id"
 	DataMcpRefreshEventIds        = "ids"
 	DataMcpRefreshEventInstanceId = "instance_id"
 	DataMcpRefreshEventList       = "list"
 	DataMcpRefreshEventOp         = "op"
+	DataMcpRefreshEventWorkDir    = "work_dir"
 
 	// data-memory-list · result
 	DataMemoryListResultList = "list"
@@ -853,11 +909,13 @@ const (
 	DataMemoryDeleteResultOk = "ok"
 
 	// data-memory-refresh · event
+	DataMemoryRefreshEventDataDir    = "data_dir"
 	DataMemoryRefreshEventId         = "id"
 	DataMemoryRefreshEventIds        = "ids"
 	DataMemoryRefreshEventInstanceId = "instance_id"
 	DataMemoryRefreshEventList       = "list"
 	DataMemoryRefreshEventOp         = "op"
+	DataMemoryRefreshEventWorkDir    = "work_dir"
 
 	// data-memory-extract-load · payload
 	DataMemoryExtractLoadPayloadCategory  = "category"
@@ -1543,11 +1601,13 @@ const (
 	LlmSimpleResultText = "text"
 
 	// session-receive · event
+	SessionReceiveEventDataDir    = "data_dir"
 	SessionReceiveEventInstanceId = "instance_id"
 	SessionReceiveEventPayload    = "payload"
 	SessionReceiveEventSession    = "session"
 	SessionReceiveEventTurn       = "turn"
 	SessionReceiveEventType       = "type"
+	SessionReceiveEventWorkDir    = "work_dir"
 
 	// session-complete · event
 	SessionCompleteEventCode         = "code"
@@ -1750,14 +1810,6 @@ const (
 	McpToolsCallResultResultType        = "resultType"
 	McpToolsCallResultStructuredContent = "structuredContent"
 
-	// mcp-tools-wait · payload
-	McpToolsWaitPayloadTaskId     = "task_id"
-	McpToolsWaitPayloadToolCallId = "tool_call_id"
-
-	// mcp-tools-wait · result
-	McpToolsWaitResultTaskId  = "task_id"
-	McpToolsWaitResultWaiting = "waiting"
-
 	// mcp-tools-register · payload
 	McpToolsRegisterPayloadAsync          = "async"
 	McpToolsRegisterPayloadAsyncThreshold = "async_threshold"
@@ -1899,19 +1951,25 @@ const (
 	McpGatewayReloadResultRemovedTools = "removed_tools"
 
 	// mcp-tasks-report · event
-	McpTasksReportEventInstanceId    = "instance_id"
-	McpTasksReportEventParent        = "parent"
-	McpTasksReportEventResultSummary = "result_summary"
-	McpTasksReportEventSession       = "session"
-	McpTasksReportEventState         = "state"
-	McpTasksReportEventTaskId        = "task_id"
-	McpTasksReportEventTool          = "tool"
-	McpTasksReportEventToolCallId    = "tool_call_id"
-	McpTasksReportEventTopSession    = "top_session"
-	McpTasksReportEventTurn          = "turn"
+	McpTasksReportEventContent           = "content"
+	McpTasksReportEventInstanceId        = "instance_id"
+	McpTasksReportEventIsError           = "isError"
+	McpTasksReportEventParent            = "parent"
+	McpTasksReportEventResultType        = "resultType"
+	McpTasksReportEventResultSummary     = "result_summary"
+	McpTasksReportEventSession           = "session"
+	McpTasksReportEventState             = "state"
+	McpTasksReportEventStructuredContent = "structuredContent"
+	McpTasksReportEventTaskId            = "task_id"
+	McpTasksReportEventTool              = "tool"
+	McpTasksReportEventToolCallId        = "tool_call_id"
+	McpTasksReportEventTopSession        = "top_session"
+	McpTasksReportEventTurn              = "turn"
 
 	// mcp-tools-timeout · event
+	McpToolsTimeoutEventBlocking   = "blocking"
 	McpToolsTimeoutEventInstanceId = "instance_id"
+	McpToolsTimeoutEventMode       = "mode"
 	McpToolsTimeoutEventOptions    = "options"
 	McpToolsTimeoutEventReason     = "reason"
 	McpToolsTimeoutEventTaskId     = "task_id"
@@ -2084,6 +2142,7 @@ const (
 	FieldBaseDicts           = "base_dicts"
 	FieldBaseUrl             = "baseUrl"
 	FieldBeforeTurnId        = "before_turn_id"
+	FieldBlocking            = "blocking"
 	FieldBrief               = "brief"
 	FieldBriefTokens         = "brief_tokens"
 	FieldCachedRows          = "cached_rows"
@@ -2231,7 +2290,9 @@ const (
 	FieldPreHookSubject      = "pre_hook_subject"
 	FieldProbe               = "probe"
 	FieldProgress            = "progress"
+	FieldProject             = "project"
 	FieldProjectSpec         = "project_spec"
+	FieldProjects            = "projects"
 	FieldPrompt              = "prompt"
 	FieldPromptTokens        = "prompt_tokens"
 	FieldPrompts             = "prompts"
@@ -2248,6 +2309,7 @@ const (
 	FieldRefreshed           = "refreshed"
 	FieldRegistered          = "registered"
 	FieldReloaded            = "reloaded"
+	FieldRemoved             = "removed"
 	FieldRemovedTools        = "removed_tools"
 	FieldResource            = "resource"
 	FieldResources           = "resources"
@@ -2326,7 +2388,6 @@ const (
 	FieldUserDict            = "user_dict"
 	FieldUserDictPath        = "user_dict_path"
 	FieldValues              = "values"
-	FieldWaiting             = "waiting"
 	FieldWidgetId            = "widget_id"
 	FieldWindow              = "window"
 	FieldWindowId            = "window_id"

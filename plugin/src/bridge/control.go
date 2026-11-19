@@ -17,12 +17,10 @@ func handlePing(_ context.Context, _ *Session, _ json.RawMessage) (any, error) {
 
 func handleHello(_ context.Context, s *Session, args json.RawMessage) (any, error) {
 	var in struct {
-		ID       string          `json:"id"`
-		Name     string          `json:"name"`
-		Version  string          `json:"version"`
-		WorkDir  string          `json:"work_dir"`
-		Features map[string]any  `json:"features"`
-		// Manifest = 插件自读的完整 manifest（PLUGIN-LOAD-1 D12；桥方法字段，非 MQ 主题）。
+		ID       string         `json:"id"`
+		WorkDir  string         `json:"work_dir"`
+		Features map[string]any `json:"features"`
+		// Manifest = 插件内嵌并上报的完整 manifest（桥方法字段，非 MQ 主题）。
 		Manifest json.RawMessage `json:"manifest"`
 	}
 	if err := decode(args, &in); err != nil {
@@ -54,7 +52,7 @@ func handleHello(_ context.Context, s *Session, args json.RawMessage) (any, erro
 	// 身份就绪即注册 sink（不依赖插件先订阅；见 registerSink）。未 hello 不注册。
 	s.srv.registerSink(s)
 
-	// 插件自读的完整 manifest（D12）：先合并再补发 server-ready，保证 UI 首次广播即带 views/statusbar。
+	// 插件内嵌的完整 manifest：先合并再补发 server-ready，保证 UI 首次广播即带 views/statusbar。
 	if len(in.Manifest) > 0 && string(in.Manifest) != "null" {
 		if h := s.srv.pluginHooks(); h.RegisterManifest != nil {
 			if err := h.RegisterManifest(in.ID, in.Manifest); err != nil {

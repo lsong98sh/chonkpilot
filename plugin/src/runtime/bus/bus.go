@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"sync"
 
+	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/topics"
 	"github.com/lsong98sh/chonkpilot-util/mqmatch"
 )
 
@@ -106,6 +107,12 @@ type Options struct {
 	// 兼容保护：传入主题已带该前缀（如 chonk.srv.notify.data-*）则原样透传、不重复加。
 	// 空 = 不加前缀（主题原样注册/派发，handler 收到原主题）。
 	Prefix string
+
+	// Registry 是可选的主题注册表（阶段 3a）：
+	//   - 非 nil 时，On / Subscribe 会把相对主题 pattern 登记进注册表（订阅本身不校验存在性）；
+	//   - 非 nil 且已 Seal 时，Emit / Publish 遇到未注册主题会返回 / 收集错误（不派发）。
+	// nil = 不启用注册表，行为与旧版完全一致。
+	Registry *topics.Registry
 }
 
 // Bus 消息总线门面：
@@ -130,7 +137,7 @@ type Bus interface {
 
 // New 构造进程内内存总线。
 func New(opts Options) (Bus, error) {
-	return newBus(opts.Prefix)
+	return newBusWithOptions(opts)
 }
 
 // 主题段匹配：subjectTokens 对 patternTokens 匹配。

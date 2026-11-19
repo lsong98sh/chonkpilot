@@ -121,3 +121,24 @@ func testTransport(t *testing.T, backend Backend) {
 		t.Fatalf("reverse call: %+v %v", res, err)
 	}
 }
+
+// TestConnWriteTimeout：对端不读时单帧写必须按 WriteTimeout 失败，而不是永久阻塞
+// （2026-11-17；评审 finding 13）。
+func TestConnWriteTimeout(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
+
+	c := newConn(Options{WriteTimeout: 50 * time.Millisecond}, a, NilPrincipal)
+	start := time.Now()
+	err := c.Send(Frame{Kind: KindReq, ID: 1, Name: "plugin.tool.call"})
+	if err == nil {
+		t.Fatal("对端不读时写应超时失败")
+	}
+	if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("err = %v，期望 net.Error timeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("写超时收敛过慢: %s", elapsed)
+	}
+}

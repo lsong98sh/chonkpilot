@@ -8,7 +8,6 @@ package mgr
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -17,9 +16,8 @@ import (
 
 // Manifest 是插件**上报**的完整 manifest（`plugin.hello` 的 `manifest` 字段）。
 //
-// 归属（PLUGIN-LOAD-1 D12）：完整 manifest 不再由宿主读目录里的 plugin.json 得到，
-// 而是插件进程自读（Go：SDK 读 `<插件目录>/manifest.json`；Python/Node：插件自读）后上报；
-// 宿主只校验 `id`（D13），其余字段一律信任。
+// 归属：完整 manifest 由插件**内嵌**（构建期注入 exe，如 Go 的 go:embed）后随 hello 上报；
+// 宿主不读目录里的 manifest 文件，只校验 `id`（D13），其余字段一律信任。
 type Manifest struct {
 	Schema      string `json:"schema"`
 	ID          string `json:"id"`
@@ -85,6 +83,16 @@ type Manifest struct {
 		UI      map[string]any `json:"ui"`
 		Network []string       `json:"network"`
 	} `json:"permissions"`
+
+	// Topics 是插件声明的 MQ 主题（阶段 3a，纯元数据）：宿主在 hello 后以
+	// owner=plugin:<id> 登记到主题注册表；**不强制拦截**插件的 publish/subscribe。
+	Topics []TopicDecl `json:"topics"`
+}
+
+// TopicDecl 是插件声明的一个 MQ 主题（topic + scope）。
+type TopicDecl struct {
+	Topic string `json:"topic"`
+	Scope string `json:"scope"`
 }
 
 // UIAssets 是 webui 资源来源声明（PLUGIN-ASSET-1）。
@@ -162,62 +170,49 @@ type ButtonAction struct {
 
 var idPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
 
-// PluginMeta 是 `plugin.json` 的最小视图（PLUGIN-LOAD-1 D12）：
-// 只承载**启动所需**信息，完整 manifest 由插件进程在 `plugin.hello` 上报。
+// PluginMeta 是 `plugin.ini` 的最小视图（2026-11-18 简化模型）：
+// 插件目录只放 `plugin.ini` + exe，目录名 = 插件 id。
 //
-//	{ "id"?: "remote", "cmd"?: ["chonkpilot-plugin-remote.exe"], "enabled"?: true, "name"?: "...", "icon"?: "..." }
+//	[plugin]
+//	cmd=chonkpilot-plugin-codegraph.exe
+//	args=--foo --bar
 //
-// `cmd` 缺省 = 目录内 `chonkpilot-plugin-<id>.exe`；`enabled` 缺省 = true（仍以 enabled.json 为最终开关）。
+// `cmd` 必填；`args` 可选（空白分隔或 JSON 字符串数组）。name/icon/version 等展示信息
+// 一律由插件在 `plugin.hello` 上报，宿主不再从磁盘读取。
 type PluginMeta struct {
-	ID      string          `json:"id"`
-	Cmd     json.RawMessage `json:"cmd"` // string | []string
-	Enabled *bool           `json:"enabled"`
-	Name    string          `json:"name"`
-	Icon    string          `json:"icon"`
+	ID   string
+	Cmd  string
+	Args []string
 }
 
-// loadPluginMeta 读取一个插件目录的极简 plugin.json（D13：**只校验 ID**）。
+// loadPluginMeta 读取一个插件目录的 `plugin.ini`。
+//
+// 目录 id 必须合法；`cmd` 必填；缺 `plugin.ini` 返回 `os.ErrNotExist`（调用方据此静默跳过）。
 func loadPluginMeta(root, dirID string) (*PluginMeta, error) {
-	raw, err := os.ReadFile(filepath.Join(root, "plugin.json"))
-	if err != nil {
-		return nil, err
-	}
-	var meta PluginMeta
-	if err := json.Unmarshal(raw, &meta); err != nil {
-		return nil, fmt.Errorf("plugin.json 解析失败: %w", err)
-	}
 	if !idPattern.MatchString(dirID) {
 		return nil, fmt.Errorf("id 非法（^[a-z][a-z0-9-]{1,31}$）")
 	}
-	if meta.ID != "" && meta.ID != dirID {
-		return nil, fmt.Errorf("id(%s) 必须等于目录名(%s)", meta.ID, dirID)
+	ini, err := parseINI(filepath.Join(root, "plugin.ini"))
+	if err != nil {
+		return nil, err
 	}
-	meta.ID = dirID
-	return &meta, nil
+	cmd := strings.TrimSpace(ini["plugin"]["cmd"])
+	if cmd == "" {
+		return nil, fmt.Errorf("plugin.ini: [plugin].cmd 必填")
+	}
+	args, err := parseINIArgs(ini["plugin"]["args"])
+	if err != nil {
+		return nil, err
+	}
+	return &PluginMeta{ID: dirID, Cmd: cmd, Args: args}, nil
 }
 
-// command 解析启动命令为 (exe, args)；`cmd` 支持字符串或字符串数组，缺省按目录约定。
+// command 返回启动命令 (exe, args)。
 func (p *PluginMeta) command() (string, []string) {
-	var parts []string
-	if len(p.Cmd) > 0 {
-		var one string
-		var many []string
-		if json.Unmarshal(p.Cmd, &one) == nil {
-			if strings.TrimSpace(one) != "" {
-				parts = []string{strings.TrimSpace(one)}
-			}
-		} else if json.Unmarshal(p.Cmd, &many) == nil {
-			for _, s := range many {
-				if strings.TrimSpace(s) != "" {
-					parts = append(parts, s)
-				}
-			}
-		}
+	if p == nil {
+		return "", nil
 	}
-	if len(parts) == 0 {
-		parts = []string{"chonkpilot-plugin-" + p.ID + ".exe"}
-	}
-	return parts[0], parts[1:]
+	return p.Cmd, p.Args
 }
 
 // normalizeManifest 给**上报的** manifest 补宿主侧默认值（D13：不校验、不拒绝，按上报内容使用）。
@@ -262,8 +257,13 @@ func normalizeManifest(m *Manifest) {
 			a.Style = "icon-text"
 		}
 	}
+	// 主题声明：scope 缺省补 global（仅补默认，不校验；非法 scope 在登记时 log + skip）。
+	for i := range m.Topics {
+		if strings.TrimSpace(m.Topics[i].Scope) == "" {
+			m.Topics[i].Scope = topicScopeGlobal
+		}
+	}
 }
-
 
 // validateAssetsRoot 校验 dir 模式的 root：必须是插件安装目录内的相对子路径。
 func validateAssetsRoot(root string) error {
@@ -294,7 +294,7 @@ func (m *Manifest) configViewID() string {
 	return ""
 }
 
-// launchCommand 是插件维护卡片上展示的「启动命令」（来自极简 plugin.json 的 `cmd`）。
+// launchCommand 是插件维护卡片上展示的「启动命令」（来自 plugin.ini 的 `cmd`）。
 func (p *PluginMeta) launchCommand() string {
 	if p == nil {
 		return ""

@@ -27,6 +27,307 @@ import { currentInstanceId } from './instanceState.js'
 // 回调注册表: { topic: { pre:Set, on:[{cb,order}], post:Set, error:Set, final:Set } }
 const _registry = {}
 
+// ─── 本地主题注册表（阶段 3b）───
+//
+// 与后端 `runtime/topics.Registry` 对称的前端**本地**登记表：
+//   - `topicSpecs`：topic -> { topic, scope, owner, localOnly }（scope 见 TOPIC_SCOPES）；
+//   - `subPatterns`：订阅 pattern -> 引用计数（任一阶段订阅都计入；只用于 seal 校验）；
+//   - `topicsSealed` / `topicValidation`：seal 状态与最近一次校验结果；
+//   - `loggedUnknown`：仅用于「未注册 topic 只告警一次」。
+//
+// 本注册表**不做授权 / 权限拦截**：scope 只是归属元数据，seal 后仅拒绝**未登记**主题的发布。
+
+const TOPIC_SCOPES = ['global', 'workdir', 'instance', 'session', 'local']
+
+/** 控制主题：与后端 registry 内置项对齐（owner=system，scope=global）。 */
+const CONTROL_TOPICS = [
+  'topic-register', 'topic-unregister', 'topic-seal',
+  'topic-registered', 'topic-unregistered', 'topic-register-error', 'topic-validation',
+]
+
+const topicSpecs = new Map()
+const subPatterns = new Map()
+let topicsSealed = false
+let topicValidation = []
+const loggedUnknown = new Set()
+const loggedRemoteUnknown = new Set()
+
+/** 预置控制主题（模块初始化 / reset 时调用）。 */
+function installControlTopics() {
+  for (const topic of CONTROL_TOPICS) {
+    topicSpecs.set(topic, { topic, scope: 'global', owner: 'system', localOnly: false })
+  }
+}
+installControlTopics()
+
+/** 订阅 pattern 计数 +1（pre/on/post/error/final 任一阶段实际新增回调时）。 */
+function trackSub(pattern) {
+  subPatterns.set(pattern, (subPatterns.get(pattern) || 0) + 1)
+}
+
+/** 订阅 pattern 计数 -1（实际移除回调时；计数到 0 删除 pattern）。 */
+function untrackSub(pattern) {
+  const n = subPatterns.get(pattern)
+  if (!n) return
+  if (n <= 1) subPatterns.delete(pattern)
+  else subPatterns.set(pattern, n - 1)
+}
+
+function topicHasWildcard(topic) {
+  return typeof topic === 'string' && (topic.includes('*') || topic.includes('>'))
+}
+
+function splitTopic(s) {
+  return s === '' ? [] : s.split('.')
+}
+
+/** 与 chonkpilot-util/mqmatch 同语义：`*` 恰一段，`>` 吃剩余（含零段）。 */
+function matchTokens(pattern, subject) {
+  if (pattern.length === 0) return subject.length === 0
+  switch (pattern[0]) {
+    case '>':
+      return true
+    case '*':
+      return subject.length > 0 && matchTokens(pattern.slice(1), subject.slice(1))
+    default:
+      return subject.length > 0 && pattern[0] === subject[0] && matchTokens(pattern.slice(1), subject.slice(1))
+  }
+}
+
+function topicMatches(pattern, topic) {
+  return matchTokens(splitTopic(pattern), splitTopic(topic))
+}
+
+/**
+ * 校验订阅 pattern 语法（对齐后端 `validatePattern`）：
+ * 段间 `.` 分隔；`*` / `>` 必须是独立段；`>` 只允许最后一段；不允许空段。
+ * 返回错误文案或 null。
+ */
+function validatePattern(pattern) {
+  if (typeof pattern !== 'string' || pattern === '') return 'pattern 不能为空'
+  const segs = splitTopic(pattern)
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]
+    if (seg === '') return 'pattern 含空段'
+    if (seg === '*') continue
+    if (seg === '>') {
+      if (i !== segs.length - 1) return '`>` 只允许作为最后一段'
+      continue
+    }
+    if (topicHasWildcard(seg)) return '通配符必须是独立段'
+  }
+  return null
+}
+
+/** 校验主题登记载荷（topic 非空、不含通配符；scope 必须是合法值）。返回错误文案或 null。 */
+function validateSpec(topic, scope) {
+  if (typeof topic !== 'string' || topic === '') return 'topic 不能为空'
+  if (topicHasWildcard(topic)) return 'topic 不能包含通配符（* / >）'
+  if (!TOPIC_SCOPES.includes(scope)) return 'scope 非法（允许 global/workdir/instance/session/local）'
+  return null
+}
+
+/**
+ * 批量登记主题（内置 / 前端 local）：**不向后端发注册**，已存在跳过、不覆盖。
+ * 非法条目跳过并 warn；返回成功新增数量。
+ */
+function installTopicSpecs(specs, { owner = 'builtin' } = {}) {
+  if (!Array.isArray(specs)) {
+    console.warn('[mq] installTopicSpecs 需要 spec 数组')
+    return 0
+  }
+  let installed = 0
+  for (const spec of specs) {
+    if (!spec || typeof spec !== 'object') {
+      console.warn('[mq] installTopicSpecs 跳过非法条目:', spec)
+      continue
+    }
+    const topic = typeof spec.topic === 'string' ? spec.topic : ''
+    const scope = typeof spec.scope === 'string' ? spec.scope : ''
+    const err = validateSpec(topic, scope)
+    if (err) {
+      console.warn('[mq] installTopicSpecs 跳过条目 ' + String(topic) + ': ' + err)
+      continue
+    }
+    if (topicSpecs.has(topic)) continue // 不覆盖既有（内置 / 先注册者优先）
+    topicSpecs.set(topic, { topic, scope, owner, localOnly: scope === 'local' })
+    installed++
+  }
+  return installed
+}
+
+/**
+ * 登记一个主题（插件 / 前端 local）。
+ *   - `registerTopic('x', { scope })` 或 `registerTopic({ topic, scope, schema })`；
+ *   - scope 必填：string 形式缺省 `local`；合法值 global/workdir/instance/session/local；
+ *   - 同 owner + 同 scope = 幂等 true；不同 owner（或同 owner 不同 scope）= 冲突 warn false；
+ *   - 成功后，非 localOnly 且 scope !== 'local' → fire-and-forget 发 `topic-register`（不 await）。
+ */
+function registerTopic(topicOrSpec, opts = {}) {
+  let topic = ''
+  let scope
+  let schema
+  if (typeof topicOrSpec === 'string') {
+    topic = topicOrSpec
+    scope = opts.scope !== undefined ? opts.scope : 'local'
+    schema = opts.schema
+  } else if (topicOrSpec && typeof topicOrSpec === 'object') {
+    topic = typeof topicOrSpec.topic === 'string' ? topicOrSpec.topic : ''
+    scope = topicOrSpec.scope !== undefined ? topicOrSpec.scope : opts.scope
+    schema = topicOrSpec.schema !== undefined ? topicOrSpec.schema : opts.schema
+  } else {
+    console.warn('[mq] registerTopic 需要 topic 字符串或 { topic, scope } 对象')
+    return false
+  }
+  const err = validateSpec(topic, scope)
+  if (err) {
+    console.warn('[mq] registerTopic 拒绝 ' + String(topic) + ': ' + err)
+    return false
+  }
+  const owner = opts.owner || 'frontend'
+  const existing = topicSpecs.get(topic)
+  if (existing) {
+    if (existing.owner === owner && existing.scope === scope) return true
+    console.warn(
+      '[mq] registerTopic 冲突：主题 ' + topic + ' 已由 ' + existing.owner +
+      '（scope=' + existing.scope + '）登记，不可被 ' + owner + ' 覆盖',
+    )
+    return false
+  }
+  const localOnly = opts.localOnly === true || scope === 'local'
+  topicSpecs.set(topic, { topic, scope, owner, localOnly })
+  if (!localOnly) {
+    const payload = { topic, scope }
+    if (schema !== undefined) payload.schema = schema
+    // fire-and-forget：控制主题已内置，不会触发递归校验失败。
+    mq.emit('topic-register', payload).catch(() => {})
+  }
+  return true
+}
+
+/**
+ * 反注册本地主题：只删本地条目；订阅表**不删除**（与后端语义一致，既有订阅保留）。
+ * builtin/system 主题拒绝；opts.owner 给出时须匹配。返回 boolean。
+ */
+function unregisterTopic(topic, opts = {}) {
+  const entry = topicSpecs.get(topic)
+  if (!entry) return false
+  if (entry.owner === 'builtin' || entry.owner === 'system') {
+    console.warn('[mq] unregisterTopic 拒绝：主题 ' + topic + ' 是内置主题，不可反注册')
+    return false
+  }
+  if (opts.owner && opts.owner !== entry.owner) {
+    console.warn('[mq] unregisterTopic 拒绝：主题 ' + topic + ' 属于 ' + entry.owner)
+    return false
+  }
+  topicSpecs.delete(topic)
+  if (!entry.localOnly && entry.scope !== 'local') {
+    mq.emit('topic-unregister', { topic }).catch(() => {})
+  }
+  return true
+}
+
+/**
+ * 校验当前订阅 pattern：
+ *   - 精确 pattern 必须已登记；
+ *   - 含 `*` / `>` 的 pattern 必须至少匹配一个已登记 topic；
+ *   - 空 / 非法 pattern 报错。
+ * 返回 `[{ pattern, error }]`。
+ */
+function validateTopics() {
+  const patterns = [...subPatterns.keys()].sort()
+  const registered = [...topicSpecs.keys()]
+  const out = []
+  for (const pattern of patterns) {
+    const syntaxErr = validatePattern(pattern)
+    if (syntaxErr) {
+      out.push({ pattern, error: syntaxErr })
+      continue
+    }
+    if (!topicHasWildcard(pattern)) {
+      if (!topicSpecs.has(pattern)) out.push({ pattern, error: '主题未注册' })
+      continue
+    }
+    if (!registered.some((t) => topicMatches(pattern, t))) {
+      out.push({ pattern, error: '未匹配任何已注册主题' })
+    }
+  }
+  return out
+}
+
+/**
+ * 封存注册表（幂等）：置 sealed、校验既有订阅、向 `topic-seal` 发一条（不 await）。
+ * 返回 Promise 便于测试 / 诊断；校验失败逐条 console.error。
+ */
+function sealTopics() {
+  if (topicsSealed) {
+    return Promise.resolve({
+      ok: topicValidation.length === 0,
+      errors: topicValidation.map((v) => v.pattern + ': ' + v.error),
+    })
+  }
+  topicsSealed = true
+  topicValidation = validateTopics()
+  if (topicValidation.length > 0) {
+    console.error('[mq] topic 校验失败（' + topicValidation.length + ' 项）：')
+    for (const v of topicValidation) console.error('  ' + v.pattern + ': ' + v.error)
+  }
+  return mq.emit('topic-seal', {}).catch((e) => {
+    console.warn('[mq] topic-seal 发送失败:', e)
+    return null
+  })
+}
+
+function listTopics() {
+  return [...topicSpecs.values()]
+    .map((e) => ({ ...e }))
+    .sort((a, b) => (a.topic < b.topic ? -1 : a.topic > b.topic ? 1 : 0))
+}
+
+function topicSpec(topic) {
+  const e = topicSpecs.get(topic)
+  return e ? { ...e } : null
+}
+
+function isTopicRegistered(topic) {
+  return topicSpecs.has(topic)
+}
+
+/** 测试用：清空本地注册表并重新装控制主题；**不碰** `_registry` 的 on 回调。 */
+function resetTopicRegistry() {
+  topicSpecs.clear()
+  subPatterns.clear()
+  topicsSealed = false
+  topicValidation = []
+  loggedUnknown.clear()
+  loggedRemoteUnknown.clear()
+  installControlTopics()
+}
+
+/**
+ * 便捷登记：把前端本地事件名（值可能重复）以 scope='local'、localOnly=true、
+ * owner='frontend' 登记；已登记（如 61 契约 TOPIC_SPECS）不覆盖。
+ */
+function installLocalEventTopics(eventNames) {
+  const values = Array.isArray(eventNames)
+    ? eventNames
+    : (eventNames && typeof eventNames === 'object' ? Object.values(eventNames) : [])
+  const seen = new Set()
+  let installed = 0
+  for (const value of values) {
+    if (typeof value !== 'string' || value === '' || seen.has(value)) continue
+    seen.add(value)
+    if (topicSpecs.has(value)) continue
+    if (topicHasWildcard(value)) {
+      console.warn('[mq] installLocalEventTopics 跳过通配符事件名: ' + value)
+      continue
+    }
+    topicSpecs.set(value, { topic: value, scope: 'local', owner: 'frontend', localOnly: true })
+    installed++
+  }
+  return installed
+}
+
 function getTopic(topic) {
   if (!_registry[topic]) {
     _registry[topic] = {
@@ -161,8 +462,14 @@ function emitRemote(envelope) {
   if (!envelope || typeof envelope !== 'object') return
   const topic = envelope.type || envelope.Type
   const payload = normalizePayload(envelope.payload !== undefined ? envelope.payload : envelope.Payload)
+  // 后端事件不因本地 registry 未登记而丢弃（后端已校验）：只 warn 一次，照常 dispatch。
+  if (!isTopicRegistered(topic) && !loggedRemoteUnknown.has(topic)) {
+    loggedRemoteUnknown.add(topic)
+    console.warn('[mq] 收到未登记的后端主题（后端已校验，照常分发）: ' + topic)
+  }
   dispatch(topic, payload)
   if (topic === 'llm-receive' && payload && typeof payload === 'object' && payload.type) {
+    // 动态子主题（llm-receive.<type>）不单独做本地登记校验，保持既有分发行为。
     dispatch(topic + '.' + payload.type, payload)
   }
 }
@@ -184,8 +491,19 @@ const mq = {
 
   /** 注册 pre 阶段回调（操作开始前）。 */
   pre(topic, callback) {
-    getTopic(topic).pre.add(callback)
-    return () => { getTopic(topic).pre.delete(callback); reclaimTopic(topic) }
+    const entry = getTopic(topic)
+    const added = !entry.pre.has(callback)
+    if (added) {
+      entry.pre.add(callback)
+      trackSub(topic)
+    }
+    let done = false
+    return () => {
+      if (done) return
+      done = true
+      if (entry.pre.delete(callback)) untrackSub(topic)
+      reclaimTopic(topic)
+    }
   },
 
   /**
@@ -198,13 +516,20 @@ const mq = {
     const entry = getTopic(topic)
     const idx = entry.on.findIndex(x => x.cb === callback)
     if (idx >= 0) {
-      entry.on[idx].order = order // 重复注册 → 仅更新 order
+      entry.on[idx].order = order // 重复注册 → 仅更新 order（不重复计数）
     } else {
       entry.on.push({ cb: callback, order })
+      trackSub(topic)
     }
+    let done = false
     const unsub = () => {
+      if (done) return
+      done = true
       const i = entry.on.findIndex(x => x.cb === callback)
-      if (i >= 0) entry.on.splice(i, 1)
+      if (i >= 0) {
+        entry.on.splice(i, 1)
+        untrackSub(topic)
+      }
       reclaimTopic(topic)
     }
     return unsub
@@ -212,20 +537,53 @@ const mq = {
 
   /** 注册 post 阶段回调（操作成功完成后）。 */
   post(topic, callback) {
-    getTopic(topic).post.add(callback)
-    return () => { getTopic(topic).post.delete(callback); reclaimTopic(topic) }
+    const entry = getTopic(topic)
+    const added = !entry.post.has(callback)
+    if (added) {
+      entry.post.add(callback)
+      trackSub(topic)
+    }
+    let done = false
+    return () => {
+      if (done) return
+      done = true
+      if (entry.post.delete(callback)) untrackSub(topic)
+      reclaimTopic(topic)
+    }
   },
 
   /** 注册 error 阶段回调（操作出错时）。 */
   error(topic, callback) {
-    getTopic(topic).error.add(callback)
-    return () => { getTopic(topic).error.delete(callback); reclaimTopic(topic) }
+    const entry = getTopic(topic)
+    const added = !entry.error.has(callback)
+    if (added) {
+      entry.error.add(callback)
+      trackSub(topic)
+    }
+    let done = false
+    return () => {
+      if (done) return
+      done = true
+      if (entry.error.delete(callback)) untrackSub(topic)
+      reclaimTopic(topic)
+    }
   },
 
   /** 注册 final 阶段回调（无论成功失败，始终执行）。 */
   final(topic, callback) {
-    getTopic(topic).final.add(callback)
-    return () => { getTopic(topic).final.delete(callback); reclaimTopic(topic) }
+    const entry = getTopic(topic)
+    const added = !entry.final.has(callback)
+    if (added) {
+      entry.final.add(callback)
+      trackSub(topic)
+    }
+    let done = false
+    return () => {
+      if (done) return
+      done = true
+      if (entry.final.delete(callback)) untrackSub(topic)
+      reclaimTopic(topic)
+    }
   },
 
   /**
@@ -236,6 +594,15 @@ const mq = {
    * 查询类（data-* / filesys.* / gui.* 读写）用 await 收集；事件类忽略返回值。
    */
   async emit(topic, payload, context) {
+    // seal 后未登记主题：只告警一次，不发后端、不本地派发。
+    if (topicsSealed && !isTopicRegistered(topic)) {
+      const message = '[mq] topic 未注册（已 sealed）: ' + topic
+      if (!loggedUnknown.has(topic)) {
+        loggedUnknown.add(topic)
+        console.error(message)
+      }
+      return { payload, results: [], backend: null, errors: [message] }
+    }
     // 统一注入 instance_id（纯前端事件 + 路由到后端的事件；已存在不覆盖，非对象原样）。
     payload = withInstanceId(topic, payload)
     const backendP = publishToBackend(topic, payload, context && context.timeout ? { timeout: context.timeout } : undefined)
@@ -290,11 +657,14 @@ const mq = {
     const entry = _registry[topic]
     if (!entry) return
     const i = entry.on.findIndex(x => x.cb === callback)
-    if (i >= 0) entry.on.splice(i, 1)
+    if (i >= 0) {
+      entry.on.splice(i, 1)
+      untrackSub(topic)
+    }
     reclaimTopic(topic)
   },
 
-  /** 移除 topic 的所有回调。 */
+  /** 移除 topic 的所有回调；订阅 pattern 计数一并清零（与后端 clear 语义一致）。 */
   clear(topic) {
     const entry = _registry[topic]
     if (!entry) return
@@ -304,7 +674,21 @@ const mq = {
     entry.error.clear()
     entry.final.clear()
     delete _registry[topic]
+    subPatterns.delete(topic)
   },
+
+  // ─── 本地主题注册表 API（阶段 3b）───
+  // 全部为本地登记 / 校验，不做通用授权拦截；控制主题已内置（scope=global, owner=system）。
+  installTopicSpecs,
+  registerTopic,
+  unregisterTopic,
+  sealTopics,
+  validateTopics,
+  listTopics,
+  topicSpec,
+  isTopicRegistered,
+  resetTopicRegistry,
+  installLocalEventTopics,
 }
 
 // ─── Vue 指令: v-mq ───

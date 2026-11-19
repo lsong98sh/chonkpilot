@@ -25,6 +25,12 @@ const state = {
   layoutNewDialog: null,
   /** 顶栏动作装配：`{ install(): () => void }`（业务 layout/barActions.js） */
   barActions: null,
+  /**
+   * 前端状态注册表（阶段1）：`{ definitions(), ref(key), getSync(key), set(key, value),
+   * listStateKeys(), onChange(key, cb) }`。
+   * 由主仓 `main.js` 注入（`state: ckStore`）→ `layout-free/stores/keys.js` 动态生成变量清单。
+   */
+  state: null,
 }
 
 /** 注入依赖（只覆盖显式传入的非空项）。 */

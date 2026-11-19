@@ -25,7 +25,6 @@ const (
 // ── 事件常量（值 = frontend/src/events/event-names.js，逐条镜像）──
 const (
 	// Executor 事件（executor → IDE → 前端）
-	MsgLLMToken      = "llm-token"             // LLM 回复文本 token 增量（原 message-chunk type=text）
 	MsgLLMText       = "llm-text"              // LLM 推理思考增量（原 message-chunk type=reasoning）
 	MsgLLMToolCall   = "llm-tool-call"         // LLM 工具调用（原 tool-call）
 	MsgToolResult    = "tool-result"           // 工具结果
@@ -228,23 +227,23 @@ const (
 	MsgContainerClick = "container-click"
 
 	// 工具栏 / 布局
-	MsgWorkdirOpen              = "workdir-open"
-	MsgRecentDirsToggle         = "recent-dirs-toggle"
-	MsgRecentDirSelect          = "recent-dir-select"
-	MsgRecentDirRemove          = "recent-dir-remove"
-	MsgThemeToggle              = "theme-toggle"
-	MsgThemeSelect              = "theme-select"
-	MsgLangToggle               = "lang-toggle"
-	MsgLangSelect               = "lang-select"
-	MsgWindowToggle             = "window-toggle"
-	MsgGUIWindowStatus          = msgkeys.TopicGuiWindowStatus        // 统一窗口控制/查询：payload {command: null|'minimize'|'maximize'|'close'}
-	MsgWindowMaximizedChanged   = msgkeys.TopicWindowMaximizedChanged // 后端执行最大化后广播，同步按钮图标
-	MsgSessionsOpen             = "sessions-open"
-	MsgAnalyzeOpen              = "analyze-open"
-	MsgChatToggle               = "chat-toggle"
-	MsgFiletreeToggle           = "filetree-toggle"
-	MsgTasksToggle              = "tasks-toggle"
-	MsgFiletreeModeToggle       = "filetree-mode-toggle"
-	MsgFiletreeModeSelect       = "filetree-mode-select"
-	MsgFiletreeModeRefresh      = "filetree-mode-refresh"
+	MsgWorkdirOpen            = "workdir-open"
+	MsgRecentDirsToggle       = "recent-dirs-toggle"
+	MsgRecentDirSelect        = "recent-dir-select"
+	MsgRecentDirRemove        = "recent-dir-remove"
+	MsgThemeToggle            = "theme-toggle"
+	MsgThemeSelect            = "theme-select"
+	MsgLangToggle             = "lang-toggle"
+	MsgLangSelect             = "lang-select"
+	MsgWindowToggle           = "window-toggle"
+	MsgGUIWindowStatus        = msgkeys.TopicGuiWindowStatus        // 统一窗口控制/查询：payload {command: null|'minimize'|'maximize'|'close'}
+	MsgWindowMaximizedChanged = msgkeys.TopicWindowMaximizedChanged // 后端执行最大化后广播，同步按钮图标
+	MsgSessionsOpen           = "sessions-open"
+	MsgAnalyzeOpen            = "analyze-open"
+	MsgChatToggle             = "chat-toggle"
+	MsgFiletreeToggle         = "filetree-toggle"
+	MsgTasksToggle            = "tasks-toggle"
+	MsgFiletreeModeToggle     = "filetree-mode-toggle"
+	MsgFiletreeModeSelect     = "filetree-mode-select"
+	MsgFiletreeModeRefresh    = "filetree-mode-refresh"
 )

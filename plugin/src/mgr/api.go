@@ -18,40 +18,6 @@ import (
 	mq "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/bus"
 )
 
-// ── 启用表 ─────────────────────────
-
-func (m *Manager) enabledPath() string {
-	return filepath.Join(m.opts.DataDir, "plugins", "enabled.json")
-}
-
-func (m *Manager) loadEnabled() {
-	raw, err := os.ReadFile(m.enabledPath())
-	if err != nil {
-		return
-	}
-	var m2 map[string]bool
-	if json.Unmarshal(raw, &m2) != nil {
-		return
-	}
-	m.mu.Lock()
-	m.enabled = m2
-	m.mu.Unlock()
-}
-
-func (m *Manager) saveEnabled() {
-	m.mu.Lock()
-	snapshot := make(map[string]bool, len(m.enabled))
-	for k, v := range m.enabled {
-		snapshot[k] = v
-	}
-	m.mu.Unlock()
-	raw, err := json.MarshalIndent(snapshot, "", "  ")
-	if err != nil {
-		return
-	}
-	_ = writeFileAtomic(m.enabledPath(), raw, 0o644)
-}
-
 // ── 管理消息 ─────────────────────────
 
 func (m *Manager) installMessages() {
@@ -157,10 +123,10 @@ func (m *Manager) setEnabled(id string, enabled bool) error {
 	if p == nil {
 		return fmt.Errorf("插件不存在: %s", id)
 	}
-	m.mu.Lock()
-	m.enabled[id] = enabled
-	m.mu.Unlock()
-	m.saveEnabled()
+	// 权威 = plugin_state（宿主 DB）；不再写 DataDir/plugins/enabled.json。
+	if err := m.patchPluginState(id, map[string]any{"enabled": enabled}); err != nil {
+		return fmt.Errorf("plugin_state 写入失败: %w", err)
+	}
 	p.mu.Lock()
 	already := p.enabled
 	p.enabled = enabled
@@ -402,17 +368,25 @@ func (m *Manager) registerManifest(pluginID string, raw json.RawMessage) error {
 		m.setStatus(p, StatusError, fmt.Sprintf("manifest.id(%s) 与插件 id(%s) 不一致", mf.ID, pluginID))
 		return fmt.Errorf("manifest.id(%s) 必须等于插件 id(%s)", mf.ID, pluginID)
 	}
-	if mf.Name == "" {
-		mf.Name = p.Meta.Name
-	}
-	if mf.Icon == "" {
-		mf.Icon = p.Meta.Icon
+	// name/icon 缺失时用 plugin_state 的上次缓存兜底（不再读 plugin.json）。
+	if mf.Name == "" || mf.Icon == "" {
+		if row, ok, err := m.stateStore().Get(pluginID); err == nil && ok {
+			if mf.Name == "" {
+				mf.Name = stateString(row["name"])
+			}
+			if mf.Icon == "" {
+				mf.Icon = stateString(row["icon"])
+			}
+		}
 	}
 	normalizeManifest(&mf)
+	// 插件声明的 topics 登记（纯元数据；失败只 log，不阻塞 hello）。
+	m.registerPluginTopics(pluginID, mf.Topics)
 	p.mu.Lock()
 	p.Manifest = &mf
 	p.ui = mf.uiPayload()
 	p.mu.Unlock()
+	m.recordHelloState(pluginID, &mf)
 	m.signalHello(p)
 	m.publishRegistered(p)
 	return nil
@@ -739,9 +713,13 @@ func (m *Manager) UIAssetVersion(id string) string {
 
 // pluginExe 返回插件可执行文件路径（与 runOnce 同口径；PATH 上的解释器按原样返回）。
 func (m *Manager) pluginExe(p *Plugin) string {
-	exe, _ := p.Meta.command()
+	p.mu.Lock()
+	meta := p.Meta
+	root := p.Root
+	p.mu.Unlock()
+	exe, _ := meta.command()
 	if !filepath.IsAbs(exe) && (strings.ContainsAny(exe, `/\`) || strings.HasSuffix(strings.ToLower(exe), ".exe")) {
-		exe = filepath.Join(p.Root, exe)
+		exe = filepath.Join(root, exe)
 	}
 	return exe
 }

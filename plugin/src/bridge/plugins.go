@@ -32,7 +32,7 @@ type PluginHooks struct {
 	UnregisterMCP func(ctx context.Context, pluginID string) error
 	// RegisterUI 登记/覆盖插件 UI（视图/菜单/状态栏）。
 	RegisterUI func(pluginID string, payload json.RawMessage)
-	// RegisterManifest 接收插件在 `plugin.hello` 上报的完整 manifest（PLUGIN-LOAD-1 D12）；
+	// RegisterManifest 接收插件内嵌并在 `plugin.hello` 上报的完整 manifest；
 	// 宿主只校验 id，返回错误 = hello 失败（插件进程退出）。
 	RegisterManifest func(pluginID string, payload json.RawMessage) error
 	// Status 接收插件自报状态（running / degraded / error）。

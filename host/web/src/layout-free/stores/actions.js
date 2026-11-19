@@ -1,14 +1,15 @@
-import { h } from 'vue'
+import { h, nextTick } from 'vue'
 import { useConfigStore } from './config'
 import { useRuntimeStore } from './runtime'
 import { useEditStore } from './edit'
 import { useKeysStore } from './keys'
 import { getDialog, getEditorSaveHook, saveLayoutDoc } from '../deps.js'
 import LfDialogView from '../views/LfDialogView.vue'
+import { panel } from '../components/panel/index.js'
 import { getView, viewLabel } from '../config/views'
-import { hasViewTarget } from './viewPool'
+import { hasViewTarget, retainViewKeys } from './viewPool'
 import { regionKind } from '../utils/regions'
-import { collectLeaves, findLeaf, findNode } from '../utils/layout'
+import { collectDocViewKeys, collectLeaves, findLeaf, findNode } from '../utils/layout'
 
 /**
  * 布局域**内部动作**（G-89，2026-10-31）：
@@ -78,6 +79,151 @@ export function closeTopDialog() {
   const ids = Array.from(dialogHandles.keys())
   const last = ids[ids.length - 1]
   if (last) dialogHandles.get(last)?.close()
+}
+
+/* ── 浮层面板（Panel） ────────────────────────────────── */
+
+/**
+ * 逻辑 panelId -> 管理器句柄（同名面板只存在一个；关闭时自动回收）。
+ * Panel 与 dialog 的差异：无蒙板、点外部不关闭、点击激活即置顶。
+ */
+const panelHandles = new Map()
+
+/** 只保留显式给出的选项（undefined 不得覆盖 DefaultPanelOptions 的缺省值）。 */
+function compactOptions(obj) {
+  const out = {}
+  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v
+  return out
+}
+
+function panelHandleOf(p) {
+  const key = p && (p.panelId || p.id)
+  return key ? panelHandles.get(key) ?? null : null
+}
+
+/**
+ * 打开浮层面板（内容 = view）。`panelId` 相同且已打开 → 只激活置顶，不重复打开。
+ *
+ * @param {object} p
+ * @param {string} [p.panelId] 逻辑 id（省略 = 管理器自编号；用于 toggle / 重复打开判定）
+ * @param {string} p.viewKey view 注册表 key
+ * @param {string} [p.instanceKey]
+ * @param {object} [p.params]
+ * @param {string} [p.label] / [p.title]
+ * @param {number} [p.x] / [p.y] 初始位置（省略 = 级联）
+ * @param {number|string} [p.width] / [p.height] 初始尺寸
+ * @param {boolean} [p.resizable] / [p.draggable] / [p.minimizable] / [p.maximizable] / [p.closable]
+ * @returns {string|null} 逻辑 panelId（可用于 closePanel / togglePanel）
+ */
+export function openPanel(p) {
+  if (!p || !p.viewKey) return null
+  if (p.panelId) {
+    const existing = panelHandles.get(p.panelId)
+    if (existing) {
+      existing.focus()
+      return p.panelId
+    }
+  }
+  const runtime = useRuntimeStore()
+  const title = p.title || p.label || viewLabel(p.viewKey)
+  const handle = panel.showView(
+    {
+      viewKey: p.viewKey,
+      instanceKey: p.instanceKey ?? null,
+      params: p.params ?? {},
+      label: p.label ?? '',
+    },
+    compactOptions({
+      title,
+      x: p.x,
+      y: p.y,
+      width: p.width,
+      height: p.height,
+      minWidth: p.minWidth,
+      minHeight: p.minHeight,
+      maxWidth: p.maxWidth,
+      maxHeight: p.maxHeight,
+      className: p.className,
+      resizable: p.resizable === undefined ? undefined : p.resizable !== false,
+      draggable: p.draggable === undefined ? undefined : p.draggable !== false,
+      minimizable: p.minimizable === undefined ? undefined : p.minimizable !== false,
+      maximizable: p.maximizable === undefined ? undefined : p.maximizable !== false,
+      closable: p.closable === undefined ? undefined : p.closable !== false,
+    }),
+  )
+  if (!handle) return null
+  const key = p.panelId || handle.id
+  panelHandles.set(key, handle)
+  // 用户经 ✕ 关闭 / 程序 close 都会回收映射（幂等）
+  handle.onClose(() => {
+    if (panelHandles.get(key) === handle) panelHandles.delete(key)
+  })
+  runtime.setHint(`面板已打开：${title}`)
+  return key
+}
+
+export function closePanel(p) {
+  const handle = panelHandleOf(p)
+  if (!handle) return false
+  handle.close()
+  return true
+}
+
+/** 已打开 → 关闭；未打开 → 按 p 打开（p 需带 viewKey）。 */
+export function togglePanel(p) {
+  const handle = panelHandleOf(p)
+  if (handle) {
+    handle.close()
+    return null
+  }
+  return openPanel(p)
+}
+
+export function showPanel(p) {
+  const handle = panelHandleOf(p)
+  if (!handle) return false
+  handle.show()
+  return true
+}
+
+export function hidePanel(p) {
+  const handle = panelHandleOf(p)
+  if (!handle) return false
+  handle.hide()
+  return true
+}
+
+export function minimizePanel(p) {
+  const handle = panelHandleOf(p)
+  if (!handle) return false
+  handle.minimize()
+  return true
+}
+
+export function maximizePanel(p) {
+  const handle = panelHandleOf(p)
+  if (!handle) return false
+  handle.maximize()
+  return true
+}
+
+export function restorePanel(p) {
+  const handle = panelHandleOf(p)
+  if (!handle) return false
+  handle.restore()
+  return true
+}
+
+export function focusPanel(p) {
+  const handle = panelHandleOf(p)
+  if (!handle) return false
+  handle.focus()
+  return true
+}
+
+export function closeAllPanels() {
+  panel.closeAll()
+  panelHandles.clear()
 }
 
 /* ── 标签页：自由 tab 容器 ─────────────────────────────── */
@@ -244,6 +390,8 @@ export async function saveEditor() {
   const res = config.save()
   if (res.ok) {
     runtime.pruneTabs(collectLeaves(config.live.layout).map((l) => l.id))
+    // 保存 = 结构真正切换：新布局需要的 key 常驻，旧独有 view 待过渡期后销毁
+    nextTick(() => retainViewKeys(collectDocViewKeys(config.live)))
     // 落库（§3.9 / P3③）：`gui.ui.save { layout: { free } }` → prj 配置 `layout.free`。
     // 落库失败 → **保持编辑器打开**并提示（§6「编辑器保存时后端失败」：live 已生效但没入库）。
     const wrote = await saveLayoutDoc(config.live)

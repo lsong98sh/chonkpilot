@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/topics"
 )
 
 type handlerEntry struct {
@@ -22,6 +24,7 @@ type handlerEntry struct {
 	v1    bool   // true = v1 Handler（仅收 payload，不写回）
 	h     Handler
 	vh    VHandler
+	regID uint64 // 注册表订阅 id（0 = 未启用注册表）
 }
 
 type wildSub struct {
@@ -36,11 +39,16 @@ type internalBus struct {
 	wild   []wildSub                 // 含通配的主题 → handler（* / >，全主题）
 	nextID uint64
 	closed bool
+	reg    *topics.Registry // 可选主题注册表（nil = 旧行为）
 }
 
-func newBus(prefix string) (Bus, error) {
-	return &internalBus{prefix: prefix, subs: make(map[string][]handlerEntry)}, nil
+
+func newBusWithOptions(opts Options) (Bus, error) {
+	return &internalBus{prefix: opts.Prefix, subs: make(map[string][]handlerEntry), reg: opts.Registry}, nil
 }
+
+// TopicRegistry 返回注入的主题注册表（nil = 未启用）。供宿主 / 桥按需取用。
+func (b *internalBus) TopicRegistry() *topics.Registry { return b.reg }
 
 // Prefix 返回总线命名空间前缀（未注入 = 空串）。
 func (b *internalBus) Prefix() string { return b.prefix }
@@ -82,7 +90,13 @@ func (b *internalBus) addEntry(subject string, e handlerEntry) {
 
 func (b *internalBus) allocSub(subject string) *internalSub {
 	b.nextID++
-	return &internalSub{bus: b, subject: subject, id: b.nextID}
+	sub := &internalSub{bus: b, subject: subject, id: b.nextID}
+	// 注册表只记录 pattern（相对形式）；订阅先于 topic 注册是允许的，Seal 时统一校验。
+	if b.reg != nil {
+		sub.reg = b.reg
+		sub.regID = b.reg.AddSubscription(b.handlerSubject(subject))
+	}
+	return sub
 }
 
 // On v2 订阅：order 升序执行（同 order 按注册序）。注册按全主题（补前缀），
@@ -98,7 +112,7 @@ func (b *internalBus) On(subject string, order int, h VHandler) (Sub, error) {
 		return nil, errClosed
 	}
 	sub := b.allocSub(full)
-	b.addEntry(full, handlerEntry{id: sub.id, order: order, vh: h})
+	b.addEntry(full, handlerEntry{id: sub.id, order: order, vh: h, regID: sub.regID})
 	return sub, nil
 }
 
@@ -114,7 +128,7 @@ func (b *internalBus) Subscribe(subject string, h Handler) (Sub, error) {
 		return nil, errClosed
 	}
 	sub := b.allocSub(full)
-	b.addEntry(full, handlerEntry{id: sub.id, v1: true, h: h})
+	b.addEntry(full, handlerEntry{id: sub.id, v1: true, h: h, regID: sub.regID})
 	return sub, nil
 }
 
@@ -158,6 +172,14 @@ func (b *internalBus) Emit(ctx context.Context, subject string, payload any) *Fu
 		}
 	}
 	f := newFuture(v)
+	// 注册表发布校验：未 sealed → 放行；sealed 且未注册 → 收集错误并立即完成（不派发）。
+	if b.reg != nil {
+		if err := b.reg.AllowPublish(v.Subject); err != nil {
+			v.Errors = append(v.Errors, err)
+			f.resolve()
+			return f
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		v.Errors = append(v.Errors, err)
 		f.resolve()
@@ -210,6 +232,11 @@ func (b *internalBus) dispatch(ctx context.Context, subject string, v *Value, e 
 
 // Publish v1 兼容：fire-and-forget（内部 = Emit 不 await；已关闭返回 errClosed）。
 func (b *internalBus) Publish(subject string, payload []byte) error {
+	if b.reg != nil {
+		if err := b.reg.AllowPublish(b.handlerSubject(b.fullSubject(subject))); err != nil {
+			return err
+		}
+	}
 	b.mu.RLock()
 	closed := b.closed
 	b.mu.RUnlock()
@@ -227,6 +254,20 @@ func (b *internalBus) Close() error {
 		return nil
 	}
 	b.closed = true
+	if b.reg != nil {
+		for _, es := range b.subs {
+			for _, e := range es {
+				if e.regID != 0 {
+					b.reg.RemoveSubscription(e.regID)
+				}
+			}
+		}
+		for _, w := range b.wild {
+			if w.entry.regID != 0 {
+				b.reg.RemoveSubscription(w.entry.regID)
+			}
+		}
+	}
 	b.subs = make(map[string][]handlerEntry)
 	b.wild = nil
 	return nil
@@ -264,9 +305,15 @@ type internalSub struct {
 	bus     *internalBus
 	subject string
 	id      uint64
+	reg     *topics.Registry // nil = 本总线未启用注册表
+	regID   uint64
 }
 
 func (s *internalSub) Unsubscribe() error {
 	s.bus.unsubscribe(s.subject, s.id)
+	if s.reg != nil {
+		s.reg.RemoveSubscription(s.regID)
+		s.reg = nil
+	}
 	return nil
 }

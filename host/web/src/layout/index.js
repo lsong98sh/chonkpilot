@@ -18,7 +18,21 @@ import { createLayoutEngine } from '../layout-free/engine.js'
 import { createLayoutTranslator, setLayoutTranslator } from './i18n.js'
 import { createLayoutPersist } from './persist.js'
 import { profileEditorSave, useProfileStore } from './profiles.js'
-import { openTabs, toggleAreaVisible } from '../layout-free/stores/actions.js'
+import {
+  openTabs,
+  toggleAreaVisible,
+  openPanel,
+  closePanel,
+  togglePanel,
+  hidePanel,
+  showPanel,
+  minimizePanel,
+  maximizePanel,
+  restorePanel,
+  focusPanel,
+  closeAllPanels,
+} from '../layout-free/stores/actions.js'
+import { panel } from '../layout-free/components/panel/index.js'
 import { setLayoutDeps } from '../layout-free/deps.js'
 import { getHostDeps } from '../host-deps.js'
 import mq from '../utils/mq.js'
@@ -61,8 +75,14 @@ export function setupLayoutEngine(app) {
     components: { Icon, SplitPanel },
     /** 去重：复用宿主既有全局对话框服务（不再自建 DialogManager） */
     dialog,
+    /** 宿主前端状态注册表（阶段1）：layout-free 变量 key 从它动态生成 / 读写。 */
+    state: deps.state,
   })
   engine.install(app)
+
+  // 浮层面板（Panel）：拿宿主 app 上下文 —— 面板内容经 `<LfViewHost>` 挂载，
+  // 视图内用到的全局组件（`LfIcon` 等）需要 appContext 才能解析。
+  panel.setApp(app)
 
   // 布局档案（UILAYOUT-2 / WIN-026）：编辑器保存钩子（档案动作由宿主组件直调）
   setLayoutDeps({ editorSaveHook: profileEditorSave })
@@ -75,7 +95,21 @@ export function setupLayoutEngine(app) {
       engine,
       persist,
       profiles: useProfileStore(),
-      actions: { openTabs, toggleAreaVisible },
+      panel,
+      actions: {
+        openTabs,
+        toggleAreaVisible,
+        openPanel,
+        closePanel,
+        togglePanel,
+        hidePanel,
+        showPanel,
+        minimizePanel,
+        maximizePanel,
+        restorePanel,
+        focusPanel,
+        closeAllPanels,
+      },
     }
   }
   return engine
@@ -90,3 +124,6 @@ export function getLayoutEngine() {
 export function getLayoutPersist() {
   return persist
 }
+
+/** 浮层面板服务（无蒙板浮层，内容经 `<LfViewHost>` 挂载；API 与 `dialog` 同形）。 */
+export { panel }

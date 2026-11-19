@@ -482,19 +482,20 @@ function captureHideSnapshot(nextVisible) {
 onUpdated(() => {
   const sig = childSignature()
   if (sig !== lastChildSig) {
-    // 显隐变化：先把「刚被隐藏」子区的当前占比写回配置（UILAYOUT-2 快照），
-    // 配置更新后由下方「配置占比变化」分支做权威重量测。
+    // 显隐变化：先把「刚被隐藏」子区的当前占比写回配置（UILAYOUT-2 快照）。
     const nextVisible = visibleIdSet()
-    const snapped = captureHideSnapshot(nextVisible)
+    captureHideSnapshot(nextVisible)
     lastVisibleIds = nextVisible
     lastChildSig = sig
     Object.keys(paneSizes).forEach((k) => {
       if (!props.node.children.some((c) => c.id === k)) delete paneSizes[k]
     })
-    if (!snapped) {
-      markRatiosKnown()
-      measure(true)
-    }
+    // 显隐变化必须**当场**按可见子集重量测，不能等「配置 sizes 变化」再触发：
+    // 像素尺寸已知时模板不读 `node.sizes`，尚未收起的可见子区不会因配置变化重渲染
+    // → 没有第二次 onUpdated，隐藏后剩余区域会保持旧像素（不扩展）。
+    // 快照已写回时先记账（用新 sizes），避免下一次更新又把这次重量测判成「配置变化」。
+    markRatiosKnown()
+    measure(true)
     return
   }
   // 配置 `sizes` 变了（≠ 用户拖拽自己写回的那份）→ 权威化：按新占比重量测（幂等，不改配置）

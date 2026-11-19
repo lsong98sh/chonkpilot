@@ -13,7 +13,7 @@ import (
 
 func newTestBus(t *testing.T) *internalBus {
 	t.Helper()
-	b, err := newBus("")
+	b, err := newBusWithOptions(Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

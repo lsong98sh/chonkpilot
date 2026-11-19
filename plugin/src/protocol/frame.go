@@ -77,6 +77,8 @@ type Options struct {
 	MaxConns      int // 服务端缺省 64
 	// InboundQueue 是单连接入站队列长度（慢消费者丢帧）；缺省 256。
 	InboundQueue int
+	// WriteTimeout 是单帧写入上限（对端不读时不得永久阻塞写线程）；缺省 10s。
+	WriteTimeout time.Duration
 	Logf         func(format string, args ...any)
 }
 
@@ -85,6 +87,7 @@ const (
 	DefaultMaxFrameBytes = 64 << 20
 	DefaultMaxConns      = 64
 	DefaultInboundQueue  = 256
+	DefaultWriteTimeout  = 10 * time.Second
 )
 
 // ErrClosed 是连接已关闭。
@@ -105,6 +108,9 @@ func (o *Options) normalize() {
 	}
 	if o.InboundQueue <= 0 {
 		o.InboundQueue = DefaultInboundQueue
+	}
+	if o.WriteTimeout <= 0 {
+		o.WriteTimeout = DefaultWriteTimeout
 	}
 }
 
@@ -388,6 +394,11 @@ func (c *conn) write(f Frame) error {
 	case <-c.closed:
 		return ErrClosed
 	default:
+	}
+	// 单帧写 deadline（2026-11-17）：对端不读时 Write 会永久阻塞；超时返回错误，
+	// 由调用方（Call/发送方）收敛。每次写前重设，避免空闲后的旧 deadline 误伤下一次写。
+	if d := c.opts.WriteTimeout; d > 0 {
+		_ = c.nc.SetWriteDeadline(time.Now().Add(d))
 	}
 	_, err = c.nc.Write(b)
 	return err

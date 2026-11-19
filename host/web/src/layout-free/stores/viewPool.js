@@ -10,7 +10,10 @@
  *   - key = `${viewKey}|${instanceKey ?? ''}`（与页签稳定 key 同口径）；
  *   - 同一 key 有多个落点时**以最后一次注册为准**（重复打开同一单例时只有激活项拿得到）；
  *   - 槽位卸载只清「仍指向自己」的落点，避免把新槽位误清；
- *   - 已请求过的 key **常驻**（落到池内停车场隐藏保活），会话期内不主动释放。
+ *   - **过渡期保留**：布局切换 / 保存应用后，新布局需要的 key 常驻；
+ *     旧布局独有的 key 先保留 `VIEW_TRANSITION_MS`（DOM 仍参与 FLIP），
+ *     到期仍无落点才从池中移除（组件卸载 → MQ 订阅 / 定时器 / iframe 释放）；
+ *   - 同一布局内的页签 / 区域类型切换**不调用**保留策略 → 仍按「全渲染 + v-show」保活。
  */
 import { reactive } from 'vue'
 
@@ -27,6 +30,84 @@ export const viewPool = reactive({
   mounts: {},
 })
 
+/** 布局切换过渡期：旧布局独有 view 在 DOM 更新后保留多久再销毁（比 FLIP 200ms 略长） */
+export const VIEW_TRANSITION_MS = 240
+
+/** key -> setTimeout 句柄（待销毁；非响应式，仅诊断/取消用） */
+const disposeTimers = new Map()
+
+/**
+ * 立即销毁池内一个 key（卸载组件 → 触发 onBeforeUnmount）。
+ * - 当前仍有落点（布局切回 / key 又被使用）→ **不销毁**；
+ * - 否则从 `viewPool.keys` 移除（v-for 卸载）并防御性删除 targets。
+ * @returns {boolean} 是否真正移除
+ */
+export function disposeViewKey(key) {
+  if (!key) return false
+  cancelDispose(key)
+  if (viewPool.targets[key]) return false
+  const idx = viewPool.keys.indexOf(key)
+  if (idx < 0) return false
+  viewPool.keys.splice(idx, 1)
+  return true
+}
+
+/**
+ * 取消一个待销毁 timer（幂等）。
+ * @returns {boolean} 是否确实取消了 pending timer
+ */
+export function cancelDispose(key) {
+  const timer = disposeTimers.get(key)
+  if (timer === undefined) return false
+  clearTimeout(timer)
+  disposeTimers.delete(key)
+  return true
+}
+
+/** 诊断：当前等待销毁的 key 列表 */
+export function pendingDisposals() {
+  return Array.from(disposeTimers.keys())
+}
+
+/**
+ * 布局切换 / 保存应用后的「保留策略」。
+ *
+ * @param {Set<string>|string[]} keys 新布局需要保留的池 key 集合
+ * @param {{ delay?: number }} [opts]
+ * @returns {{ kept: string[], scheduled: string[] }}
+ *   kept = 当前保留（在集合内 / 仍有落点）；
+ *   scheduled = 本次新安排的待销毁 key。
+ *
+ * 幂等：同一 key 已有 timer 不重复排；期间 `registerViewTarget` 会取消 timer。
+ */
+export function retainViewKeys(keys, { delay = VIEW_TRANSITION_MS } = {}) {
+  const keep = keys instanceof Set ? keys : new Set(keys || [])
+  const kept = []
+  const scheduled = []
+  // 快照：timer 回调里会改 viewPool.keys
+  for (const key of [...viewPool.keys]) {
+    if (keep.has(key)) {
+      cancelDispose(key)
+      kept.push(key)
+      continue
+    }
+    if (viewPool.targets[key]) {
+      // 不在新布局文档里但此刻仍有落点（运行期页签 / 抽屉等）→ 保留
+      cancelDispose(key)
+      kept.push(key)
+      continue
+    }
+    if (disposeTimers.has(key)) continue
+    const timer = setTimeout(() => {
+      disposeTimers.delete(key)
+      disposeViewKey(key)
+    }, delay)
+    disposeTimers.set(key, timer)
+    scheduled.push(key)
+  }
+  return { kept, scheduled }
+}
+
 /** 池内实例每次真正挂载时 +1（诊断计数；不参与业务） */
 export function bumpViewMount(viewKey) {
   if (!viewKey) return
@@ -35,6 +116,8 @@ export function bumpViewMount(viewKey) {
 
 export function registerViewTarget(key, el, viewRef) {
   if (!key || !el) return
+  // 过渡期内布局切回 / key 又被使用：立刻取消待销毁
+  cancelDispose(key)
   viewPool.targets[key] = { el, viewRef }
   if (!viewPool.keys.includes(key)) viewPool.keys.push(key)
 }
@@ -48,6 +131,8 @@ export function unregisterViewTarget(key, el) {
 
 /** 应用退出 / 池卸载：清空全部落点与常驻 key（下次挂载按需重来） */
 export function resetViewPool() {
+  for (const timer of disposeTimers.values()) clearTimeout(timer)
+  disposeTimers.clear()
   viewPool.targets = {}
   viewPool.keys = []
   viewPool.mounts = {}

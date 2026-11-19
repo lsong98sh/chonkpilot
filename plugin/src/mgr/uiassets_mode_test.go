@@ -106,7 +106,7 @@ func TestUIAssetResponseResource(t *testing.T) {
 	}})
 	p := runningPlugin("demo", "1.0.0")
 	p.Root = t.TempDir()
-	p.Meta.Cmd = []byte(`"demo.exe"`) // 文件不存在 → 资源读取失败
+	p.Meta.Cmd = "demo.exe" // 文件不存在 → 资源读取失败
 	m.plugins["demo"] = p
 	if _, found, err := m.UIAsset(context.Background(), "demo", "a.html"); found || err == nil {
 		t.Fatalf("非 PE/不存在 exe 应未命中且有 err: found=%v err=%v", found, err)
