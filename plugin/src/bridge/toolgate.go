@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/buscall"
 )
 
 // ── `plugin/v1/tools.call` 准入校验（docs/spec/40-roadmap/49-待实现项.md §2.19）────────────
@@ -158,11 +160,15 @@ func (s *Server) toolFace(ctx context.Context, instanceID string) (map[string]st
 	}
 	qctx, cancel := context.WithTimeout(ctx, toolFaceTimeout)
 	defer cancel()
-	v := s.opts.Bus.Emit(qctx, topicToolsList, map[string]any{"instance_id": instanceID}).Wait()
-	if err := v.Err(); err != nil {
+	// buscall（req_id 回执，2026-11-19 总线 promise 退场）：mcp-tools-list 由 mqadapter
+	// Subscribe 的 handler 回执（或总线 Emit 自动信封回执兼容层）。
+	c := buscall.New(s.opts.Bus)
+	defer c.Close()
+	res, err := c.CallWithTimeout(qctx, toolFaceTimeout, topicToolsList, map[string]any{"instance_id": instanceID})
+	if err != nil {
 		return nil, err
 	}
-	names := toolNames(v.Result)
+	names := toolNames(res)
 
 	s.faceMu.Lock()
 	if s.faces == nil {

@@ -42,7 +42,6 @@ type internalBus struct {
 	reg    *topics.Registry // 可选主题注册表（nil = 旧行为）
 }
 
-
 func newBusWithOptions(opts Options) (Bus, error) {
 	return &internalBus{prefix: opts.Prefix, subs: make(map[string][]handlerEntry), reg: opts.Registry}, nil
 }
@@ -157,6 +156,13 @@ func (b *internalBus) match(subject string) []handlerEntry {
 // Emit 派发：按 (order, 注册序) 同步执行全部订阅者，共享 *Value；
 // 返回 *Future（进程内同步派发完成即 resolve；errors 恒收集，不 reject）。
 // 匹配用全主题（自动补前缀）；Value.Subject 与 handler subject 为去前缀后的相对形式。
+//
+// req_id 信封自动回执（2026-11-19 总线 promise 退场的第一步兼容层）：载荷带顶层
+// `req_id` 且非应答信封（无顶层 ok+result/error，见 isReplyEnvelope）时，派发完成后
+// 若订阅者写回了 Result / 收集了 Errors，则按 `{req_id, ok, result|error}` 发布回**同主题**
+// ——既有「handler 写 v.Result」的服务端（llm-server 12 文件、mgr/api 等）零改动即完成
+// req_id 回执化；客户端统一走 buscall。后续批次删除 v.Result 写回与 Future 后本兼容层
+// 成为唯一路径。
 func (b *internalBus) Emit(ctx context.Context, subject string, payload any) *Future {
 	full := b.fullSubject(subject)
 	v := &Value{Subject: b.handlerSubject(full)}
@@ -194,11 +200,86 @@ func (b *internalBus) Emit(ctx context.Context, subject string, payload any) *Fu
 		f.resolve()
 		return f
 	}
+	// req_id 信封回执的请求捕获（dispatch 前取，避免 handler 内再发消息改写判定）。
+	reqID := replyRequestID(v)
 	for _, e := range entries {
 		b.dispatch(ctx, v.Subject, v, e)
 	}
+	if reqID != "" && len(entries) > 0 {
+		b.replyIfResult(v, reqID)
+	}
 	f.resolve()
 	return f
+}
+
+// replyRequestID 返回载荷顶层 req_id（请求信封判定：非应答形状才回执——应答已带
+// ok+result/error，再回执会自激回环，与 persist.isLoopbackReply / buscall 同口径）。
+// 注意：**请求**载荷带 req_id 但**没有**顶层 ok（buscall 客户端只注入 req_id）；
+// 请求恰好含顶层 ok 时按「ok 且带 result/error 之一」判应答（同 isLoopbackReply）。
+func replyRequestID(v *Value) string {
+	if len(v.Payload) == 0 || v.Payload[0] != '{' {
+		return ""
+	}
+	var hdr struct {
+		ReqID  string          `json:"req_id"`
+		OK     *bool           `json:"ok"`
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(v.Payload, &hdr) != nil || hdr.ReqID == "" {
+		return ""
+	}
+	if hdr.OK != nil && (hdr.Result != nil || hdr.Error != nil) {
+		return "" // 应答信封：不再回执
+	}
+	return hdr.ReqID
+}
+
+// replyIfResult 在订阅者写回 Result / 收集 Errors 时按 req_id 信封应答回同主题。
+// 应答以**纯 fire-and-forget Emit**发出（其载荷是信封形状 → replyRequestID 判定不再回执，
+// 不递归）；无写回（事件类请求）不回执。
+func (b *internalBus) replyIfResult(v *Value, reqID string) {
+	hasResult := v.Result != nil
+	hasErrs := len(v.Errors) > 0
+	if !hasResult && !hasErrs {
+		return
+	}
+	resp := map[string]any{"req_id": reqID, "ok": !hasErrs}
+	if hasErrs {
+		msgs := make([]string, 0, len(v.Errors))
+		for _, e := range v.Errors {
+			msgs = append(msgs, e.Error())
+		}
+		resp["error"] = strings.Join(msgs, "; ")
+	} else {
+		resp["result"] = v.Result
+	}
+	if raw, err := json.Marshal(resp); err == nil {
+		b.emitFireAndForget(v.Subject, raw)
+	}
+}
+
+// emitFireAndForget 发布一条应答信封（不经 Emit 的回执分支：信封载荷自带 ok+result，
+// replyRequestID 判定为应答 → 不再回执；仍走订阅表正常派发以维持既有通道语义）。
+func (b *internalBus) emitFireAndForget(subject string, payload []byte) {
+	full := b.fullSubject(subject)
+	vv := &Value{Subject: b.handlerSubject(full), Payload: payload}
+	if b.reg != nil {
+		if err := b.reg.AllowPublish(vv.Subject); err != nil {
+			return
+		}
+	}
+	b.mu.RLock()
+	entries := b.match(full)
+	closed := b.closed
+	b.mu.RUnlock()
+	if closed {
+		return
+	}
+	ctx := context.Background()
+	for _, e := range entries {
+		b.dispatch(ctx, vv.Subject, vv, e)
+	}
 }
 
 // EmitAsync 在后台派发一条消息（不等待订阅者完成）；用于「命令类」两次 publish：

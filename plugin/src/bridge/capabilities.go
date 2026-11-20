@@ -3,9 +3,12 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"time"
 
 	mq "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/bus"
+	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/buscall"
 	msgkeys "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/topics"
 )
 
@@ -215,7 +218,8 @@ func registerMQCapabilities(reg *Registry, bus mq.Bus) {
 }
 
 // forwardMQ 把一个桥方法调用原样转发到既有 MQ 主题：命令类且未带 `request_id` → 两次 publish
-// （立即 ack，完成/错误走事件主题）；否则 Emit + 等待结果。
+// （立即 ack，完成/错误走事件主题）；否则 buscall 按 req_id 回执等待（2026-11-19 总线
+// promise 退场；服务端经总线 Emit 自动信封回执兼容层应答）。
 //
 // 抽成公共入口的原因：`plugin/v1/tools.call` 由桥入口单独接管做准入校验
 // （toolgate.go，49 §2.19），放行后必须与其它映射**逐字同语义**转发。
@@ -224,16 +228,34 @@ func forwardMQ(ctx context.Context, bus mq.Bus, topic string, command bool, args
 		if ae, ok := bus.(asyncEmitter); ok {
 			ae.EmitAsync(ctx, topic, args)
 		} else {
-			go func() { _ = bus.Emit(ctx, topic, args) }()
+			go func() { _ = bus.Publish(topic, args) }()
 		}
 		return map[string]any{"accepted": true, "topic": topic}, nil
 	}
-	v := bus.Emit(ctx, topic, args).Wait()
-	if err := v.Err(); err != nil {
+	// 载荷注入 req_id（复用已有的 request_id 键，或生成新 req_id）→ buscall 回执。
+	var payload map[string]any
+	if len(args) > 0 {
+		_ = json.Unmarshal(args, &payload)
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	if _, ok := payload["request_id"]; !ok {
+		if _, ok2 := payload["req_id"]; !ok2 {
+			payload["req_id"] = fmt.Sprintf("fwd-%d", time.Now().UnixNano())
+		}
+	}
+	c := buscall.New(bus)
+	defer c.Close()
+	res, err := c.CallWithTimeout(ctx, forwardMQTimeout, topic, payload)
+	if err != nil {
 		return nil, &Error{Code: CodeInternal, Msg: err.Error()}
 	}
-	return v.Result, nil
+	return res, nil
 }
+
+// forwardMQTimeout 转发调用的回执等待上限（对齐桥调用 15s 缺省）。
+const forwardMQTimeout = 15 * time.Second
 
 func hasRequestID(args json.RawMessage) bool {
 	if len(args) == 0 {

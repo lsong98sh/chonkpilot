@@ -52,6 +52,15 @@ func newGateHarness(t *testing.T, face ...map[string]any) *gateHarness {
 	if _, err := bus.On(topicToolsList, 0, func(_ context.Context, _ string, v *mq.Value) error {
 		var body map[string]any
 		_ = json.Unmarshal(v.Payload, &body)
+		// 只计「请求」载荷：总线自动信封回执的应答（顶层 ok+result）不计入 list 计数。
+		if _, hasOK := body["ok"]; hasOK {
+			if _, hasRes := body["result"]; hasRes {
+				return nil
+			}
+			if _, hasErr := body["error"]; hasErr {
+				return nil
+			}
+		}
 		inst, _ := body["instance_id"].(string)
 		h.mu.Lock()
 		h.lists++
@@ -72,6 +81,15 @@ func newGateHarness(t *testing.T, face ...map[string]any) *gateHarness {
 	if _, err := bus.On(topicToolsCall, 0, func(_ context.Context, _ string, v *mq.Value) error {
 		var body map[string]any
 		_ = json.Unmarshal(v.Payload, &body)
+		// 只计「请求」载荷：总线自动信封回执的应答（顶层 ok+result）不计入转发计数。
+		if _, hasOK := body["ok"]; hasOK {
+			if _, hasRes := body["result"]; hasRes {
+				return nil
+			}
+			if _, hasErr := body["error"]; hasErr {
+				return nil
+			}
+		}
 		h.mu.Lock()
 		h.calls = append(h.calls, body)
 		h.mu.Unlock()
