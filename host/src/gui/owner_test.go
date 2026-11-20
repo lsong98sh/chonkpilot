@@ -7,7 +7,6 @@
 package gui
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -127,7 +126,7 @@ func TestOwnerMirrorFromTurnEvents(t *testing.T) {
 	env := newOwnerTestEnv(t, bus)
 
 	emit := func(typ, session, instance, turn string) {
-		bus.Emit(context.Background(), typ, []byte(`{"session":"`+session+
+		bus.Publish(typ, []byte(`{"session":"`+session+
 			`","instance_id":"`+instance+`","turn":"`+turn+`"}`))
 	}
 
@@ -169,7 +168,7 @@ func TestOwnerTurnEpochGuardsRelease(t *testing.T) {
 	bus := newTestBus(t)
 	env := newOwnerTestEnv(t, bus)
 	emit := func(typ, turn string) {
-		bus.Emit(context.Background(), typ, []byte(`{"session":"s-epoch","instance_id":"inst-a","turn":"`+turn+`"}`))
+		bus.Publish(typ, []byte(`{"session":"s-epoch","instance_id":"inst-a","turn":"`+turn+`"}`))
 	}
 	emit(msgkeys.TopicSessionTurnStart, "t-1")
 	emit(msgkeys.TopicSessionTurnStart, "t-2") // 新一轮已起（如 inbox 排队被消费）

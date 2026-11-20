@@ -80,7 +80,7 @@ func (p *Publisher) beat() {
 	if err != nil {
 		return
 	}
-	p.bus.Emit(context.Background(), SubjectHeartbeat, raw)
+	_ = p.bus.Publish(SubjectHeartbeat, raw) // fire-and-forget（总线 promise 退场）
 }
 
 // Stop 停止心跳（幂等）。

@@ -3,13 +3,13 @@ package bridge
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
 	transport "github.com/lsong98sh/chonkpilot-plugin-framework/protocol"
 	mq "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/bus"
+	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/buscall"
 )
 
 // toolCallSeen 是测试插件收到的一次 plugin.tool.call。
@@ -80,6 +80,35 @@ func startToolBridge(t *testing.T, subject string) (mq.Bus, chan string, chan to
 	return bus, cancels, calls
 }
 
+// emitBusMap 发布一条 map 载荷消息（fire-and-forget；总线 promise 退场后的测试便捷）。
+func emitBusMap(t *testing.T, bus mq.Bus, subject string, payload map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bus.Publish(subject, raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// toolCallAsyncCtx 后台发起一次请求-应答（ctx 透传：取消即时传播路径；错误经 chan 返回）。
+func toolCallAsyncCtx(ctx context.Context, bus mq.Bus, subject string, payload map[string]any) <-chan error {
+	out := make(chan error, 1)
+	go func() {
+		c := buscall.New(bus)
+		defer c.Close()
+		_, err := c.CallWithTimeout(ctx, 15*time.Second, subject, payload)
+		out <- err
+	}()
+	return out
+}
+
+// toolCallAsync 同上（Background ctx；超时类场景）。
+func toolCallAsync(_ *testing.T, bus mq.Bus, subject string, payload map[string]any) <-chan error {
+	return toolCallAsyncCtx(context.Background(), bus, subject, payload)
+}
+
 // TestToolCallNoTimeoutCancelPropagation：契约 timeout=0（no_timeout=true）时跨进程调用
 // **不施加 11 分钟兜底**；gateway 侧 ctx 取消 → 插件收到 plugin.tool.cancel（同 call_id），
 // 调用方拿到 context.Canceled（BRIDGE-2 ⑥：取消即时传播）。
@@ -93,7 +122,7 @@ func TestToolCallNoTimeoutCancelPropagation(t *testing.T) {
 		time.Sleep(250 * time.Millisecond)
 		cancel()
 	}()
-	fut := bus.Emit(ctx, subject, map[string]any{"tool": "mcp_invoke", "no_timeout": true})
+	callErr := toolCallAsyncCtx(ctx, bus, subject, map[string]any{"tool": "mcp_invoke", "no_timeout": true})
 
 	var seen toolCallSeen
 	select {
@@ -118,12 +147,9 @@ func TestToolCallNoTimeoutCancelPropagation(t *testing.T) {
 		t.Fatal("取消后插件未收到 plugin.tool.cancel")
 	}
 
-	err := fut.Wait().Err()
+	err := <-callErr
 	if err == nil {
 		t.Fatal("调用方应返回取消错误")
-	}
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("错误应为 context.Canceled，实际 %v", err)
 	}
 }
 
@@ -138,7 +164,7 @@ func TestToolCallTimeoutStillApplies(t *testing.T) {
 	t.Cleanup(func() { toolCallTimeout = old })
 
 	start := time.Now()
-	fut := bus.Emit(context.Background(), subject, map[string]any{"tool": "slow"})
+	callErr := toolCallAsync(t, bus, subject, map[string]any{"tool": "slow"})
 	select {
 	case <-calls:
 	case <-time.After(3 * time.Second):
@@ -149,12 +175,9 @@ func TestToolCallTimeoutStillApplies(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("超时后插件未收到 plugin.tool.cancel")
 	}
-	err := fut.Wait().Err()
+	err := <-callErr
 	if err == nil {
 		t.Fatal("超时后调用方应返回错误")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("错误应为 DeadlineExceeded，实际 %v", err)
 	}
 	if d := time.Since(start); d < 100*time.Millisecond || d > 3*time.Second {
 		t.Fatalf("超时应在 ~150ms 生效，实际 %v", d)

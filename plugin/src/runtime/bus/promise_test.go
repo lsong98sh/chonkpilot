@@ -1,4 +1,7 @@
-// promise 内核单测（61-消息一览 §9.1：order/Result/Errors 收集/恒 accept/v1 兼容）。
+// bus 内核单测（promise 退场后形态：纯 pub/sub + req_id 自动信封回执，2026-11-19）。
+//
+// 覆盖：order 执行序 / error+panic 收集与回执 / v1-v2 混用 / 通配排序 / 退订 /
+// 关闭语义 / 载荷形态归一 / 并发发布 / Value 辅助（自动回执层的行为面在 emit_reply_test）。
 package bus
 
 import (
@@ -8,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func newTestBus(t *testing.T) *internalBus {
@@ -40,39 +42,17 @@ func TestOrderExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	b.Emit(context.Background(), "t.x", nil).Wait()
+	if err := b.Publish("t.x", nil); err != nil {
+		t.Fatal(err)
+	}
 	want := []string{"A", "D", "B", "C"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("order exec = %v, want %v", got, want)
 	}
 }
 
-// TestResultWriteback handler 写回 Result，await 取回。
-func TestResultWriteback(t *testing.T) {
-	b := newTestBus(t)
-	if _, err := b.On("req.one", 0, func(_ context.Context, subject string, v *Value) error {
-		v.Result = map[string]any{"echo": subject, "payload": string(v.Payload)}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	f := b.Emit(context.Background(), "req.one", []byte("ping"))
-	select {
-	case <-f.Done():
-	case <-time.After(time.Second):
-		t.Fatal("future not resolved")
-	}
-	v := f.Wait()
-	if v.Err() != nil {
-		t.Fatal(v.Err())
-	}
-	res, _ := v.Result.(map[string]any)
-	if res["echo"] != "req.one" || res["payload"] != "ping" {
-		t.Fatalf("result = %v", v.Result)
-	}
-}
-
-// TestErrorsCollectedAccept error+panic 收集进 Errors，后续 handler 照跑、恒 accept。
+// TestErrorsCollectedAccept error+panic 收集进 Errors，后续 handler 照跑
+// （自动回执层在有 req_id 时转失败应答；无 req_id 事件静默收集）。
 func TestErrorsCollectedAccept(t *testing.T) {
 	b := newTestBus(t)
 	e1 := errors.New("boom")
@@ -90,35 +70,15 @@ func TestErrorsCollectedAccept(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	v := b.Emit(context.Background(), "e.t", nil).Wait() // 不 reject，正常返回
-	if v.Err() == nil || v.Err() != e1 {
-		t.Fatalf("first error = %v", v.Err())
-	}
-	if len(v.Errors) != 2 {
-		t.Fatalf("errors = %v", v.Errors)
-	}
-	if v.Result != "ok" {
-		t.Fatalf("result = %v（后续 handler 应照跑）", v.Result)
+	if err := b.Publish("e.t", nil); err != nil {
+		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(order, []string{"1", "2", "3"}) {
 		t.Fatalf("exec order = %v", order)
 	}
 }
 
-// TestCanceledCtx ctx 取消 → 错误收集进 Errors（恒 accept）。
-func TestCanceledCtx(t *testing.T) {
-	b := newTestBus(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	ran := false
-	b.On("c.t", 0, func(context.Context, string, *Value) error { ran = true; return nil })
-	v := b.Emit(ctx, "c.t", nil).Wait()
-	if ran || v.Err() == nil {
-		t.Fatalf("ran=%v err=%v", ran, v.Err())
-	}
-}
-
-// TestV1CompatMixed v1 Subscribe/Publish 与 v2 On/Emit 混用同一主题。
+// TestV1CompatMixed v1 Subscribe/Publish 与 v2 On 混用同一主题。
 func TestV1CompatMixed(t *testing.T) {
 	b := newTestBus(t)
 	var v1got []string
@@ -131,10 +91,6 @@ func TestV1CompatMixed(t *testing.T) {
 	if !reflect.DeepEqual(v1got, []string{"m.t=hi"}) {
 		t.Fatalf("v1 got = %v", v1got)
 	}
-	v := b.Emit(context.Background(), "m.t", "hi2").Wait()
-	if v.Result != "v2-ok" || !reflect.DeepEqual(v1got, []string{"m.t=hi", "m.t=hi2"}) {
-		t.Fatalf("v=%+v v1got=%v", v, v1got)
-	}
 }
 
 // TestWildcardOrder 通配与精确订阅统一按 order 排序。
@@ -144,7 +100,9 @@ func TestWildcardOrder(t *testing.T) {
 	b.On("a.>", 1, func(context.Context, string, *Value) error { got = append(got, "wild1"); return nil })
 	b.On("a.b", 0, func(context.Context, string, *Value) error { got = append(got, "exact0"); return nil })
 	b.On("a.>", 2, func(context.Context, string, *Value) error { got = append(got, "wild2"); return nil })
-	b.Emit(context.Background(), "a.b", nil).Wait()
+	if err := b.Publish("a.b", nil); err != nil {
+		t.Fatal(err)
+	}
 	if !reflect.DeepEqual(got, []string{"exact0", "wild1", "wild2"}) {
 		t.Fatalf("got = %v", got)
 	}
@@ -158,7 +116,7 @@ func TestUnsubscribe(t *testing.T) {
 	s2, _ := b.On("u.>", 0, func(context.Context, string, *Value) error { n++; return nil })
 	_ = s1.Unsubscribe()
 	_ = s2.Unsubscribe()
-	b.Emit(context.Background(), "u.t", nil).Wait()
+	_ = b.Publish("u.t", nil)
 	if n != 0 {
 		t.Fatalf("after unsubscribe n = %d", n)
 	}
@@ -179,37 +137,27 @@ func TestCloseSemantics(t *testing.T) {
 	if err := b.Publish("x", nil); err != errClosed {
 		t.Fatalf("Publish err = %v", err)
 	}
-	v := b.Emit(context.Background(), "x", nil).Wait()
-	if v.Err() != errClosed {
-		t.Fatalf("Emit err = %v", v.Err())
-	}
 }
 
-// TestPayloadKinds 载荷形态（nil/[]byte/string/map/struct）归一为 JSON payload。
+// TestPayloadKinds 载荷形态（bytes）直通 payload（map/struct 形态已随 Emit 退场；
+// Publish 只收 bytes，调用方自行序列化）。
 func TestPayloadKinds(t *testing.T) {
 	b := newTestBus(t)
 	var got map[string]string
 	b.On("p.t", 0, func(_ context.Context, _ string, v *Value) error { return v.JSON(&got) })
-	b.Emit(context.Background(), "p.t", map[string]string{"k": "v"}).Wait()
+	if err := b.Publish("p.t", []byte(`{"k":"v"}`)); err != nil {
+		t.Fatal(err)
+	}
 	if got["k"] != "v" {
-		t.Fatalf("map payload got %v", got)
-	}
-	type P struct {
-		A string `json:"a"`
-	}
-	var got2 P
-	b.On("p.t2", 0, func(_ context.Context, _ string, v *Value) error { return v.JSON(&got2) })
-	b.Emit(context.Background(), "p.t2", P{A: "x"}).Wait()
-	if got2.A != "x" {
-		t.Fatalf("struct payload got %+v", got2)
+		t.Fatalf("payload got %v", got)
 	}
 }
 
-// TestConcurrentEmit 并发发布线程安全（-race 下验证；handler 顺序各自保持）。
-func TestConcurrentEmit(t *testing.T) {
+// TestConcurrentPublish 并发发布线程安全（-race 下验证；handler 顺序各自保持）。
+func TestConcurrentPublish(t *testing.T) {
 	b := newTestBus(t)
 	var total int64
-	b.On("cc.t", 0, func(_ context.Context, _ string, v *Value) error {
+	b.On("cc.t", 0, func(context.Context, string, *Value) error {
 		atomic.AddInt64(&total, 1)
 		return nil
 	})
@@ -219,7 +167,7 @@ func TestConcurrentEmit(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 100; i++ {
-				b.Emit(context.Background(), "cc.t", nil).Wait()
+				_ = b.Publish("cc.t", nil)
 			}
 		}()
 	}

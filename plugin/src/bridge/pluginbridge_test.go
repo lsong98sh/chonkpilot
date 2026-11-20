@@ -10,6 +10,7 @@ import (
 
 	transport "github.com/lsong98sh/chonkpilot-plugin-framework/protocol"
 	mq "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/bus"
+	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/buscall"
 )
 
 func TestPluginBridgeFlow(t *testing.T) {
@@ -122,18 +123,18 @@ func TestPluginBridgeFlow(t *testing.T) {
 	}
 
 	// 5. 事件过滤：命中
-	bus.Emit(ctx, "session-receive", map[string]any{"instance_id": "gui-1", "text": "a"}).Wait()
+	emitBusMap(t, bus, "session-receive", map[string]any{"instance_id": "gui-1", "text": "a"})
 	f := recvFrame(t, events, 2*time.Second)
 	if f.Name != "session-receive" {
 		t.Fatalf("event name=%q", f.Name)
 	}
 
 	// 未命中（实例不同）→ 不投递
-	bus.Emit(ctx, "session-receive", map[string]any{"instance_id": "gui-2"}).Wait()
+	emitBusMap(t, bus, "session-receive", map[string]any{"instance_id": "gui-2"})
 	mustNoFrame(t, events, 300*time.Millisecond)
 
 	// 未命中（主题不同）→ 不投递
-	bus.Emit(ctx, "task-updated", map[string]any{"instance_id": "gui-1"}).Wait()
+	emitBusMap(t, bus, "task-updated", map[string]any{"instance_id": "gui-1"})
 	mustNoFrame(t, events, 300*time.Millisecond)
 
 	// 6. 实例保护
@@ -176,12 +177,16 @@ func TestPluginBridgeFlow(t *testing.T) {
 	if err != nil || !res.OK {
 		t.Fatalf("tool bind: %+v %v", res, err)
 	}
-	v := bus.Emit(ctx, "ext-tool-call", map[string]any{"name": "demo"}).Wait()
-	if v.Err() != nil {
-		t.Fatalf("ext tool err: %v", v.Err())
-	}
-	if m, _ := v.Result.(map[string]any); m["echo"] != "tool-ok" {
-		t.Fatalf("ext tool result=%+v", v.Result)
+	{
+		c := buscall.New(bus)
+		defer c.Close()
+		res, err := c.CallWithTimeout(ctx, 5*time.Second, "ext-tool-call", map[string]any{"name": "demo"})
+		if err != nil {
+			t.Fatalf("ext tool err: %v", err)
+		}
+		if m, _ := res.(map[string]any); m["echo"] != "tool-ok" {
+			t.Fatalf("ext tool result=%+v", res)
+		}
 	}
 
 	// 10. filter 注册（只登记，执行链 B1）

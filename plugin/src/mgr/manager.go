@@ -1005,9 +1005,12 @@ func (m *Manager) broadcast(topic string, payload any) {
 	if m.opts.Bus == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	m.opts.Bus.Emit(ctx, topic, payload)
+	// fire-and-forget（总线 promise 退场，2026-11-19）：插件管理面事件无应答方。
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	_ = m.opts.Bus.Publish(topic, raw)
 }
 
 func (m *Manager) publishRegistered(p *Plugin) {

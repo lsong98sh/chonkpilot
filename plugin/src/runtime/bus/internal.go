@@ -153,63 +153,42 @@ func (b *internalBus) match(subject string) []handlerEntry {
 	return all
 }
 
-// Emit 派发：按 (order, 注册序) 同步执行全部订阅者，共享 *Value；
-// 返回 *Future（进程内同步派发完成即 resolve；errors 恒收集，不 reject）。
+// Publish 发布（fire-and-forget；请求载荷带 req_id 时自动信封回执）：
+// 按主题匹配收集订阅者 → 按 (order, 注册序) 稳定排序 → 同步逐 handler 执行
+// （顺序 = 发布顺序；同一次派发内共享同一 *Value：handler 可写回 Result / 收集 Errors）。
 // 匹配用全主题（自动补前缀）；Value.Subject 与 handler subject 为去前缀后的相对形式。
 //
-// req_id 信封自动回执（2026-11-19 总线 promise 退场的第一步兼容层）：载荷带顶层
-// `req_id` 且非应答信封（无顶层 ok+result/error，见 isReplyEnvelope）时，派发完成后
-// 若订阅者写回了 Result / 收集了 Errors，则按 `{req_id, ok, result|error}` 发布回**同主题**
-// ——既有「handler 写 v.Result」的服务端（llm-server 12 文件、mgr/api 等）零改动即完成
-// req_id 回执化；客户端统一走 buscall。后续批次删除 v.Result 写回与 Future 后本兼容层
-// 成为唯一路径。
-func (b *internalBus) Emit(ctx context.Context, subject string, payload any) *Future {
+// req_id 信封自动回执（2026-11-19 总线 promise 退场）：载荷带顶层 `req_id` 且非应答
+// 信封（无顶层 ok+result/error）时，派发完成后若订阅者写回了 Result / 收集了 Errors，
+// 则按 `{req_id, ok, result|error}` 发布回**同主题**——既有「handler 写 v.Result」的
+// 服务端（llm-server 12 文件、mgr/api 等 ~100 处）零改动即完成 req_id 回执化；
+// 客户端统一走 buscall。
+func (b *internalBus) Publish(subject string, payload []byte) error {
 	full := b.fullSubject(subject)
-	v := &Value{Subject: b.handlerSubject(full)}
-	switch p := payload.(type) {
-	case nil:
-	case []byte:
-		v.Payload = p
-	case string:
-		v.Payload = []byte(p)
-	default:
-		if raw, err := json.Marshal(p); err == nil {
-			v.Payload = raw
-		}
-	}
-	f := newFuture(v)
-	// 注册表发布校验：未 sealed → 放行；sealed 且未注册 → 收集错误并立即完成（不派发）。
+	v := &Value{Subject: b.handlerSubject(full), Payload: payload}
+	// 注册表发布校验：未 sealed → 放行；sealed 且未注册 → 返回错误（不派发）。
 	if b.reg != nil {
 		if err := b.reg.AllowPublish(v.Subject); err != nil {
-			v.Errors = append(v.Errors, err)
-			f.resolve()
-			return f
+			return err
 		}
-	}
-	if err := ctx.Err(); err != nil {
-		v.Errors = append(v.Errors, err)
-		f.resolve()
-		return f
 	}
 	b.mu.RLock()
 	entries := b.match(full)
 	closed := b.closed
 	b.mu.RUnlock()
 	if closed {
-		v.Errors = append(v.Errors, errClosed)
-		f.resolve()
-		return f
+		return errClosed
 	}
 	// req_id 信封回执的请求捕获（dispatch 前取，避免 handler 内再发消息改写判定）。
 	reqID := replyRequestID(v)
+	ctx := context.Background()
 	for _, e := range entries {
 		b.dispatch(ctx, v.Subject, v, e)
 	}
 	if reqID != "" && len(entries) > 0 {
 		b.replyIfResult(v, reqID)
 	}
-	f.resolve()
-	return f
+	return nil
 }
 
 // replyRequestID 返回载荷顶层 req_id（请求信封判定：非应答形状才回执——应答已带
@@ -236,8 +215,8 @@ func replyRequestID(v *Value) string {
 }
 
 // replyIfResult 在订阅者写回 Result / 收集 Errors 时按 req_id 信封应答回同主题。
-// 应答以**纯 fire-and-forget Emit**发出（其载荷是信封形状 → replyRequestID 判定不再回执，
-// 不递归）；无写回（事件类请求）不回执。
+// 应答以**纯派发**发出（信封载荷自带 ok+result → replyRequestID 判定为应答，
+// 不再回执、不递归）；无写回（事件类请求）不回执。
 func (b *internalBus) replyIfResult(v *Value, reqID string) {
 	hasResult := v.Result != nil
 	hasErrs := len(v.Errors) > 0
@@ -259,7 +238,7 @@ func (b *internalBus) replyIfResult(v *Value, reqID string) {
 	}
 }
 
-// emitFireAndForget 发布一条应答信封（不经 Emit 的回执分支：信封载荷自带 ok+result，
+// emitFireAndForget 发布一条应答信封（不经 Publish 的回执分支：信封载荷自带 ok+result，
 // replyRequestID 判定为应答 → 不再回执；仍走订阅表正常派发以维持既有通道语义）。
 func (b *internalBus) emitFireAndForget(subject string, payload []byte) {
 	full := b.fullSubject(subject)
@@ -282,15 +261,8 @@ func (b *internalBus) emitFireAndForget(subject string, payload []byte) {
 	}
 }
 
-// EmitAsync 在后台派发一条消息（不等待订阅者完成）；用于「命令类」两次 publish：
-// 先 ack 受理，完成 / 错误由后续事件主题回传。实现不在 Bus 接口内（可选能力）。
-func (b *internalBus) EmitAsync(ctx context.Context, subject string, payload any) {
-	go func() {
-		_ = b.Emit(ctx, subject, payload)
-	}()
-}
-
-// dispatch 执行单个订阅者；panic / error → 收集进 v.Errors（不中断后续）。
+// dispatch 执行单个订阅者；panic / error → 收集进 v.Errors（不中断后续；
+// 有 req_id 请求时由自动回执层转为失败应答）。
 func (b *internalBus) dispatch(ctx context.Context, subject string, v *Value, e handlerEntry) {
 	if e.v1 {
 		defer func() {
@@ -309,23 +281,6 @@ func (b *internalBus) dispatch(ctx context.Context, subject string, v *Value, e 
 	if err := e.vh(ctx, subject, v); err != nil {
 		v.Errors = append(v.Errors, err)
 	}
-}
-
-// Publish v1 兼容：fire-and-forget（内部 = Emit 不 await；已关闭返回 errClosed）。
-func (b *internalBus) Publish(subject string, payload []byte) error {
-	if b.reg != nil {
-		if err := b.reg.AllowPublish(b.handlerSubject(b.fullSubject(subject))); err != nil {
-			return err
-		}
-	}
-	b.mu.RLock()
-	closed := b.closed
-	b.mu.RUnlock()
-	if closed {
-		return errClosed
-	}
-	b.Emit(context.Background(), subject, payload)
-	return nil
 }
 
 func (b *internalBus) Close() error {

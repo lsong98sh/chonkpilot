@@ -121,7 +121,7 @@ func waitEvt(ch <-chan transport.Frame, timeout time.Duration) *transport.Frame 
 
 func publishBus(t *testing.T, bus mq.Bus, topic, payload string) {
 	t.Helper()
-	bus.Emit(context.Background(), topic, []byte(payload)).Wait()
+	_ = bus.Publish(topic, []byte(payload))
 }
 
 // TestPluginSinkRegisteredAfterHello：hello（带 work_dir）后注册 sink —— Kind=Plugin、

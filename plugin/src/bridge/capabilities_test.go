@@ -26,7 +26,7 @@ func fakeKVResponder(t *testing.T, bus mq.Bus, topic string, result map[string]a
 			return nil
 		}
 		out, _ := json.Marshal(map[string]any{"req_id": env.ReqID, "ok": true, "result": result})
-		go func() { _ = bus.Emit(context.Background(), topic, out) }()
+		go func() { _ = bus.Publish(topic, out) }()
 		return nil
 	})
 	if err != nil {
@@ -313,7 +313,7 @@ func TestConfigUserSetThenGetRoundTrip(t *testing.T) {
 	stored := map[string]any{}
 	reply := func(topic string, reqID string, result map[string]any) {
 		out, _ := json.Marshal(map[string]any{"req_id": reqID, "ok": true, "result": result})
-		go func() { _ = bus.Emit(context.Background(), topic, out) }()
+		go func() { _ = bus.Publish(topic, out) }()
 	}
 	subscribeRequest := func(topic string, fn func(reqID string, env map[string]any)) {
 		if _, err := bus.On(topic, 0, func(_ context.Context, _ string, v *mq.Value) error {

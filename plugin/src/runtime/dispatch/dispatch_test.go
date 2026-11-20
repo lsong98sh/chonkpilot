@@ -4,7 +4,6 @@
 package dispatch
 
 import (
-	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -54,7 +53,7 @@ func newTestDispatcher(t *testing.T, opts Options) (mq.Bus, *Dispatcher) {
 }
 
 func emit(bus mq.Bus, topic string, payload string) {
-	bus.Emit(context.Background(), topic, []byte(payload)).Wait()
+	_ = bus.Publish(topic, []byte(payload))
 }
 
 // TestAllowAllDeliversToAll：未注入 Policy（缺省 AllowAll）+ 两 sink → 两个都收到。

@@ -38,6 +38,9 @@ func (s *Server) bindToolSubject(sess *Session, subject string) error {
 	if s.tools == nil {
 		s.tools = make(map[string]*toolOwner)
 	}
+	if s.inflight == nil {
+		s.inflight = make(map[string]context.CancelFunc)
+	}
 	if _, exists := s.tools[subject]; exists {
 		s.toolMu.Unlock()
 		return nil
@@ -52,15 +55,59 @@ func (s *Server) bindToolSubject(sess *Session, subject string) error {
 		if body == nil {
 			body = map[string]any{}
 		}
+		// 回环防护（信封自激，2026-11-20）：自动回执层把失败应答信封
+		// {req_id, ok:false, error} 派发回同主题 —— 不再当新请求转发给插件
+		// （否则取消路径的自激会让 conn.Call 二次入队 → 永久挂起）。
+		// 判定口径同 replyRequestID / persist.isLoopbackReply：顶层 ok + result/error。
+		if _, hasOK := body["ok"]; hasOK {
+			if _, hasRes := body["result"]; hasRes {
+				return nil
+			}
+			if _, hasErr := body["error"]; hasErr {
+				return nil
+			}
+		}
+		// 取消信封（buscall 客户端放弃等待时发 {req_id, cancel:true}）：本 handler 正在
+		// 处理该请求 → 立即取消（调用方已放弃，插件侧应收到 plugin.tool.cancel 收口）。
+		if cancelFlag, _ := body["cancel"].(bool); cancelFlag {
+			if rid, _ := body["req_id"].(string); rid != "" {
+				s.cancelToolCallByReqID(rid)
+			}
+			return nil
+		}
 		callID := fmt.Sprintf("tc-%d", toolCallSeq.Add(1))
 		body["call_id"] = callID
 		noTimeout, _ := body["no_timeout"].(bool)
-		// no_timeout（契约 timeout=0/-1 = 无上限）→ 不设 11 分钟兜底，仅由取消收敛。
-		callCtx, cancel := ctx, context.CancelFunc(func() {})
-		if !noTimeout {
-			callCtx, cancel = context.WithTimeout(ctx, toolCallTimeout)
-		}
+		// 调用 ctx（总线 promise 退场，2026-11-20）：发布侧 ctx 不再传播 → 从载荷
+		// `deadline_ms`（buscall 客户端注入）恢复截止；无该字段（事件类/旧调用方）→
+		// 用 handler ctx（Publish 侧恒 Background）。
+		callCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
+		if dl, ok := body["deadline_ms"].(float64); ok && dl > 0 {
+			if at := time.UnixMilli(int64(dl)); at.After(time.Now()) {
+				if dctx, dcancel := context.WithDeadline(callCtx, at); true {
+					callCtx, cancel = dctx, dcancel
+				}
+			}
+		}
+		if !noTimeout {
+			// no_timeout 之外仍受 toolCallTimeout 兜底（与调用 deadline 取较早者）。
+			if d, has := callCtx.Deadline(); has && time.Until(d) > toolCallTimeout {
+				if tctx, tcancel := context.WithTimeout(callCtx, toolCallTimeout); true {
+					callCtx, cancel = tctx, tcancel
+				}
+			} else if !has {
+				if tctx, tcancel := context.WithTimeout(callCtx, toolCallTimeout); true {
+					callCtx, cancel = tctx, tcancel
+				}
+			}
+		}
+		delete(body, "deadline_ms") // 不向插件下发内部字段
+		// 在途请求登记（取消信封按 req_id 定位取消本 callCtx）。
+		if rid, _ := body["req_id"].(string); rid != "" {
+			s.registerInflightToolCall(rid, cancel)
+			defer s.unregisterInflightToolCall(rid)
+		}
 		res, cerr := sess.conn.Call(callCtx, "plugin.tool.call", map[string]any{
 			"subject": subject,
 			"payload": body,
@@ -156,4 +203,33 @@ func handleToolUnbind(_ context.Context, s *Session, args json.RawMessage) (any,
 		_ = owner.sub.Unsubscribe()
 	}
 	return map[string]any{"ok": true}, nil
+}
+
+// ── 在途调用的取消信封（buscall Cancel 型取消传播，2026-11-20）──────────────
+
+// registerInflightToolCall 登记 req_id → 取消函数（bindToolSubject handler 在途期间）。
+func (s *Server) registerInflightToolCall(reqID string, cancel context.CancelFunc) {
+	s.toolMu.Lock()
+	if s.inflight == nil {
+		s.inflight = make(map[string]context.CancelFunc)
+	}
+	s.inflight[reqID] = cancel
+	s.toolMu.Unlock()
+}
+
+// unregisterInflightToolCall 移除登记（收尾时调用；幂等）。
+func (s *Server) unregisterInflightToolCall(reqID string) {
+	s.toolMu.Lock()
+	delete(s.inflight, reqID)
+	s.toolMu.Unlock()
+}
+
+// cancelToolCallByReqID 按取消信封取消在途调用（调用方已放弃等待）。
+func (s *Server) cancelToolCallByReqID(reqID string) {
+	s.toolMu.Lock()
+	cancel, ok := s.inflight[reqID]
+	s.toolMu.Unlock()
+	if ok {
+		cancel()
+	}
 }

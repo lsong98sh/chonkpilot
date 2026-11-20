@@ -101,6 +101,9 @@ type Server struct {
 
 	toolMu sync.Mutex
 	tools  map[string]*toolOwner
+	// inflight 是在途工具调用（req_id → 取消函数；buscall 取消信封按 req_id 定位，
+	// 2026-11-20 总线 promise 退场的取消传播路径）。
+	inflight map[string]context.CancelFunc
 
 	// faceMu/faces 是「已装配工具面」的短 TTL 缓存（toolgate.go，49 §2.19 判据 2）；
 	// 键 = 实例 id，值 = 该实例可见工具名集合。

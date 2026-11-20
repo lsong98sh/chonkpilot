@@ -56,7 +56,7 @@ func emitInstance(t *testing.T, s *Server, subject string, payload []byte) {
 	if s.opts.Bus == nil {
 		t.Fatal("测试夹具须注入总线（活动实例视图由 instance.Manager 维护）")
 	}
-	if err := s.opts.Bus.Emit(context.Background(), subject, payload).Wait().Err(); err != nil {
+	if err := s.opts.Bus.Publish(subject, payload); err != nil {
 		t.Fatalf("%s: %v", subject, err)
 	}
 }

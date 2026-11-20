@@ -47,21 +47,22 @@ func TestPrefixRelativeRoundTrip(t *testing.T) {
 	}
 }
 
-// TestPrefixValueSubject Emit 的 Value.Subject 同样为相对形式。
+// TestPrefixValueSubject 发布派发的 handler subject 为相对形式（Value.Subject 同口径；
+// Emit/Future 退场后经订阅回调验证）。
 func TestPrefixValueSubject(t *testing.T) {
 	b := newPrefixedBus(t)
-	if _, err := b.On("req.one", 0, func(_ context.Context, subject string, v *Value) error {
-		v.Result = subject
+	got := make(chan string, 1)
+	if _, err := b.On("req.one", 0, func(_ context.Context, subject string, _ *Value) error {
+		got <- subject
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	v := b.Emit(context.Background(), "req.one", nil).Wait()
-	if v.Subject != "req.one" {
-		t.Fatalf("Value.Subject = %q, want %q", v.Subject, "req.one")
+	if err := b.Publish("req.one", nil); err != nil {
+		t.Fatal(err)
 	}
-	if r, _ := v.Result.(string); r != "req.one" {
-		t.Fatalf("handler 收到 subject = %q", r)
+	if s := <-got; s != "req.one" {
+		t.Fatalf("handler subject = %q, want %q", s, "req.one")
 	}
 }
 

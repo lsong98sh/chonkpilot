@@ -10,7 +10,10 @@ import (
 // PLUGIN-INSTANCE-1：`plugin.publish` 的可选 `instance_id` 透传到宿主（定向投递的入口）。
 // 61 口径：该字段**只增可选**——缺省时宿主收到空串（= 广播，载荷逐字节等价旧口径）。
 func TestPluginPublishInstanceID(t *testing.T) {
-	type got struct{ pluginID, instanceID, topic string; payload json.RawMessage }
+	type got struct {
+		pluginID, instanceID, topic string
+		payload                     json.RawMessage
+	}
 	var last got
 	var calls int
 	srv := New(Options{})

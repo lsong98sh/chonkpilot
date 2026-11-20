@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lsong98sh/chonkpilot-framework/host/core/buscall"
 	"github.com/lsong98sh/chonkpilot-framework/host/core/mq"
 )
 
@@ -51,20 +52,22 @@ func TestUDSEchoAndEventAndControl(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cli.Close() })
 
-	// 上行请求-响应。
-	v := cli.Emit(context.Background(), "echo", map[string]any{"a": 1}).Wait()
-	if e := v.Err(); e != nil {
-		t.Fatalf("emit: %v", e)
-	}
-	m, _ := v.Result.(map[string]any)
-	if m == nil || m["a"] != float64(1) {
-		t.Fatalf("echo result = %#v", v.Result)
+	// 上行请求-响应（buscall req_id 回执）。
+	{
+		c := buscall.New(cli)
+		defer c.Close()
+		res, err := c.CallWithTimeout(context.Background(), 3*time.Second, "echo", map[string]any{"a": 1})
+		if err != nil {
+			t.Fatalf("emit: %v", err)
+		}
+		if m, _ := res.(map[string]any); m == nil || m["a"] != float64(1) {
+			t.Fatalf("echo result = %#v", res)
+		}
 	}
 
-	// claim 绑定实例（instance ↔ 连接 1:1）。
-	cv := cli.Emit(context.Background(), "instance-claim", map[string]any{}).Wait()
-	if e := cv.Err(); e != nil {
-		t.Fatalf("claim: %v", e)
+	// claim 绑定实例（instance ↔ 连接 1:1）：Publish 阻塞至对端应答（错误返回）。
+	if err := cli.Publish("instance-claim", mustJSON(t, map[string]any{})); err != nil {
+		t.Fatalf("claim: %v", err)
 	}
 
 	// 下行事件：本地 `>` 订阅收得到。
@@ -151,7 +154,7 @@ func TestUDSDisconnectCallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	_ = cli.Emit(context.Background(), "any", map[string]any{}).Wait()
+	_ = cli.Publish("any", mustJSON(t, map[string]any{}))
 	_ = cli.Close()
 
 	select {
@@ -193,14 +196,14 @@ func TestUDSBindReplacementNoFalseExit(t *testing.T) {
 		t.Fatalf("dial A: %v", err)
 	}
 	t.Cleanup(func() { _ = cliA.Close() })
-	_ = cliA.Emit(context.Background(), "instance-claim", map[string]any{"instance_id": "X"}).Wait()
+	_ = cliA.Publish("instance-claim", mustJSON(t, map[string]any{"instance_id": "X"}))
 
 	cliB, err := Dial(ClientOptions{Path: path})
 	if err != nil {
 		t.Fatalf("dial B: %v", err)
 	}
 	t.Cleanup(func() { _ = cliB.Close() })
-	_ = cliB.Emit(context.Background(), "instance-claim", map[string]any{"instance_id": "X"}).Wait()
+	_ = cliB.Publish("instance-claim", mustJSON(t, map[string]any{"instance_id": "X"}))
 
 	if !srv.Connected("X") {
 		t.Fatal("顶替后新连接应为当前绑定")
@@ -254,8 +257,8 @@ func TestUDSMultiConnRouting(t *testing.T) {
 	_, _ = cliA.On(">", 0, func(_ context.Context, s string, _ *mq.Value) error { chA <- s; return nil })
 	_, _ = cliB.On(">", 0, func(_ context.Context, s string, _ *mq.Value) error { chB <- s; return nil })
 
-	_ = cliA.Emit(context.Background(), "instance-claim", map[string]any{"instance_id": "A"}).Wait()
-	_ = cliB.Emit(context.Background(), "instance-claim", map[string]any{"instance_id": "B"}).Wait()
+	_ = cliA.Publish("instance-claim", mustJSON(t, map[string]any{"instance_id": "A"}))
+	_ = cliB.Publish("instance-claim", mustJSON(t, map[string]any{"instance_id": "B"}))
 
 	// 定向投递只到目标连接。
 	if !srv.SendEvent("A", "session-receive", map[string]any{"instance_id": "A"}) {
@@ -274,4 +277,14 @@ func TestUDSMultiConnRouting(t *testing.T) {
 		t.Fatalf("B should not receive, got %q", s)
 	case <-time.After(300 * time.Millisecond):
 	}
+}
+
+// mustJSON 测试辅助：map → JSON bytes。
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

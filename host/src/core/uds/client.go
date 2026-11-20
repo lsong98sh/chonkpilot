@@ -100,30 +100,60 @@ func Dial(opts ClientOptions) (*Client, error) {
 // Prefix 返回总线前缀（mq.Bus 接口）。
 func (c *Client) Prefix() string { return c.prefix }
 
-// Emit 上行一条消息并**等待应答**（阻塞），填充 Value.Result/Errors 后返回已完成的 Future。
-func (c *Client) Emit(ctx context.Context, subject string, payload any) *mq.Future {
-	raw := payloadBytes(payload)
-	v := &mq.Value{Subject: subject, Payload: raw}
-	resp, err := c.call(ctx, subject, raw)
-	if err != nil {
-		v.Errors = append(v.Errors, err)
-	} else {
-		v.Result = resp.Result
-		for _, e := range resp.Errors {
-			v.Errors = append(v.Errors, errors.New(e))
-		}
-	}
-	f := mq.NewFuture(v)
-	f.Resolve()
-	return f
-}
-
-// Publish 是上行发布（**阻塞至应答或 CallTimeout**，与 Emit 同等待遇）——返回应答/超时错误。
+// Publish 是上行发布（**阻塞至应答或 CallTimeout**，与旧 Emit 同等待遇）——返回应答/超时错误。
 // 注：与 `mq.Bus.Publish` 的「fire-and-forget」文档语义不同，本客户端无本地派发、必须等对端
 // 应答方可判定成败；调用方按错误返回处理即可（R7-B-7：注释与实现一致）。
+// 2026-11-19（总线 promise 退场）：Emit/Future 已删除；请求-应答走 buscall（req_id 信封），
+// 客户端侧不再从 Value.Result 读结果——本方法只关心对端确认（错误返回）。
+//
+// req_id 自动回执层（2026-11-20）：请求载荷带顶层 req_id（且非应答形状）时，把对端应答
+// 合成为 `{req_id, ok, result|error}` 信封**本地派发**回同主题——镜像内存总线
+// runtime/bus 的 replyIfResult（服务端 OnRequest 是 promise 形态只写 Response，UDS 传输
+// 自带该层方能对接 buscall 客户端）。信封只进本地订阅表（不下发服务端），无自激回环。
 func (c *Client) Publish(subject string, payload []byte) error {
-	_, err := c.call(context.Background(), subject, json.RawMessage(payload))
-	return err
+	resp, err := c.call(context.Background(), subject, json.RawMessage(payload))
+	if err != nil {
+		return err
+	}
+	if rid := requestReplyID(payload); rid != "" {
+		env := map[string]any{"req_id": rid, "ok": resp.OK}
+		if resp.OK {
+			env["result"] = resp.Result
+		} else {
+			msg := "uds: 请求失败（无 error 字段）"
+			if len(resp.Errors) > 0 {
+				msg = resp.Errors[0]
+			}
+			env["error"] = msg
+		}
+		if raw, merr := json.Marshal(env); merr == nil {
+			c.dispatch(subject, raw)
+		}
+	}
+	return nil
+}
+
+// requestReplyID 返回载荷顶层 req_id（请求信封判定：非应答形状才回执——应答已带
+// ok+result/error，再回执会自激回环；与 runtime/bus.replyRequestID / persist.isLoopbackReply
+// 同口径）。取消信封 `{req_id, cancel:true}` 无 ok/result/error → 视作请求；其对端应答
+// 合成的信封路由到已退出的等待项（wait 表已删）→ 自然丢弃。
+func requestReplyID(payload []byte) string {
+	if len(payload) == 0 || payload[0] != '{' {
+		return ""
+	}
+	var hdr struct {
+		ReqID  string          `json:"req_id"`
+		OK     *bool           `json:"ok"`
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(payload, &hdr) != nil || hdr.ReqID == "" {
+		return ""
+	}
+	if hdr.OK != nil && (hdr.Result != nil || hdr.Error != nil) {
+		return "" // 应答信封：不再回执
+	}
+	return hdr.ReqID
 }
 
 // Subscribe 是 v1 兼容订阅（不参与结果写回）。

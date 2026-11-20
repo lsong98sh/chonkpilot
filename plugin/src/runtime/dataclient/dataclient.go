@@ -85,8 +85,11 @@ func Emit(bus mq.Bus, subject string, req map[string]any) (map[string]any, error
 		return nil, err
 	}
 	defer sub.Unsubscribe()
-	f := bus.Emit(context.Background(), subject, req)
-	if err := f.Wait().Err(); err != nil {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	if err := bus.Publish(subject, raw); err != nil { // fire-and-forget：应答经订阅按 req_id 收
 		return nil, err
 	}
 	select {

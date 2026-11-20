@@ -17,9 +17,8 @@ func TestNoRegistryBehaviorUnchanged(t *testing.T) {
 	if err := b.Publish("anything-at-all", nil); err != nil {
 		t.Fatalf("未注入注册表时 Publish 应放行: %v", err)
 	}
-	v := b.Emit(context.Background(), "also-unknown", nil).Wait()
-	if v.Err() != nil {
-		t.Fatalf("未注入注册表时 Emit 应无错误: %v", v.Err())
+	if err := b.Publish("also-unknown", nil); err != nil {
+		t.Fatalf("未注入注册表时 Publish 应放行: %v", err)
 	}
 }
 
@@ -35,10 +34,6 @@ func TestRegistrySealedBlocksUnknownTopics(t *testing.T) {
 		t.Fatalf("Seal errors = %v", errs)
 	}
 
-	v := b.Emit(context.Background(), "unknown-topic", nil).Wait()
-	if v.Err() == nil {
-		t.Fatal("sealed 后 Emit 未知主题应收集错误")
-	}
 	if err := b.Publish("unknown-topic", nil); err == nil {
 		t.Fatal("sealed 后 Publish 未知主题应返回错误")
 	}
@@ -50,15 +45,11 @@ func TestRegistrySealedBlocksUnknownTopics(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	v = b.Emit(context.Background(), "known-topic", nil).Wait()
-	if v.Err() != nil {
-		t.Fatalf("已知主题应正常派发: %v", v.Err())
+	if err := b.Publish("known-topic", nil); err != nil {
+		t.Fatalf("已知主题 Publish 应成功: %v", err)
 	}
 	if s := <-got; s != "known-topic" {
 		t.Fatalf("handler subject = %q", s)
-	}
-	if err := b.Publish("known-topic", nil); err != nil {
-		t.Fatalf("已知主题 Publish 应成功: %v", err)
 	}
 }
 

@@ -12,6 +12,18 @@ import (
 	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/instance"
 )
 
+// emitEvent 发布一条 map 载荷事件（fire-and-forget；总线 promise 退场后的测试便捷）。
+func emitEvent(t *testing.T, bus mq.Bus, subject string, payload map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bus.Publish(subject, raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestReplayInstanceRegisterOnRegister：插件 spawn 晚于窗口登记时，`instance-register` 已 fanout 完毕
 // （当时无插件会话）→ 必须在 plugin.register 后**补发**，否则自管索引插件拿不到 work_dir（不启动索引）。
 // 覆盖：① 补发命中订阅；② instance-exit 后**不再补发**（补发数据源 = framework instance.Manager，
@@ -45,9 +57,9 @@ func TestReplayInstanceRegisterOnRegister(t *testing.T) {
 	defer cancel()
 
 	// ① 登记事件先于插件连接（旧行为 = 该插件永远收不到）
-	bus.Emit(ctx, "instance-register", map[string]any{
+	emitEvent(t, bus, "instance-register", map[string]any{
 		"instance_id": "gui-1", "work_dir": `C:\proj\demo`, "client_type": "gui",
-	}).Wait()
+	})
 
 	cli := dialPlugin(t, ctx, srv.Addr())
 	defer cli.Close()
@@ -70,7 +82,7 @@ func TestReplayInstanceRegisterOnRegister(t *testing.T) {
 	}
 
 	// ② instance-exit → 缓存清除，后连接插件不再收到补发
-	bus.Emit(ctx, "instance-exit", map[string]any{"instance_id": "gui-1"}).Wait()
+	emitEvent(t, bus, "instance-exit", map[string]any{"instance_id": "gui-1"})
 	cli2 := dialPlugin(t, ctx, srv.Addr())
 	defer cli2.Close()
 	events2 := recvEvents(cli2)
@@ -107,9 +119,9 @@ func TestReplayInstanceRegisterOnRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	bus.Emit(ctx, "instance-register", map[string]any{
+	emitEvent(t, bus, "instance-register", map[string]any{
 		"instance_id": "gui-2", "work_dir": `C:\proj\restart`, "client_type": "gui",
-	}).Wait()
+	})
 
 	// 第一次连接：注册即补发
 	cli1 := dialPlugin(t, ctx, srv.Addr())

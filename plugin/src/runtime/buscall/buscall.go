@@ -105,6 +105,11 @@ func (c *Client) Call(ctx context.Context, topic string, payload map[string]any)
 }
 
 // CallWithTimeout 同 Call，覆盖超时（<=0 = DefaultTimeout）。
+//
+// ctx 取消传播（2026-11-20）：客户端把有效截止时间（ctx deadline 与 timeout 的较早者）
+// 写入载荷 `deadline_ms`（unix 毫秒）；服务端 handler / 总线派发可据此恢复取消语义
+// （fire-and-forget 发布本身不再携带 ctx——promise 退场的代价由信封字段补回）。
+// 客户端本地仍以 ctx/timeout 收敛（不等服务端自觉）。
 func (c *Client) CallWithTimeout(ctx context.Context, timeout time.Duration, topic string, payload map[string]any) (any, error) {
 	if c == nil || c.bus == nil {
 		return nil, ErrNoBus
@@ -120,6 +125,14 @@ func (c *Client) CallWithTimeout(ctx context.Context, timeout time.Duration, top
 		reqID = nextReqID()
 		payload["req_id"] = reqID
 	}
+	// deadline 注入：ctx deadline（若有）与本次 timeout 的较早者。
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if _, exists := payload["deadline_ms"]; !exists {
+		payload["deadline_ms"] = deadline.UnixMilli()
+	}
 	ch := make(chan reply, 1)
 	c.mu.Lock()
 	if c.wait == nil {
@@ -134,12 +147,46 @@ func (c *Client) CallWithTimeout(ctx context.Context, timeout time.Duration, top
 		c.mu.Unlock()
 	}()
 
+	// 取消传播（Cancel 型 ctx）：放弃等待时向同主题发取消信封（deadline 型由
+	// deadline_ms 字段承载）。服务端订阅方可据此中止处理（fire-and-forget 发布
+	// 不携带 ctx——promise 退场的取消语义由信封补回）。
+	//
+	// watcher 必须在 Publish **之前**启动：Publish 是同步派发——若 handler 在
+	// 处理期间阻塞（如桥转发的长调用），后启动的 watcher 的 Publish 仍可达
+	// （总线 dispatch 无互斥，多路 Publish 并发派发），但若调用 goroutine 自身
+	// 阻塞在 Publish 内（无 deadline 的极端情形），先启动才能保证取消信封发出。
+	stopCancelNotify := make(chan struct{})
+	defer close(stopCancelNotify)
+	cancelSent := make(chan struct{}, 1)
+	go func() {
+		select {
+		case <-ctx.Done():
+			if ctx.Err() == context.Canceled {
+				if raw, merr := json.Marshal(map[string]any{"req_id": reqID, "cancel": true}); merr == nil {
+					_ = c.bus.Publish(topic, raw)
+				}
+			}
+			select {
+			case cancelSent <- struct{}{}:
+			default:
+			}
+		case <-stopCancelNotify:
+		}
+	}()
+
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
 	if err := c.bus.Publish(topic, b); err != nil {
 		return nil, err
+	}
+	// 防孤儿信封：请求发布失败（无订阅方应答）时 watcher 已触发则等它发完再返回，
+	// 避免调用方退出后 cancel 信封落空（本客户端 Close 不影响信封——Publish 只依赖总线）。
+	select {
+	case <-cancelSent:
+	case <-ctx.Done():
+	default:
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()

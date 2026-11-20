@@ -27,6 +27,7 @@ import (
 	"time"
 
 	mq "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/bus"
+	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/buscall"
 )
 
 // 单次桥调用上限（见包注释「时间口径」）。
@@ -148,7 +149,7 @@ func (b *Bus) loop() {
 			return
 		case it := <-b.queue:
 			b.hintInstance(it.payload)
-			_ = b.local.Emit(context.Background(), it.subject, it.payload)
+			_ = b.local.Publish(it.subject, it.payload)
 		}
 	}
 }
@@ -182,28 +183,50 @@ func (b *Bus) Subscribe(subject string, h mq.Handler) (mq.Sub, error) {
 	return b.local.Subscribe(subject, h)
 }
 
-// Publish v1 兼容发布（fire-and-forget）。
+// Publish 发布/请求（总线 promise 退场，2026-11-19）：按 routes 走插件桥。
+// 请求-应答统一为 req_id 信封：调用方注入 req_id（buscall 形态）→ 本方法按 route
+// 调宿主（Read/Write/Call）→ 宿主应答合成为 persist 同形信封 {req_id, ok, result|error}
+// 派发回本地（本地 buscall 客户端 / 既有「订阅同主题按 req_id 收敛」的调用方收到）。
+// 事件类（无 req_id）与通知类（tool-notify / tools.register 等）：宿主调用完成即回
+// （信封带 req_id 时照发；否则 fire-and-forget）。
 func (b *Bus) Publish(subject string, payload []byte) error {
-	b.Emit(context.Background(), subject, payload)
-	return nil
-}
-
-// Emit 发布/请求：按 routes 走插件桥；Value 语义与进程内总线一致。
-func (b *Bus) Emit(ctx context.Context, subject string, payload any) *mq.Future {
 	r, ok := routes[subject]
 	if !ok {
-		return errorFuture(fmt.Errorf("bridgebus: 主题 %s 未在桥接映射表中（拒绝隐式直通）", subject))
+		return fmt.Errorf("bridgebus: 主题 %s 未在桥接映射表中（拒绝隐式直通）", subject)
 	}
 	switch r.kind {
 	case evtIn, reqIn:
 		// 插件自身发布同主题（历史用法：无）；保持本地派发语义。
-		return b.local.Emit(ctx, subject, payload)
+		return b.local.Publish(subject, payload)
 	case dataRead, dataWrite:
-		return b.emitData(ctx, subject, r, payload)
+		return b.emitData(subject, r, payload)
 	default:
-		return b.emitCall(ctx, subject, r, payload)
+		return b.emitCall(subject, r, payload)
 	}
 }
+
+// dispatchPlugin 把宿主请求-应答（plugin.tool.bind 回调）派发给本地订阅的插件 handler，
+// 同步收集其写回（v.Result / v.Errors；过渡兼容形态，本地总线自动回执层消费同口径）。
+// 订阅方若未写回（事件形 handler）→ (nil, nil)。
+func (b *Bus) dispatchPlugin(subject string, payload json.RawMessage) (any, error) {
+	// 宿主 Bind 是同步请求-应答：把请求以 req_id 信封发给本地总线，本地插件 handler
+	// 写回 v.Result（过渡兼容形态）→ 自动回执层按 req_id 应答 → buscall 收回。
+	c := buscall.New(b.local)
+	defer c.Close()
+	body := map[string]any{}
+	_ = json.Unmarshal(payload, &body)
+	if body["req_id"] == nil || body["req_id"] == "" {
+		body["req_id"] = "bind-" + subject
+	}
+	res, err := c.CallWithTimeout(context.Background(), bindCallTimeout, subject, body)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// bindCallTimeout 是宿主 Bind 回调（plugin.tool.bind → 本地插件 handler）的上限。
+const bindCallTimeout = 10 * time.Second
 
 // Close 停止派发协程并关闭本地总线。
 func (b *Bus) Close() error {
@@ -241,11 +264,7 @@ func (b *Bus) ensure(subject string, r route) error {
 		}
 		if err := b.opts.Bind(subject, func(ctx context.Context, payload json.RawMessage) (any, error) {
 			b.hintInstance(payload)
-			v := b.local.Emit(ctx, subject, payload).Wait()
-			if err := v.Err(); err != nil {
-				return nil, err
-			}
-			return v.Result, nil
+			return b.dispatchPlugin(subject, payload)
 		}); err != nil {
 			b.subErr[subject] = err
 			return err
@@ -262,7 +281,7 @@ func (b *Bus) enqueue(subject string, payload []byte) {
 	default:
 		go func() {
 			b.hintInstance(payload)
-			_ = b.local.Emit(context.Background(), subject, payload)
+			_ = b.local.Publish(subject, payload)
 		}()
 	}
 }
@@ -302,17 +321,18 @@ func (b *Bus) hintInstance(payload []byte) {
 	if id == "" || wd == "" {
 		return
 	}
-	_ = b.local.Emit(context.Background(), "instance-register", map[string]any{
-		"instance_id": id, "work_dir": wd,
-	})
+	if raw, err := json.Marshal(map[string]any{"instance_id": id, "work_dir": wd}); err == nil {
+		_ = b.local.Publish("instance-register", raw)
+	}
 }
 
 // ─── 插件 → 宿主 ─────────────────────────────────────────
 
 // emitData 把 data-* 请求转成 plugin/v1/data.* 并把宿主应答合成 persist 同形信封派发回本地
 // （数据面调用方按 req_id 关联，见 dataclient.Emit / memory.request）。
-func (b *Bus) emitData(ctx context.Context, subject string, r route, payload any) *mq.Future {
-	body := payloadMap(payload)
+func (b *Bus) emitData(subject string, r route, payload []byte) error {
+	var body map[string]any
+	_ = json.Unmarshal(payload, &body) // 非对象载荷：params 空（与 payloadMap 口径一致）
 	instanceID := strval(body["instance_id"])
 	params := make(map[string]any, len(body))
 	for k, v := range body {
@@ -321,7 +341,7 @@ func (b *Bus) emitData(ctx context.Context, subject string, r route, payload any
 		}
 		params[k] = v // 透传 data / req_id 等（MQ 载荷逐字不变）
 	}
-	cctx, cancel := context.WithTimeout(ctx, r.timeout)
+	cctx, cancel := context.WithTimeout(context.Background(), r.timeout)
 	defer cancel()
 	var raw json.RawMessage
 	var err error
@@ -330,35 +350,43 @@ func (b *Bus) emitData(ctx context.Context, subject string, r route, payload any
 	} else {
 		raw, err = b.opts.Write(cctx, r.resource, r.op, instanceID, params)
 	}
-	_ = b.local.Emit(context.Background(), subject, replyEnvelope(body, raw, err))
-	f := mq.NewFuture(&mq.Value{Subject: subject})
-	f.Resolve()
-	return f
+	if rawEnv, merr := json.Marshal(replyEnvelope(body, raw, err)); merr == nil {
+		_ = b.local.Publish(subject, rawEnv) // 信封回派发：调用方按 req_id 收敛
+	}
+	return nil // 数据面请求-应答已由信封承载；发布本身恒成功（与旧 fire-and-forget 一致）
 }
 
 // emitCall 把方法面请求转成 plugin/v1/* 调用；返回值写入 v.Result，错误写入 v.Errors
 // （与进程内 mq.Emit(...).Wait() 的读取方式一致）。
-func (b *Bus) emitCall(ctx context.Context, subject string, r route, payload any) *mq.Future {
-	body := payloadMap(payload)
-	cctx := ctx
-	cancel := context.CancelFunc(func() {})
-	if r.timeout > 0 {
-		cctx, cancel = context.WithTimeout(ctx, r.timeout)
-	}
+func (b *Bus) emitCall(subject string, r route, payload []byte) error {
+	var body map[string]any
+	_ = json.Unmarshal(payload, &body)
+	cctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+	defer cancel()
 	raw, err := b.opts.Call(cctx, r.method, body)
-	cancel()
-	v := &mq.Value{Subject: subject}
+	// 宿主应答合成为 req_id 信封回派发：调用方（memory.request / callgate 注册确认）
+	// 注入 req_id 时按信封收敛；无 req_id（纯通知类，tools.register 等）→ 仍发信封
+	// （req_id 空，调用方按事件忽略 result）。
+	env := map[string]any{"ok": err == nil}
+	if reqID := strval(body["req_id"]); reqID != "" {
+		env["req_id"] = reqID
+	} else if reqID = strval(body["request_id"]); reqID != "" {
+		env["req_id"] = reqID
+	} else {
+		env["req_id"] = "bridgebus-" + subject
+	}
 	if err != nil {
-		v.Errors = append(v.Errors, err)
+		env["error"] = err.Error()
 	} else if len(raw) > 0 && string(raw) != "null" {
 		var out any
 		if json.Unmarshal(raw, &out) == nil {
-			v.Result = out
+			env["result"] = out
 		}
 	}
-	f := mq.NewFuture(v)
-	f.Resolve()
-	return f
+	if rawEnv, merr := json.Marshal(env); merr == nil {
+		_ = b.local.Publish(subject, rawEnv)
+	}
+	return err
 }
 
 // replyEnvelope 把宿主数据面应答合成为 persist 同形的 {req_id, ok, result|error}。
@@ -432,13 +460,4 @@ func strval(v any) string {
 	default:
 		return fmt.Sprint(x)
 	}
-}
-
-// errorFuture 返回一个已完成的失败 Future（主题未映射等装配错误）。
-func errorFuture(err error) *mq.Future {
-	v := &mq.Value{}
-	v.Errors = append(v.Errors, err)
-	f := mq.NewFuture(v)
-	f.Resolve()
-	return f
 }
