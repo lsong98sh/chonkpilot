@@ -12,6 +12,7 @@ package component
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/lsong98sh/chonkpilot-agent/session/store"
 )
@@ -118,6 +119,11 @@ func (c *Component) ForkDialog(cmd ForkDialogCmd) (ForkRes, error) {
 }
 
 // forkFull 在已复制的库内做单事务 id 重映射；返回新主 session id。
+//
+// 重映射范围（2026-11-19）：sessions / messages / turns / snapshot / tasktree /
+// task_shadow / session_vectors。**turn_id 与 task/node id 也换新** —— 运行态、`turn_events`
+// （prjusr，按 turn_id 全局键）、前端任务树都以 id 为全局键；派生对话沿用旧 turn id 会与源对话
+// 冲突（fork 后两棵树可同时打开/运行）。session_id 换新后，历史行仍指向同一派生会话。
 func (c *Component) forkFull(newID string) (string, error) {
 	tdb, release, err := c.store.OpenDialog(newID)
 	if err != nil {
@@ -177,75 +183,27 @@ func (c *Component) forkFull(newID string) (string, error) {
 				return err
 			}
 		}
-		// messages / turns：主键不变，只换 session_id。
-		for _, table := range []string{"messages", "turns"} {
-			var rows []forkRow
-			if err := tx.ForEach(table, func(k string, rec store.Record) error {
-				rows = append(rows, forkRow{k, rec})
-				return nil
-			}); err != nil {
-				return err
-			}
-			for _, row := range rows {
-				nsid, ok := mapping[sval(row.rec["session_id"])]
-				if !ok {
-					continue
-				}
-				nr := cloneRecord(row.rec)
-				nr["session_id"] = nsid
-				if err := tx.Put(table, row.key, nr); err != nil {
-					return err
-				}
-			}
-		}
-		// snapshot：主键 = session_id → 删旧键、插新键。
-		var snaps []forkRow
-		if err := tx.ForEach("snapshot", func(k string, rec store.Record) error {
-			snaps = append(snaps, forkRow{k, rec})
-			return nil
-		}); err != nil {
+
+		turnMap, err := c.forkTurns(tx, mapping)
+		if err != nil {
 			return err
 		}
-		for _, s := range snaps {
-			nsid, ok := mapping[s.key]
-			if !ok {
-				continue
-			}
-			if err := tx.Delete("snapshot", s.key); err != nil && !errors.Is(err, store.ErrNotFound) {
-				return err
-			}
-			nr := cloneRecord(s.rec)
-			nr["session_id"] = nsid
-			if err := tx.Insert("snapshot", nsid, nr); err != nil {
-				return err
-			}
-		}
-		// tasktree：top_session / session_id 指向新树。
-		var taskRows []forkRow
-		if err := tx.ForEach("tasktree", func(k string, rec store.Record) error {
-			taskRows = append(taskRows, forkRow{k, rec})
-			return nil
-		}); err != nil {
+		if err := c.forkMessages(tx, mapping, turnMap); err != nil {
 			return err
 		}
-		for _, row := range taskRows {
-			nr := cloneRecord(row.rec)
-			changed := false
-			if nsid, ok := mapping[sval(row.rec["top_session"])]; ok {
-				nr["top_session"] = nsid
-				changed = true
-			}
-			if nsid, ok := mapping[sval(row.rec["session_id"])]; ok {
-				nr["session_id"] = nsid
-				changed = true
-			}
-			if !changed {
-				continue
-			}
-			if err := tx.Put("tasktree", row.key, nr); err != nil {
-				return err
-			}
+		if err := c.forkTurnEvents(tx, turnMap); err != nil {
+			return err
 		}
+		if err := c.forkSnapshots(tx, mapping, turnMap); err != nil {
+			return err
+		}
+		if err := c.forkTasks(tx, mapping, turnMap); err != nil {
+			return err
+		}
+		if err := c.forkSessionVectors(tx, mapping, turnMap); err != nil {
+			return err
+		}
+
 		// inbox_items：派生对话不带未消费插话（full 档也清空）。
 		var inboxKeys []string
 		if err := tx.ForEach("inbox_items", func(k string, _ store.Record) error {
@@ -265,6 +223,245 @@ func (c *Component) forkFull(newID string) (string, error) {
 		return "", err
 	}
 	return newMainID, nil
+}
+
+// forkTurns 重建 turns 表：turn_id 主键 + 字段都换新；返回 old→new 映射。
+func (c *Component) forkTurns(tx store.Tx, sessionMap map[string]string) (map[string]string, error) {
+	var rows []forkRow
+	if err := tx.ForEach("turns", func(k string, rec store.Record) error {
+		rows = append(rows, forkRow{k, rec})
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	m := make(map[string]string, len(rows))
+	for _, row := range rows {
+		old := firstNonEmpty(sval(row.rec["turn_id"]), row.key)
+		if old == "" {
+			continue
+		}
+		nid, err := c.store.NewID()
+		if err != nil {
+			return nil, err
+		}
+		m[old] = nid
+	}
+	for _, row := range rows {
+		old := firstNonEmpty(sval(row.rec["turn_id"]), row.key)
+		nid := m[old]
+		if nid == "" {
+			continue
+		}
+		nsid, ok := sessionMap[sval(row.rec["session_id"])]
+		if !ok {
+			continue
+		}
+		nr := cloneRecord(row.rec)
+		nr["session_id"] = nsid
+		nr["turn_id"] = nid
+		if row.key != nid {
+			if err := tx.Delete("turns", row.key); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return nil, err
+			}
+		}
+		if err := tx.Insert("turns", nid, nr); err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
+}
+
+// forkMessages 重映射 messages 的 session_id / turn_id（主键不变）。
+func (c *Component) forkMessages(tx store.Tx, sessionMap, turnMap map[string]string) error {
+	var rows []forkRow
+	if err := tx.ForEach("messages", func(k string, rec store.Record) error {
+		rows = append(rows, forkRow{k, rec})
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		nsid, ok := sessionMap[sval(row.rec["session_id"])]
+		if !ok {
+			continue
+		}
+		nr := cloneRecord(row.rec)
+		nr["session_id"] = nsid
+		if t := sval(nr["turn_id"]); t != "" {
+			if nt, ok := turnMap[t]; ok {
+				nr["turn_id"] = nt
+			}
+		}
+		if err := tx.Put("messages", row.key, nr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// forkTurnEvents 重映射对话库内遗留的 turn_events（主键 `<turn_id>/<seq>`，记录含 turn_id）。
+// 生产 `turn_events` 在 prjusr（不随 fork 复制）；本函数只兜底历史/异常遗留的同库副本，
+// 避免克隆库里留下指向旧 turn id 的孤立事件。
+func (c *Component) forkTurnEvents(tx store.Tx, turnMap map[string]string) error {
+	var rows []forkRow
+	if err := tx.ForEach("turn_events", func(k string, rec store.Record) error {
+		rows = append(rows, forkRow{k, rec})
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		old, seq, ok := strings.Cut(row.key, "/")
+		if !ok {
+			continue
+		}
+		nt, ok := turnMap[old]
+		if !ok {
+			continue
+		}
+		nk := nt + "/" + seq
+		nr := cloneRecord(row.rec)
+		nr["turn_id"] = nt
+		if err := tx.Delete("turn_events", row.key); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if err := tx.Insert("turn_events", nk, nr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// forkSnapshots 重映射 snapshot：主键（session_id）与 snapshot_turn。
+func (c *Component) forkSnapshots(tx store.Tx, sessionMap, turnMap map[string]string) error {
+	var rows []forkRow
+	if err := tx.ForEach("snapshot", func(k string, rec store.Record) error {
+		rows = append(rows, forkRow{k, rec})
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		old := firstNonEmpty(sval(row.rec["session_id"]), row.key)
+		nsid, ok := sessionMap[old]
+		if !ok {
+			continue
+		}
+		nr := cloneRecord(row.rec)
+		nr["session_id"] = nsid
+		if t := sval(nr["snapshot_turn"]); t != "" {
+			if nt, ok := turnMap[t]; ok {
+				nr["snapshot_turn"] = nt
+			}
+		}
+		if row.key != nsid {
+			if err := tx.Delete("snapshot", row.key); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+		if err := tx.Insert("snapshot", nsid, nr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// forkTasks 重建任务树（tasktree + task_shadow）：node_id / task_id / parent_node_id 换新，
+// 会话与轮次引用按映射改；否则源对话与派生对话的任务节点在前端全局 map / MQ 事件里撞键。
+func (c *Component) forkTasks(tx store.Tx, sessionMap, turnMap map[string]string) error {
+	for _, table := range []string{tasktreeTable, shadowTable} {
+		var rows []forkRow
+		if err := tx.ForEach(table, func(k string, rec store.Record) error {
+			rows = append(rows, forkRow{k, rec})
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			continue
+		}
+		nodeMap := make(map[string]string, len(rows))
+		for _, row := range rows {
+			old := firstNonEmpty(sval(row.rec["node_id"]), row.key)
+			if old == "" {
+				continue
+			}
+			if _, ok := nodeMap[old]; ok {
+				continue
+			}
+			nid, err := c.store.NewID()
+			if err != nil {
+				return err
+			}
+			nodeMap[old] = nid
+		}
+		for _, row := range rows {
+			old := firstNonEmpty(sval(row.rec["node_id"]), row.key)
+			nid := nodeMap[old]
+			if nid == "" {
+				continue
+			}
+			nr := cloneRecord(row.rec)
+			nr["node_id"] = nid
+			if v := sval(nr["task_id"]); v != "" {
+				if nv, ok := nodeMap[v]; ok {
+					nr["task_id"] = nv
+				} else {
+					nr["task_id"] = nid
+				}
+			}
+			if p := sval(nr["parent_node_id"]); p != "" {
+				if np, ok := nodeMap[p]; ok {
+					nr["parent_node_id"] = np
+				}
+			}
+			if sid := sval(nr["top_session"]); sid != "" {
+				if ns, ok := sessionMap[sid]; ok {
+					nr["top_session"] = ns
+				}
+			}
+			if sid := sval(nr["session_id"]); sid != "" {
+				if ns, ok := sessionMap[sid]; ok {
+					nr["session_id"] = ns
+				}
+			}
+			if t := sval(nr["turn_id"]); t != "" {
+				if nt, ok := turnMap[t]; ok {
+					nr["turn_id"] = nt
+				}
+			}
+			if row.key != nid {
+				if err := tx.Delete(table, row.key); err != nil && !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+			}
+			if err := tx.Insert(table, nid, nr); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// forkSessionVectors 重映射会话向量表的 session_id / turn_id（主键 = message_id，保持不变）。
+func (c *Component) forkSessionVectors(tx store.Tx, sessionMap, turnMap map[string]string) error {
+	if err := tx.ForEach("session_vectors", func(k string, rec store.Record) error {
+		nr := cloneRecord(rec)
+		if sid := sval(nr["session_id"]); sid != "" {
+			if ns, ok := sessionMap[sid]; ok {
+				nr["session_id"] = ns
+			}
+		}
+		if t := sval(nr["turn_id"]); t != "" {
+			if nt, ok := turnMap[t]; ok {
+				nr["turn_id"] = nt
+			}
+		}
+		return tx.Put("session_vectors", k, nr)
+	}); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	return nil
 }
 
 // forkContext 空库 + 主 session 行 + 源主 session 的 snapshot（不拷消息）。

@@ -923,7 +923,7 @@ func (g *Gateway) doCall(ctx context.Context, req CallReq) (map[string]any, int,
 	}
 
 	// scoped 路由：请求 instance 命中归属注册（遮蔽 global）；回退 global
-	route, ok := g.reg.findFor(req.Name, req.InstanceID)
+	route, ok := g.reg.findFor(req.Name, req.InstanceID, req.WorkDir)
 	if !ok {
 		return nil, -32602, fmt.Sprintf("unknown tool %q", req.Name)
 	}

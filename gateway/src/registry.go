@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -374,10 +375,16 @@ func entrySourcePrefix(e *ServerEntry) string {
 }
 
 // findFor 按 (instance, 暴露名) 查路由：先精确归属域（instance scoped 遮蔽），未命中回退 global。
-func (r *registry) findFor(name, instance string) (*toolRoute, bool) {
+func (r *registry) findFor(name, instance string, workDirs ...string) (*toolRoute, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if instance != scopeGlobal {
+		// 同窗口多 workdir：优先命中 (instance, project) 的显式 scope 路由。
+		if len(workDirs) > 0 && strings.TrimSpace(workDirs[0]) != "" {
+			if rt, ok := r.routes[routeKey(projectScopedInstance(instance, workDirs[0]), name)]; ok {
+				return rt, true
+			}
+		}
 		if rt, ok := r.routes[routeKey(instance, name)]; ok {
 			return rt, true
 		}
@@ -386,6 +393,15 @@ func (r *registry) findFor(name, instance string) (*toolRoute, bool) {
 		return rt, true
 	}
 	return nil, false
+}
+
+// projectScopedInstance 是 gateway 侧 (instance, workdir) 路由 scope（host 注册 dir 节点时同口径）。
+func projectScopedInstance(instance, workDir string) string {
+	p, err := filepath.Abs(workDir)
+	if err != nil {
+		p = workDir
+	}
+	return instance + "|" + strings.ToLower(filepath.Clean(p))
 }
 
 // find 按全局暴露名查路由（global 空间；兼容无 instance 语境）。

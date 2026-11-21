@@ -420,24 +420,42 @@ func (ep *execPool) locate(instance, idOrCall string) *ExecTask {
 // instance 归属：只在本 instance 桶内定位（跨实例不可见）。
 func (ep *execPool) detach(instance, idOrCall string) (string, error) {
 	ep.mu.Lock()
-	defer ep.mu.Unlock()
 	t := ep.locate(instance, idOrCall)
 	if t == nil {
+		ep.mu.Unlock()
 		return "", fmt.Errorf("task for %s not found", idOrCall)
 	}
 	if llmtypes.TaskStateTerminal(t.State) {
+		ep.mu.Unlock()
 		return "", fmt.Errorf("task %s is not running (state: %s)", t.ID, t.State)
 	}
 	if !t.allowDetach {
+		ep.mu.Unlock()
 		return "", fmt.Errorf("task %s does not allow detach", t.ID)
 	}
 	if t.detached {
+		ep.mu.Unlock()
 		return "", fmt.Errorf("task %s already in background", t.ID)
 	}
 	t.detached = true
 	t.asyncReport = true
 	close(t.detachCh)
-	return t.ID, nil
+	// 解绑即上报（2026-11-21）：detached 执行态必须**与解绑同刻**占用上报权并取快照。
+	// 原实现由同步等待侧的 `pending("manual")` 补发 —— 与执行体完成竞态时（工具在解绑后
+	// 立刻结束、执行池已移除该任务）`emitExec` 查不到任务 → detached 事件静默丢失，
+	// 任务层权威行停在 pending（e2e S-TOOL-ASYNC-01 满载复现）。
+	// 锁内 claim + 快照，锁外 notify；等待侧的 pending 见 claim=false → 不重复上报。
+	var ev ExecState
+	report := claimDetachReportLocked(t)
+	if report {
+		ev = execStateOf(t, ExecPhaseDetached, map[string]any{"trigger": "manual"})
+	}
+	id := t.ID
+	ep.mu.Unlock()
+	if report {
+		ep.notifyExec(ev)
+	}
+	return id, nil
 }
 
 // autoDetach 把到达 async-threshold 的在飞 auto 执行标记为已转后台（**不重跑**）：

@@ -63,7 +63,7 @@ func seedTree(t *testing.T, c *Component, st *store.Memory) (dialogID, mainID, c
 // inbox 清空；发 DialogCreated。
 func TestForkDialogFull(t *testing.T) {
 	c, sink, st := newComp(t)
-	srcDialog, mainID, childID, _ := seedTree(t, c, st)
+	srcDialog, mainID, childID, oldTurn := seedTree(t, c, st)
 	sink.take()
 
 	res, err := c.ForkDialog(ForkDialogCmd{DialogID: srcDialog})
@@ -113,27 +113,52 @@ func TestForkDialogFull(t *testing.T) {
 			t.Fatalf("主 session 应为 %s，实际 %s", newMain, sid)
 		}
 	}
-	// messages / turns / snapshot 的 session_id 全部指向新 id。
-	for _, table := range []string{"messages", "turns"} {
-		var rows int
-		if err := db.Table(table).ForEach(func(_ string, rec store.Record) error {
-			rows++
-			if oldIDs[sval(rec["session_id"])] {
-				t.Fatalf("%s.session_id 未重映射: %+v", table, rec)
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("read %s: %v", table, err)
+	// messages / turns 的 session_id 全部指向新 id；**turn_id 也换新**（派生对话是新的轮次身份）。
+	newTurns := map[string]bool{}
+	var turnRows int
+	if err := db.Table("turns").ForEach(func(k string, rec store.Record) error {
+		turnRows++
+		tid := sval(rec["turn_id"])
+		if tid == "" || tid != k {
+			t.Fatalf("turns 主键与 turn_id 应一致且非空: key=%q rec=%+v", k, rec)
 		}
-		if rows == 0 {
-			t.Fatalf("%s 应有派生行", table)
+		if tid == oldTurn {
+			t.Fatalf("turn_id 未重映射（旧 id 残留）: %q", tid)
 		}
+		if oldIDs[sval(rec["session_id"])] {
+			t.Fatalf("turns.session_id 未重映射: %+v", rec)
+		}
+		newTurns[tid] = true
+		return nil
+	}); err != nil {
+		t.Fatalf("read turns: %v", err)
+	}
+	if turnRows == 0 {
+		t.Fatal("turns 应有派生行")
+	}
+	var msgRows int
+	if err := db.Table("messages").ForEach(func(_ string, rec store.Record) error {
+		msgRows++
+		if oldIDs[sval(rec["session_id"])] {
+			t.Fatalf("messages.session_id 未重映射: %+v", rec)
+		}
+		if tid := sval(rec["turn_id"]); tid != "" && !newTurns[tid] {
+			t.Fatalf("messages.turn_id 未指向派生轮次: %q（派生轮次=%v）", tid, newTurns)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("read messages: %v", err)
+	}
+	if msgRows == 0 {
+		t.Fatal("messages 应有派生行")
 	}
 	var snap store.Record
 	if ok, err := db.Table("snapshot").Get(res.SessionID, &snap); err != nil {
 		t.Fatalf("read snapshot: %v", err)
 	} else if ok {
-		_ = ok
+		if st := sval(snap["snapshot_turn"]); st != "" && !newTurns[st] {
+			t.Fatalf("snapshot.snapshot_turn 未指向派生轮次: %q", st)
+		}
 	} else {
 		// 快照属于子会话 → 主 session 无快照是正常的；检查子会话的新 id 有快照。
 		var found bool
@@ -150,13 +175,25 @@ func TestForkDialogFull(t *testing.T) {
 			t.Fatal("快照应随派生树复制")
 		}
 	}
-	// tasktree 引用重映射。
-	var taskNode store.Record
-	if ok, err := db.Table("tasktree").Get("n1", &taskNode); err != nil || !ok {
-		t.Fatalf("任务树行缺失: ok=%v err=%v", ok, err)
+	// tasktree：节点主键 / node_id 换新（前端任务树按 node_id 全局索引），会话引用重映射。
+	var taskNodes []store.Record
+	if err := db.Table("tasktree").ForEach(func(k string, rec store.Record) error {
+		if k == "n1" || sval(rec["node_id"]) == "n1" {
+			t.Fatalf("任务节点 id 未重映射: key=%q rec=%+v", k, rec)
+		}
+		if sval(rec["node_id"]) != k {
+			t.Fatalf("任务节点主键应与 node_id 一致: key=%q rec=%+v", k, rec)
+		}
+		if oldIDs[sval(rec["top_session"])] || oldIDs[sval(rec["session_id"])] {
+			t.Fatalf("tasktree 引用未重映射: %+v", rec)
+		}
+		taskNodes = append(taskNodes, rec)
+		return nil
+	}); err != nil {
+		t.Fatalf("read tasktree: %v", err)
 	}
-	if oldIDs[sval(taskNode["top_session"])] || oldIDs[sval(taskNode["session_id"])] {
-		t.Fatalf("tasktree 引用未重映射: %+v", taskNode)
+	if len(taskNodes) == 0 {
+		t.Fatal("任务树行应随派生树复制")
 	}
 	// inbox 清空。
 	var inboxRows int
