@@ -65,9 +65,10 @@ func (c *Client) dispatch(v *bus.Value) {
 	if json.Unmarshal(v.Payload, &env) != nil || env.ReqID == "" || env.OK == nil {
 		return
 	}
-	if env.Result == nil && env.Error == "" {
-		return
-	}
+	// 无 result/error 的 `{req_id, ok:true}` 也是**有效应答**（2026-11-21）：
+	// 服务端成功的空返回（如前置钩子放行、注销确认）旧 promise 语义 = `Value{Result:nil}`。
+	// 若这里丢弃，调用方会一直等到超时（实测：history 前置钩子放行被误判为
+	// 「无应答（超时）」→ gateway 拒绝工具调用）。
 	c.mu.Lock()
 	ch, ok := c.wait[env.ReqID]
 	c.mu.Unlock()

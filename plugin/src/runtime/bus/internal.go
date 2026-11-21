@@ -215,8 +215,11 @@ func replyRequestID(v *Value) string {
 }
 
 // replyIfResult 在订阅者写回 Result / 收集 Errors 时按 req_id 信封应答回同主题。
-// 应答以**纯派发**发出（信封载荷自带 ok+result → replyRequestID 判定为应答，
-// 不再回执、不递归）；无写回（事件类请求）不回执。
+//
+// 2026-11-21 补充：**成功空返回**（handler 不写 Result，如前置钩子放行）不在此处自动回执
+// ——总线无法区分「无人处理」与「处理了但无结果」，通用回执会让 buscall 的「无应答=超时」
+// 语义失效。各请求面自行保证回执：host 侧 bridge bind 写 nil map、plugin 侧 bridgebus
+// 的 reqIn 包装写 nil map、mqadapter 自行发布信封。
 func (b *internalBus) replyIfResult(v *Value, reqID string) {
 	hasResult := v.Result != nil
 	hasErrs := len(v.Errors) > 0

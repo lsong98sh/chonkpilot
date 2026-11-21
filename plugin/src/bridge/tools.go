@@ -9,6 +9,7 @@ import (
 
 	transport "github.com/lsong98sh/chonkpilot-plugin-framework/protocol"
 	mq "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/bus"
+	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/topics"
 )
 
 // toolCallSeq 生成跨进程工具调用的 call_id（取消帧定位用；进程内单调递增即可）。
@@ -136,6 +137,15 @@ func (s *Server) bindToolSubject(sess *Session, subject string) error {
 		}
 		raw, _ := json.Marshal(res.Value)
 		_ = json.Unmarshal(raw, &out)
+		if out.Result == nil {
+			// 插件成功但**无结果**（如前置钩子放行）：仍须回执，否则总线自动回执层
+			// （要求 v.Result != nil）不发信封 → 调用方 buscall 只能等到超时
+			// （2026-11-21 实测：history 前置钩子放行被误判为「无应答」→ 工具被拒）。
+			// 用 nil map（接口非 nil）表达「空结果」：信封 result:null，语义 = 旧 promise
+			// 的 Value{Result:nil} + 无错误。
+			v.Result = map[string]any(nil)
+			return nil
+		}
 		v.Result = out.Result
 		return nil
 	})
@@ -145,6 +155,16 @@ func (s *Server) bindToolSubject(sess *Session, subject string) error {
 	s.toolMu.Lock()
 	s.tools[subject] = &toolOwner{sess: sess, sub: sub}
 	s.toolMu.Unlock()
+	// 动态主题登记（2026-11-21）：插件自定 `handler_subject`（如 history-tool-call）不属于
+	// 61 契约内的内置主题，但 gateway 在注册表 sealed 后仍要向它 Publish；订阅本身不会把
+	// 主题写进注册表（AddSubscription 只记 pattern）。故在 bind 成功时按插件身份登记该主题
+	// （幂等：内置主题/已登记主题的错误忽略）。
+	if tr, ok := s.opts.Bus.(interface{ TopicRegistry() *topics.Registry }); ok {
+		if reg := tr.TopicRegistry(); reg != nil {
+			_ = reg.Register(topics.Spec{Topic: subject, Scope: topics.ScopeInstance},
+				"plugin:"+sess.PluginID())
+		}
+	}
 	return nil
 }
 

@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -160,7 +161,15 @@ func (b *Bus) loop() {
 func (b *Bus) Prefix() string { return b.local.Prefix() }
 
 // On 订阅主题（语义同 mq.Bus.On；宿主侧按 routes 声明事件订阅或 plugin.tool.bind）。
+//
+// **通配模式（`*` / `>`）只订阅本地派发面**（2026-11-21）：这类模式用于 buscall 的回执
+// 路由（`>` 捕获同主题 req_id 信封）与插件内部事件，必须匹配**所有**本地发布；宿主
+// 事件由事件泵（loop）逐条 Publish 进本地，因此本地通配订阅即可收到。通配模式不做
+// routes 白名单校验（它不对应单一宿主能力），也不向宿主注册订阅。
 func (b *Bus) On(subject string, order int, h mq.VHandler) (mq.Sub, error) {
+	if isWildcard(subject) {
+		return b.local.On(subject, order, h)
+	}
 	r, ok := routes[subject]
 	if !ok {
 		return nil, fmt.Errorf("bridgebus: 主题 %s 未在桥接映射表中（拒绝隐式直通）", subject)
@@ -168,11 +177,33 @@ func (b *Bus) On(subject string, order int, h mq.VHandler) (mq.Sub, error) {
 	if err := b.ensure(subject, r); err != nil {
 		return nil, err
 	}
+	if r.kind == reqIn {
+		// 宿主 → 插件请求：插件 handler **成功但无结果**（如 history 前置钩子放行）也要回执，
+		// 否则 dispatchPlugin 的 buscall 只能等满 bindCallTimeout → 宿主把「放行」误判为失败
+		// （2026-11-21 实测 S-HIST-01）。nil map（接口非 nil）→ 信封 result:null，语义 = 旧
+		// promise 的 Value{Result:nil} + 无错误。
+		inner := h
+		h = func(ctx context.Context, subj string, v *mq.Value) error {
+			err := inner(ctx, subj, v)
+			if err == nil && v.Result == nil {
+				v.Result = map[string]any(nil)
+			}
+			return err
+		}
+	}
 	return b.local.On(subject, order, h)
+}
+
+// isWildcard 报告主题模式是否含总线通配符（`*` 单段 / `>` 多段）。
+func isWildcard(subject string) bool {
+	return strings.ContainsAny(subject, "*>")
 }
 
 // Subscribe v1 兼容订阅（等价 On(subject, 0, 包装)；插件未使用）。
 func (b *Bus) Subscribe(subject string, h mq.Handler) (mq.Sub, error) {
+	if isWildcard(subject) {
+		return b.local.Subscribe(subject, h)
+	}
 	r, ok := routes[subject]
 	if !ok {
 		return nil, fmt.Errorf("bridgebus: 主题 %s 未在桥接映射表中（拒绝隐式直通）", subject)
@@ -356,12 +387,12 @@ func (b *Bus) emitData(subject string, r route, payload []byte) error {
 	return nil // 数据面请求-应答已由信封承载；发布本身恒成功（与旧 fire-and-forget 一致）
 }
 
-// emitCall 把方法面请求转成 plugin/v1/* 调用；返回值写入 v.Result，错误写入 v.Errors
-// （与进程内 mq.Emit(...).Wait() 的读取方式一致）。
+// emitCall 把方法面请求转成 plugin/v1/* 调用；返回值写成 req_id 信封回派发
+// （buscall.Publish 调用方按 req_id 收敛；无 req_id 的通知类忽略 result）。
 func (b *Bus) emitCall(subject string, r route, payload []byte) error {
 	var body map[string]any
 	_ = json.Unmarshal(payload, &body)
-	cctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+	cctx, cancel := callContext(r, body)
 	defer cancel()
 	raw, err := b.opts.Call(cctx, r.method, body)
 	// 宿主应答合成为 req_id 信封回派发：调用方（memory.request / callgate 注册确认）
@@ -387,6 +418,50 @@ func (b *Bus) emitCall(subject string, r route, payload []byte) error {
 		_ = b.local.Publish(subject, rawEnv)
 	}
 	return err
+}
+
+// defaultCallTimeout 是路由未声明上限（llm-simple 等长调用）且调用方未给 deadline_ms 时的
+// 兜底（= SDK Options.Timeout 量级）。**不得为 0**：WithTimeout(0) 是「立即过期」。
+const defaultCallTimeout = 120 * time.Second
+
+// callContext 决定一次方法面桥调用的 ctx：
+//   - 路由声明的上限（data-* / tools.* 等 5s）优先；
+//   - 否则沿用调用方 deadline_ms（buscall 把 ctx/timeout 的较早截止时间注入载荷）；
+//   - 都没有 → defaultCallTimeout。
+func callContext(r route, body map[string]any) (context.Context, context.CancelFunc) {
+	if r.timeout > 0 {
+		return context.WithTimeout(context.Background(), r.timeout)
+	}
+	if ms := int64Of(body["deadline_ms"]); ms > 0 {
+		return context.WithDeadline(context.Background(), time.UnixMilli(ms))
+	}
+	return context.WithTimeout(context.Background(), defaultCallTimeout)
+}
+
+// int64Of 把 JSON 数字（float64 / json.Number / int 系 / 字符串）归一为 int64（失败 → 0）。
+func int64Of(v any) int64 {
+	switch x := v.(type) {
+	case float64:
+		return int64(x)
+	case float32:
+		return int64(x)
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return n
+	case string:
+		var n int64
+		_, err := fmt.Sscan(x, &n)
+		if err != nil {
+			return 0
+		}
+		return n
+	default:
+		return 0
+	}
 }
 
 // replyEnvelope 把宿主数据面应答合成为 persist 同形的 {req_id, ok, result|error}。

@@ -86,10 +86,9 @@ func (c *Client) dispatch(v *mq.Value) {
 	if json.Unmarshal(v.Payload, &env) != nil || env.ReqID == "" || env.OK == nil {
 		return // 请求载荷（无 req_id 匹配或无顶层 ok）→ 不是应答
 	}
-	// 信封判定：ok 存在且 result/error 之一出现才视为应答（与 persist.isLoopbackReply 同口径）。
-	if env.Result == nil && env.Error == "" {
-		return
-	}
+	// 信封判定：`ok` 存在即为应答（2026-11-21 起无 result/error 的 `{req_id, ok:true}`
+	// 也算有效应答——服务端成功空返回旧 promise 语义 = Result:nil；若丢弃，调用方会等到超时，
+	// 实测 history 前置钩子放行被误判为「无应答（超时）」→ gateway 拒绝工具调用）。
 	c.mu.Lock()
 	ch, ok := c.wait[env.ReqID]
 	c.mu.Unlock()
