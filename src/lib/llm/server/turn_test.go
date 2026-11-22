@@ -1325,33 +1325,52 @@ func TestFinishTerminalOnce(t *testing.T) {
 	}
 }
 
-// TestFeedNonDroppableNotBlocking（P2）：输入队列满时不可丢类（tool 结果 / 「继续」/ 用户文本）
-// 投递**不阻塞调用方**（转后台 goroutine），且不被丢弃（消费方排空后仍可收到）——修「loop 自身
-// 投递时同步阻塞自死锁 / 非 loop 调用方阻塞总线同步派发线程」。
+// TestFeedNonDroppableNotBlocking（P2）：输入队列达到软上限时不可丢类（tool 结果 / 「继续」/
+// 用户文本）投递**不阻塞调用方**，且不被丢弃、保持 FIFO——队列可观测（Len），不再是状态机外的
+// 裸 goroutine。
 func TestFeedNonDroppableNotBlocking(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	tc := &turnCtx{ctx: ctx, life: sessionrunner.NewLifecycle(nil), in: make(chan ChatMsg, 1)}
-	tc.in <- ChatMsg{Role: "user", Kind: "text", Content: "占位"} // 队列填满（容量 1）
+	in := newTurnInbox()
+	for i := 0; i < turnInputSoftCap; i++ {
+		in.Push(ChatMsg{Role: "user", Kind: "text", Content: "占位"})
+	}
+	tc := &turnCtx{ctx: ctx, life: sessionrunner.NewLifecycle(nil), in: in}
 
 	done := make(chan struct{})
 	go func() {
-		tc.feed(ChatMsg{Role: "tool", ToolCallID: "c1", Content: "r1"}) // 不可丢类 + 满队列
+		tc.feed(ChatMsg{Role: "tool", ToolCallID: "c1", Content: "r1"}) // 不可丢类 + 已达软上限
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("feed 在队列满时阻塞了调用方（应转后台 goroutine 投递）")
+		t.Fatal("feed 在队列达软上限时阻塞了调用方")
 	}
-	<-tc.in // 排空 → 后台 goroutine 的投递得以落位（不丢）
-	select {
-	case m := <-tc.in:
-		if m.Role != "tool" || m.ToolCallID != "c1" {
-			t.Fatalf("后台投递的消息不符：%+v", m)
+	if got := in.Len(); got != turnInputSoftCap+1 {
+		t.Fatalf("不可丢消息应入队（len=%d want %d）", got, turnInputSoftCap+1)
+	}
+	for i := 0; i < turnInputSoftCap; i++ {
+		if _, ok, _ := in.TakeOrNotify(); !ok {
+			t.Fatalf("第 %d 条占位消息丢失", i)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("后台 goroutine 未投递消息（消息被丢弃）")
+	}
+	m, ok, _ := in.TakeOrNotify()
+	if !ok || m.Role != "tool" || m.ToolCallID != "c1" {
+		t.Fatalf("不可丢消息未按 FIFO 落位：ok=%v msg=%+v", ok, m)
+	}
+}
+
+// TestFeedNotifyDropsAtSoftCap：可丢类（工具通知）在软上限时丢弃，且不影响其它消息。
+func TestFeedNotifyDropsAtSoftCap(t *testing.T) {
+	in := newTurnInbox()
+	for i := 0; i < turnInputSoftCap; i++ {
+		in.Push(ChatMsg{Role: "user", Kind: "text", Content: "占位"})
+	}
+	tc := &turnCtx{life: sessionrunner.NewLifecycle(nil), in: in}
+	tc.feed(ChatMsg{Role: "user", Kind: "notify", Content: "n"})
+	if got := in.Len(); got != turnInputSoftCap {
+		t.Fatalf("通知消息应在软上限被丢弃：len=%d want %d", got, turnInputSoftCap)
 	}
 }
 

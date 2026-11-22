@@ -135,19 +135,30 @@ Copy-Item (Join-Path $sysSrc "*") $sysEmbed -Recurse -Force
 Write-Host "    ok: embed system docs -> $sysEmbed ($((Get-ChildItem $sysEmbed -Recurse -File | Measure-Object).Count) files)"
 
 # -- 0.6) 契约 embed 副本（GATEWAY-2 C，2026-10-21）--
-#     唯一源 = src/initdata/capability/{tools,prompts,skills,resources}；覆盖式同步到 mcp-server 包的
-#     `//go:embed all:contracts` 落点（磁盘 capability 根缺失时的 app 层契约兜底）。
+#     源 = src/initdata/capability/{prompts,skills,resources}（+ tools 若存在）；覆盖式同步到
+#     mcp-server 包的 `//go:embed all:contracts` 落点（磁盘 capability 根缺失时的 app 层契约兜底）。
+#     **tools 可选**：core 工具面为 0（D-71，2026-11-04）；工具契约唯一源 = 插件仓
+#     chonkpilot-plugins/<plugin>/src/tools/<cat>/，不得再塞回 core 根（会与插件注册冲突）。
 #     ⚠️ src/lib/mcp-server/server/contracts/** 为**构建生成物（勿手改，不入库；仅 .gitkeep 占位）**：
-#     其唯一源 = src/initdata/capability，直接改本目录会在下次构建被覆盖丢失。
+#     其源 = src/initdata/capability，直接改本目录会在下次构建被覆盖丢失。
 Write-Host "==> [0.6/9] sync builtin contracts -> mcp-server embed dir"
 $embedCap = Join-Path $root "src\lib\mcp-server\server\contracts"
 $initCap = Join-Path $root "src\initdata\capability"
 New-Item -ItemType Directory -Force -Path $embedCap | Out-Null
-foreach ($sub in @("tools", "prompts", "skills", "resources")) {
+foreach ($sub in @("prompts", "skills", "resources")) {
     $subSrc = Join-Path $initCap $sub
     if (-not (Test-Path $subSrc)) { throw "contracts not found: $subSrc" }
     Remove-SafeItem -LiteralPath (Join-Path $embedCap $sub) -Recurse
     Copy-Item $subSrc $embedCap -Recurse -Force
+}
+$initTools = Join-Path $initCap "tools"
+if (Test-Path $initTools) {
+    Remove-SafeItem -LiteralPath (Join-Path $embedCap "tools") -Recurse
+    Copy-Item $initTools $embedCap -Recurse -Force
+} else {
+    # 源已不存在 → 清掉旧构建残留，避免把历史工具契约带进产物。
+    Remove-SafeItem -LiteralPath (Join-Path $embedCap "tools") -Recurse
+    Write-Host "    note: core 无 tools 契约（插件仓自持），跳过"
 }
 Write-Host "    ok: embed contracts -> $embedCap ($((Get-ChildItem $embedCap -Recurse -File | Measure-Object).Count) files)"
 
@@ -273,10 +284,17 @@ Write-Host "==> [3/7] stage capability/ (src/initdata/capability)"
 $capDst = Join-Path $dist "capability"
 Remove-SafeItem -LiteralPath $capDst -Recurse
 New-Item -ItemType Directory -Force -Path $capDst | Out-Null
-foreach ($sub in @("prompts", "tools", "resources", "skills", "agents", "system")) {
+foreach ($sub in @("prompts", "resources", "skills", "agents", "system")) {
     $subSrc = Join-Path $initCap $sub
     if (-not (Test-Path $subSrc)) { throw "capability 源缺失: $subSrc" }
     Copy-Item $subSrc $capDst -Recurse -Force
+}
+# tools 可选：core 工具面为 0（D-71）；插件契约随插件投放，不进 core capability 根。
+$initTools = Join-Path $initCap "tools"
+if (Test-Path $initTools) {
+    Copy-Item $initTools $capDst -Recurse -Force
+} else {
+    Write-Host "    note: core 无 tools 契约（插件仓自持），跳过"
 }
 # 插件化剔除：file 域 11 工具随 file 插件投放（PLUGIN-1），契约不得进 capability 根（否则工具名冲突）。
 # embed 兜底副本（[0.6/7] 已同步）同步剔除。
@@ -365,7 +383,7 @@ Write-Host "    chonkpilot.exe                      $mbGui MB"
 if (Test-Path (Join-Path $dist "chonkpilot-remote-server.exe")) {
     Write-Host "    chonkpilot-remote-server.exe        $mbRemote MB (+ chonkpilot-remote-server.db)"
 }
-Write-Host "    capability/                         $capCount files (prompts/tools/resources/skills/agents/system)"
+Write-Host "    capability/                         $capCount files (prompts/resources/skills/agents/system；tools 由插件自持，D-71)"
 Write-Host "    plugins/                            $((Get-ChildItem (Join-Path $dist 'plugins') -Directory -ErrorAction SilentlyContinue | Measure-Object).Count) 个（与 capability 同级）"
 Write-Host "    capability/scenarios/               $scnCount files"
 Write-Host "    themes/themes.css"

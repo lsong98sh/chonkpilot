@@ -19,6 +19,10 @@ import (
 // 0 / 缺省 / 非正 = 不超时；LLM 在工具参数显式给 timeout 时覆盖本值。
 const askTimeoutKey = "ask_timeout_sec"
 
+// askUserToolName 是 ask_user 的契约名（与 task 插件一致）：仅用于**展示层**派生
+// （session-running-list 的 tool_names），不参与 chat 状态机（内核不引入 awaiting_user）。
+const askUserToolName = "ask_user"
+
 // askAutoTimeoutAnswer 是无推荐项时的超时自动回复文案（有 recommended 时优先取推荐值）。
 const askAutoTimeoutAnswer = "用户未在时限内回复，请按推荐做法继续。"
 

@@ -296,6 +296,34 @@ export function suggestConfig(kind, text, current) {
 }
 
 /**
+ * 表单智能填写（AIFORM-1）— 经点分相对主题 `form.fill`（MsgTopics.formFill）触发：
+ *   多轮对话 → 后端唯一进程内工具 patch_formdata 提议 patch → 只回填前端待保存态。
+ *   - payload: { form_key, mode, title, locale, form_fields[], rules?, values?, context?, messages?, limits? }
+ *   - 返回: { message, patch, missing, complete, errors }
+ *   - 失败 reject（Error.message = 后端 error.message；Error.kind = error.kind 供调用方分流）。
+ * 本函数不写任何配置/文件；落库仍由用户点既有【保存】。
+ */
+export function formFill(payload) {
+  return mq.emit(MsgTopics.formFill, payload, { timeout: 150000 }).then((env) => {
+    const backend = env && env.backend
+    const result = backend && backend.result
+    if (!result) throw new Error(MsgTopics.formFill + ': backend unreachable')
+    if (!result.ok) {
+      const e = new Error((result.error && result.error.message) || (MsgTopics.formFill + ' failed'))
+      e.kind = result.error && result.error.kind
+      throw e
+    }
+    return {
+      message: result.message || '',
+      patch: result.patch && typeof result.patch === 'object' ? result.patch : {},
+      missing: Array.isArray(result.missing) ? result.missing : [],
+      complete: result.complete === true,
+      errors: Array.isArray(result.errors) ? result.errors : [],
+    }
+  })
+}
+
+/**
  * optimize-error payload → 展示文案（D-41）：优先按 `code` 翻译
  * （i18n 命名空间 `optimizeError.*`，payload 整体作插值参数：`name`/`status`/`message`）；
  * 未识别 code（或缺失）→ 回落 `payload.message`（后端动态详情/兜底）。

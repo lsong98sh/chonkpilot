@@ -73,8 +73,8 @@ def _click_file(env, name):
 @case("S-EXPLORE-01", "知识库", "资源面板四段/扩展五子 tab/单类型知识树/原语面板五页签",
       stage="seeded", order=334, fp="左侧资源面板 · run_explore_kb C1–C4",
       desc="分段 = 工作区/项目/记忆/扩展（顺序固定，无旧知识库/工具一级段）；4 个 explorer-body 且仅 1 个"
-           "可见；扩展页 5 子 tab + 级别按钮 + 唯一知识树；知识/技能单类型树根与分类目录；工具树 "
-           "server → *.tool.md；点开原语 → 预览/基本信息/摘要/参数/正文 + 保存/恢复。")
+           "可见；扩展页 5 子 tab + 级别按钮 + 唯一知识树；知识/技能单类型树根与分类目录；工具树根存在"
+           "（app 级工具面为 0，D-71）；点开原语 → 预览/基本信息/摘要/参数/正文 + 保存/恢复。")
 def s_explore_01(env):
     if int(env.js("document.querySelectorAll('.explorer-seg-btn').length") or 0) < 3:
         env.js("""(()=>{const b=[...document.querySelectorAll('button.b-btn')]
@@ -150,19 +150,21 @@ def s_explore_01(env):
         env.check("%s 根下有分类目录" % lab,
                   bool(labels & {"core", "go", "ui", "ux", "browser", "desktop"}), sorted(labels)[:8])
 
-    # 工具树：类型根 → 分类目录（当前构建 app tools 目录为空 → 无 .tool.md 文件）
+    # 工具树：类型根存在即可 —— **app 级工具面为 0**（D-71/2026-11-04：工具契约由插件仓
+    # `<plugin>/src/tools/<cat>/` 自持，`src/initdata/capability/tools` 不存在、发行目录不聚合），
+    # 故 app 级工具树**按设计为空**（不再依赖旧构建残留的分类目录）。
     env.js("window.mq.emit('filetree-mode-select', %s); 'ok'"
            % json.dumps({"mode": "extensions", "ext": "tool"}))
     env.wait(lambda: True if any("工具" in (x or "") for x in env.jsj(
         "JSON.stringify([...document.querySelectorAll('.ext-subtab.active')]"
         ".map(n=>n.textContent.trim()))") or []) else None, "工具子 tab 激活", timeout=10)
-    env.wait(lambda: _kb_rows(env) if _kb_rows(env) else None, "工具树行", timeout=20)
+    rows = env.wait(lambda: _kb_rows(env) if _kb_rows(env) else None, "工具树行", timeout=20)
+    env.check("工具树根行存在", bool(rows) and "工具" in _label(rows[0]), _label(rows[0]))
     _ensure_root(env)
-    cats = env.wait(lambda: (lambda rr: rr if len(rr) >= 2 and any(
-        r.get("d") and _label(r) != _label(rr[0]) for r in rr) else None)(_kb_rows(env)),
-        "工具树分类目录", timeout=20)
-    env.check("工具树根下有分类目录", len(cats) >= 2, [_label(r) for r in cats][:8])
-    env.note("工具原语文件", "当前构建 capability/tools 各分类目录为空（工具经插件/网关提供）")
+    tool_cats = [r for r in _kb_rows(env)[1:] if r.get("d")]
+    env.check("app 级无工具分类目录（core 工具面=0，契约插件自持）",
+              tool_cats == [], [_label(r) for r in tool_cats][:8])
+    env.note("工具原语文件", "app 级 capability/tools 按设计为空（工具经插件/网关提供）")
 
     # 原语面板：从「技能」树打开一个 .skill.md（app 级资源仍有文件）
     env.js("window.mq.emit('filetree-mode-select', %s); 'ok'"

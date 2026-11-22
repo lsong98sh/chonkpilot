@@ -15,7 +15,6 @@
 package bridge_test
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -563,7 +562,8 @@ func newContextParityEnv(t *testing.T) (*bridge.Bridge, *persist.Service, string
 
 	const instanceID = "ins-ctx"
 	body, _ := json.Marshal(map[string]any{"instance_id": instanceID, "work_dir": wd, "data_dir": ""})
-	if err := bus.Emit(context.Background(), "instance-register", body).Wait().Err(); err != nil {
+	// 事件/屏障：Publish 同步派发（旧 Emit().Wait() 的屏障语义不变）。
+	if err := bus.Publish("instance-register", body); err != nil {
 		t.Fatalf("instance-register: %v", err)
 	}
 	data.Register(instanceID, wd, "")

@@ -159,7 +159,11 @@ def s_toolbar_01(env):
     env.wait(lambda: True if env.js(
         "localStorage.getItem('chonkpilot-locale')") == "en-US" else None,
         "locale en-US 生效", timeout=15)
-    env.eq("usr locale 落库 en-US", env.usr().get("locale"), "en-US")
+    # UI 先应用（localStorage 立即变），usr 落库经 bus 异步回写 → 等回读收敛再断言。
+    env.wait(lambda: True if env.usr().get("locale") == "en-US" else None,
+             "usr locale 落库 en-US", timeout=10)
+    env.check("usr locale 落库 en-US", env.usr().get("locale") == "en-US",
+              env.usr().get("locale"))
     # 语言还原走真实菜单动作（lang-select 才会应用 DOM/i18n；gui.ui.save 仅落库）
     env.check("语言菜单再开", _bar_click(env, "语言|Language") == "ok")
     env.wait(lambda: True if env.js(
@@ -169,6 +173,11 @@ def s_toolbar_01(env):
     env.wait(lambda: True if env.js(
         "localStorage.getItem('chonkpilot-locale')") == "zh-CN" else None,
         "locale 还原 zh-CN", timeout=15)
+    # 还原同样须落库收敛（避免后续用例读到 en-US 残留）。
+    env.wait(lambda: True if env.usr().get("locale") == "zh-CN" else None,
+             "usr locale 还原 zh-CN", timeout=10)
+    env.check("usr locale 还原 zh-CN", env.usr().get("locale") == "zh-CN",
+              env.usr().get("locale"))
 
     errs = [e.get("text") for e in ((env.client.console() or {}).get("entries") or [])
             if e.get("level") == "error"]

@@ -28,9 +28,23 @@ func subRaw(bus mq.Bus, subject string, h func(subject string, payload []byte)) 
 	})
 }
 
-// pubFire fire-and-forget 发布（仅测试用；= v2 Emit 不 await，忽略派发结果）。
+// pubFire fire-and-forget 发布（仅测试用）。总线 promise 退场（2026-11-19）后 = Publish；
+// Publish 同步派发到全部订阅者，旧 `Emit` 不 await 的语义不变。payload 兼容 []byte 与任意可 JSON 值。
 func pubFire(bus mq.Bus, subject string, payload any) {
-	_ = bus.Emit(context.Background(), subject, payload)
+	var b []byte
+	switch v := payload.(type) {
+	case []byte:
+		b = v
+	case nil:
+		b = []byte("{}")
+	default:
+		var err error
+		b, err = json.Marshal(v)
+		if err != nil {
+			return
+		}
+	}
+	_ = bus.Publish(subject, b)
 }
 
 // evalEnvelope 对齐 bridge 内部事件信封（bridge.go envelope：type/payload/src），

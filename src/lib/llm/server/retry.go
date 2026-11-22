@@ -380,7 +380,7 @@ func (s *Server) recoverTurnCtx(instanceID, session, turn string, scopes ...faca
 		req:       req,
 		ctx:       ctx,
 		life:      sessionrunner.NewLifecycle(cancel),
-		in:        make(chan ChatMsg, 64),
+		in:        newTurnInbox(),
 		hist:      hist,
 		asyncDone: make(chan asyncDoneMsg, 8),
 

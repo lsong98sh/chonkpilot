@@ -90,13 +90,27 @@
         <span v-else-if="message.status === 'done'" class="status-badge done">{{ $t('chat.status_done') }}</span>
         <span v-else-if="message.status === 'interrupted'" class="status-badge interrupted">{{ $t('chat.status_interrupted') }}</span>
         <span v-else-if="message.status === 'cancelled'" class="status-badge cancelled">{{ $t('chat.status_cancelled') }}</span>
-        <!-- 工具 _meta.async（I-60）：随消息回带，本地即可判断该工具裁决能力（manual 可转异步） -->
+        <!-- 工具 _meta.async（I-60）：随消息回带。auto/async/sync 保留文字徽标；
+             manual（可转异步）不再显示文字，改为下方可点击图标（点击 = 转异步）。 -->
         <span
-          v-if="asyncMode"
+          v-if="asyncMode && asyncMode !== 'manual'"
           class="status-badge async"
-          :class="{ manual: asyncMode === 'manual' }"
           :title="$t('chat.tool_async_mode', { mode: asyncMode })"
-        >{{ asyncLabel }}</span>
+        >{{ asyncMode }}</span>
+        <!-- 转后台 / 转异步（**同一动作，单一入口**）：点击发前端内部事件 →
+             mq.emit('task-background', {tool_call_id})。运行中 manual 工具显示；
+             阈值到达后 `message.manualThreshold` 被置位，图标高亮（threshold-hit）提示
+             「现在可转异步」；点击后原同步调用返回 pending，继续后台执行。 -->
+        <button
+          v-if="canDetach"
+          class="background-btn async-convert-btn"
+          :class="{ 'threshold-hit': !!message.manualThreshold }"
+          :title="detachTitle"
+          :disabled="backgrounding"
+          v-mq:[EventNames.toolBackground].click.stop="{ id: message.id }"
+        >
+          <Icon name="arrow-right-to-line" :size="12" />
+        </button>
         <!-- 「查看任务详情」（仅确有后台任务时显示，避免死点）：message.task_id（任务节点 id）
              或本卡「转后台」成功后返回的 task_id 二者其一为空时不渲染。
              点击 = ① 任务面板已收起则先打开（复用既有 tasks-toggle）→ ② 定位（任务节点走
@@ -113,19 +127,7 @@
         >
           <Icon name="list" :size="13" />
         </Button>
-        <!-- 转后台 / 转异步（**同一动作，单一入口**）：点击发前端内部事件 → mq.emit('task-background', {tool_call_id})。
-             manual：阈值到达后 `message.manualThreshold` 被置位，图标高亮（threshold-hit）提示
-             「现在可转异步」；点击后原同步调用返回 pending，继续后台执行。 -->
-        <button
-          v-if="canDetach"
-          class="background-btn"
-          :class="{ 'threshold-hit': !!message.manualThreshold }"
-          :title="detachTitle"
-          :disabled="backgrounding"
-          v-mq:[EventNames.toolBackground].click.stop="{ id: message.id }"
-        >
-          <Icon name="arrow-right" :size="12" />
-        </button>
+        <!-- 转后台 / 转异步入口已合并到上方 async-convert-btn（图标），此处不再重复渲染箭头。 -->
         <span class="header-spacer" />
         <!-- 停止（在飞工具取消）：**所有 pending/running 工具**（sync/async/auto/manual）统一显示；
              不再仅限超时裁决态。2026-09-18 起走统一取消入口 task-stop（LLM tool_call_id 优先、
@@ -254,7 +256,6 @@ const { isManualTool } = useToolAsyncMode()
 
 // 工具 _meta.async（I-60）：随消息（DB 历史 / llm-receive 实时）回带，本地优先判断裁决能力。
 const asyncMode = computed(() => (props.message._meta && props.message._meta.async) || '')
-const asyncLabel = computed(() => (asyncMode.value === 'manual' ? t('chat.tool_async_manual') : asyncMode.value))
 
 // tool_pair 运行中且可转后台：manual 工具 + 有 LLM tool-call id 且未结束（pending/running）。
 // 判定以消息本地 _meta.async 为主（I-60），无 _meta 时回落全局 tools-list 缓存。
@@ -265,10 +266,10 @@ const canBackground = computed(() => {
     (localManual || isManualTool(props.message.tool))
 })
 
-// 工具行「转后台 / 转异步」箭头：运行中 manual 工具（canBackground）。
-// 动作 = task-background{tool_call_id}。
+// 工具行「转后台 / 转异步」图标：运行中 manual 工具（canBackground）。
+// 动作 = task-background{tool_call_id}；manual 不显示文字徽标，以此图标作为唯一入口。
 const canDetach = computed(() => canBackground.value)
-// 箭头提示语：阈值已到 = 转异步（高亮）；运行中 = 转后台。
+// 图标提示语：阈值已到 = 转异步（高亮）；运行中 = 转后台。
 const detachTitle = computed(() => {
   if (props.message.manualThreshold) return t('chat.timeout_detach')
   return t('chat.tool_background')
@@ -1084,12 +1085,9 @@ const formattedTime = computed(() => {
   background: color-mix(in srgb, var(--text-secondary) 12%, var(--bg-tertiary));
 }
 
-/* 工具 _meta.async 徽标（I-60）：manual 高亮（可转异步） */
+/* 工具 _meta.async 徽标（I-60）：auto/async/sync 文字徽标（manual 改用图标入口） */
 .status-badge.async {
   background: color-mix(in srgb, var(--accent) 22%, var(--bg-tertiary));
-}
-.status-badge.async.manual {
-  background: color-mix(in srgb, var(--accent-hover) 22%, var(--bg-tertiary));
 }
 
 .pair-section {

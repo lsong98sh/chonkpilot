@@ -40,9 +40,7 @@ func dataReq(t *testing.T, bus mq.Bus, subject string, payload map[string]any) m
 		t.Fatalf("subscribe %s: %v", subject, err)
 	}
 	defer sub.Unsubscribe()
-	if err := bus.Emit(context.Background(), subject, jb(payload)).Wait().Err(); err != nil {
-		t.Fatalf("emit %s: %v", subject, err)
-	}
+	pubTopic(t, bus, subject, jb(payload))
 	select {
 	case m := <-ch:
 		return m
@@ -68,9 +66,9 @@ func TestCronSessionAttributionViaPluginCapability(t *testing.T) {
 	// 已知 work_dir 的实例（能力按 work_dir 解析实例 → 与 crontab 插件真实调用一致）。
 	wd := t.TempDir()
 	t.Cleanup(data.Reset) // 晚于 t.TempDir 注册 → LIFO 先关数据层连接，再删临时目录
-	bus.Emit(context.Background(), "instance-register", jb(map[string]any{
+	pubTopic(t, bus, "instance-register", jb(map[string]any{
 		"instance_id": "ins-cron", "client_type": "unittest", "work_dir": wd,
-	})).Wait()
+	}))
 
 	pb := pluginbridge.New(pluginbridge.Options{
 		Bus: bus, Addr: filepath.Join(t.TempDir(), "plugin.sock"), Version: "test",
@@ -194,9 +192,9 @@ func TestCronAppendNoticeViaPluginCapability(t *testing.T) {
 	llm := startLLM(t, bus, textLLMServer("ok").URL, true)
 	wd := t.TempDir()
 	t.Cleanup(data.Reset)
-	bus.Emit(context.Background(), "instance-register", jb(map[string]any{
+	pubTopic(t, bus, "instance-register", jb(map[string]any{
 		"instance_id": "ins-notice", "client_type": "unittest", "work_dir": wd,
-	})).Wait()
+	}))
 
 	pb := pluginbridge.New(pluginbridge.Options{
 		Bus: bus, Addr: filepath.Join(t.TempDir(), "plugin.sock"), Version: "test",

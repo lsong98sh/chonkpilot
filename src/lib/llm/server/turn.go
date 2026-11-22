@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -120,8 +121,8 @@ type turnCtx struct {
 	// life 是本轮生命周期闸门（创建 / 关闭 / 唯一终态；TURNRUN-1 批次 5 下沉 session/runner）。
 	life *sessionrunner.Lifecycle
 
-	in   chan ChatMsg // 输入队列
-	hist []ChatMsg    // 会话历史（llm-start 组装：摘要 + 未压缩 turn，见 BuildHistory）
+	in   *turnInbox // 输入队列（可观测 FIFO；见 turninbox.go）
+	hist []ChatMsg  // 会话历史（llm-start 组装：摘要 + 未压缩 turn，见 BuildHistory）
 	// kick 是「以**库内既有上下文**触发一次 LLM 循环」的内部触发（缓冲 1；子聊天首轮专用，
 	// SUBCHAT-2 阶段 B-2）：交接内容已由 subchat_open handler 同步落库 → 本触发只让 `engineFirstInput`
 	// 起引擎（无新输入、不重复落库 → 引擎从库带回交接消息）。loop 唯一消费点。
@@ -478,7 +479,7 @@ func newTurnCtx(parent context.Context, s *Server, req StartReq) *turnCtx {
 		req:       req,
 		ctx:       ctx,
 		life:      sessionrunner.NewLifecycle(cancel),
-		in:        make(chan ChatMsg, 64),
+		in:        newTurnInbox(),
 		hist:      hist,
 		kick:      make(chan struct{}, 1),
 		inboxCh:   make(chan facade.InboxItem, 16),
@@ -1053,31 +1054,54 @@ func feedDroppable(msg ChatMsg) bool {
 }
 
 func (tc *turnCtx) feed(msg ChatMsg) {
-	select {
-	case tc.in <- msg:
+	if tc.in == nil {
 		return
+	}
+	select {
 	case <-tc.Done():
 		return
 	default:
 	}
-	// 队列满：有界邮箱 + 明确丢弃策略。
-	//   - 可丢类（工具通知）：直接丢弃并记录，不等待；
-	//   - 不可丢类（tool 结果 / 「继续」/ 用户文本）：转后台 goroutine 非阻塞投递。
-	//     关键：loop 自身也会投递（引擎的自动续写「继续」）——同步阻塞会自死锁（队列满时
-	//     消费方恰是调用方自身）；非 loop 调用方则在总线同步派发线程上阻塞（宿主 UI 线程冻结）。
-	//     仅 done / ctx 取消才放弃投递。
-	if feedDroppable(msg) {
-		logf("[chonkpilot-server] turn %s 输入队列已满，丢弃 role=%s kind=%s 通知消息\n",
+	n := tc.in.Len()
+	if n >= turnInputHighWater {
+		logf("[chonkpilot-server] turn %s 输入队列高水位：%d 条（role=%s kind=%s）\n",
+			tc.req.Turn, n, msg.Role, msg.Kind)
+	}
+	// 软上限只作用于「工具通知」（非必需）；tool 结果 / 用户文本 / 「继续」承载续轮必需输入，
+	// 永不丢弃（队列按需增长，Len 可见）。
+	if feedDroppable(msg) && n >= turnInputSoftCap {
+		logf("[chonkpilot-server] turn %s 输入队列达软上限，丢弃 role=%s kind=%s 通知消息\n",
 			tc.req.Turn, msg.Role, msg.Kind)
 		return
 	}
-	go func() {
-		select {
-		case tc.in <- msg:
-		case <-tc.Done():
-		case <-tc.ctx.Done():
+	tc.in.Push(msg)
+}
+
+// outstandingToolNames 返回本 turn **全部帧**当前在飞 / 待派发的工具名（去重、排序）。
+//
+// 只读快照（`session-running-list` 展示用）：Pending（转异步挂起）按 toolCallID 取值，
+// Inflight 直接是 callID；名字来自派发时登记的 toolCallMeta。调用方不得在此持 s.mu
+// （本方法取 tc.mu；与 registerPending 的「先 tc.mu 后 s.mu」保持同向，避免锁序反转）。
+func (tc *turnCtx) outstandingToolNames() []string {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	names := map[string]struct{}{}
+	add := func(callID string) {
+		if name := tc.toolCallMeta[callID].name; name != "" {
+			names[name] = struct{}{}
 		}
-	}()
+	}
+	tc.frames.EachPending(func(_ string, p pendingTool) { add(p.toolCallID) })
+	tc.frames.EachInflight(func(callID string, _ time.Time) { add(callID) })
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	for name := range names {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // loop 调度循环 = 引擎唯一执行路径（A4-P4b）：一轮完整 turn（首个输入等待 → LLM step →

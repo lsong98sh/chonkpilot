@@ -79,9 +79,9 @@ func newBus(t *testing.T) mq.Bus {
 func registerInstance(t *testing.T, bus mq.Bus, instanceID string) {
 	t.Helper()
 	t.Cleanup(data.Reset) // 晚于本函数 t.TempDir 注册 → LIFO 先关数据层连接，再删临时目录
-	bus.Emit(context.Background(), "instance-register", jb(map[string]any{
+	pubTopic(t, bus, "instance-register", map[string]any{
 		"instance_id": instanceID, "client_type": "unittest", "work_dir": t.TempDir(),
-	}))
+	})
 }
 
 // startLLM 建 server（文本 LLM；DisableMCP 由调用方决定）。
@@ -105,15 +105,9 @@ func startLLM(t *testing.T, bus mq.Bus, llmBase string, disableMCP bool) *llmser
 // startTurn 发 session-start 并等 ack。
 func startTurn(t *testing.T, bus mq.Bus, session, turn, instanceID string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	v := bus.Emit(ctx, "session-start", map[string]any{
+	res := callTopic(t, bus, "session-start", map[string]any{
 		"instance_id": instanceID, "session": session, "turn": turn,
-	}).Wait()
-	if err := v.Err(); err != nil {
-		t.Fatalf("session-start: %v", err)
-	}
-	res, _ := v.Result.(map[string]any)
+	})
 	if ok, _ := res["accepted"].(bool); !ok {
 		t.Fatalf("session-start rejected: %+v", res)
 	}
@@ -202,10 +196,10 @@ func TestSessionPlainTextTurn(t *testing.T) {
 	startTurn(t, bus, session, turn, "ins-llm")
 
 	w := watch(t, bus, turn)
-	bus.Emit(context.Background(), "session-send", jb(map[string]any{
+	pubTopic(t, bus, "session-send", map[string]any{
 		"instance_id": "ins-llm", "session": session, "turn": turn,
 		"type": "text-user", "content": "hello",
-	}))
+	})
 	evs, status := waitComplete(t, w, 10*time.Second)
 	if status != "complete" {
 		t.Fatalf("status = %q, want complete (events=%+v)", status, evs)
@@ -247,13 +241,7 @@ func TestLLMSimpleOneShot(t *testing.T) {
 	bus := newBus(t)
 	startLLM(t, bus, llm.URL, false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	v := bus.Emit(ctx, "llm-simple", map[string]any{"prompt": "summarize this"}).Wait()
-	if err := v.Err(); err != nil {
-		t.Fatalf("llm-simple: %v", err)
-	}
-	res, _ := v.Result.(map[string]any)
+	res := callTopic(t, bus, "llm-simple", map[string]any{"prompt": "summarize this"})
 	if str(res, "text") != "one-shot-reply" {
 		t.Fatalf("llm-simple text = %q, want one-shot-reply", str(res, "text"))
 	}
@@ -272,10 +260,10 @@ func TestSessionContinueSameTurn(t *testing.T) {
 	const session, turn = "s-llm-cont", "t-llm-cont"
 	startTurn(t, bus, session, turn, "ins-llm")
 	w := watch(t, bus, turn)
-	bus.Emit(context.Background(), "session-send", jb(map[string]any{
+	pubTopic(t, bus, "session-send", map[string]any{
 		"instance_id": "ins-llm", "session": session, "turn": turn,
 		"type": "text-user", "content": "hello",
-	}))
+	})
 	if _, status := waitComplete(t, w, 10*time.Second); status != "complete" {
 		t.Fatalf("first status = %q, want complete", status)
 	}
@@ -283,17 +271,11 @@ func TestSessionContinueSameTurn(t *testing.T) {
 	// 同轮次继续：session-start 带 continue:true + 同一 turn
 	// （loop 清 busy 在 session-complete 广播之后，可能短暂 "session busy" → 有界重试）
 	w2 := watch(t, bus, turn)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	var res map[string]any
 	for i := 0; i < 40; i++ {
-		v := bus.Emit(ctx, "session-start", map[string]any{
+		res = callTopic(t, bus, "session-start", map[string]any{
 			"instance_id": "ins-llm", "session": session, "turn": turn, "continue": true,
-		}).Wait()
-		if err := v.Err(); err != nil {
-			t.Fatalf("continue session-start: %v", err)
-		}
-		res, _ = v.Result.(map[string]any)
+		})
 		if ok, _ := res["accepted"].(bool); ok {
 			break
 		}
@@ -308,10 +290,10 @@ func TestSessionContinueSameTurn(t *testing.T) {
 	if str(res, "turn") != turn {
 		t.Fatalf("continue turn = %q, want reuse %q", str(res, "turn"), turn)
 	}
-	bus.Emit(context.Background(), "session-send", jb(map[string]any{
+	pubTopic(t, bus, "session-send", map[string]any{
 		"instance_id": "ins-llm", "session": session, "turn": turn,
 		"type": "text-user", "content": "继续",
-	}))
+	})
 	evs, status := waitComplete(t, w2, 10*time.Second)
 	if status != "complete" {
 		t.Fatalf("continue status = %q, want complete (events=%+v)", status, evs)
@@ -345,14 +327,14 @@ func TestSessionCancelInterrupted(t *testing.T) {
 	const session, turn = "s-llm-cx", "t-llm-cx"
 	startTurn(t, bus, session, turn, "ins-llm")
 	w := watch(t, bus, turn)
-	bus.Emit(context.Background(), "session-send", jb(map[string]any{
+	pubTopic(t, bus, "session-send", map[string]any{
 		"instance_id": "ins-llm", "session": session, "turn": turn,
 		"type": "text-user", "content": "hang",
-	}))
+	})
 	time.Sleep(300 * time.Millisecond)
-	bus.Emit(context.Background(), "session-cancel", jb(map[string]any{
+	pubTopic(t, bus, "session-cancel", map[string]any{
 		"instance_id": "ins-llm", "session": session, "turn": turn,
-	}))
+	})
 	_, status := waitComplete(t, w, 8*time.Second)
 	if status != "interrupted" {
 		t.Fatalf("status = %q, want interrupted", status)
@@ -370,16 +352,14 @@ func TestTaskBackgroundForwardsGateway(t *testing.T) {
 	startLLM(t, bus, llm.URL, false) // DisableMCP=false：内嵌真实 gateway
 	time.Sleep(500 * time.Millisecond)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	v := bus.Emit(ctx, "task-background", map[string]any{
+	res, err := callTopicErr(t, bus, "task-background", map[string]any{
 		"instance_id": "ins-llm", "tool_call_id": "tc-none",
-	}).Wait()
-	if v.Err() == nil {
-		t.Fatalf("task-background for unknown tool_call_id should error, got %+v", v.Result)
+	})
+	if err == nil {
+		t.Fatalf("task-background for unknown tool_call_id should error, got %+v", res)
 	}
-	if !strings.Contains(v.Err().Error(), "not found") {
-		t.Fatalf("err = %v, want contains not found", v.Err())
+	if !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("err = %v, want contains not found", err)
 	}
 }
 
@@ -392,19 +372,16 @@ func TestDomainToolsListFields(t *testing.T) {
 	srv := startLLM(t, bus, llm.URL, false) // DisableMCP=false：内嵌 gateway + 域工具/agent 注册
 	startMovedDomainPlugin(t, bus, srv)     // ask_user/next_run/subchat_* 已迁 task 插件：测试适配
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
 	// 轮询 mcp-tools-list 直到域工具（ask_user）注入完成
 	var tools []any
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		v := bus.Emit(ctx, "mcp-tools-list", map[string]any{}).Wait()
-		if v.Err() == nil {
-			if res, ok := v.Result.(map[string]any); ok {
-				tools, _ = res["tools"].([]any)
+		res, err := callTopicErr(t, bus, "mcp-tools-list", map[string]any{})
+		if err == nil {
+			if m, ok := res.(map[string]any); ok {
+				tools, _ = m["tools"].([]any)
 				for _, it := range tools {
-					if m, ok := it.(map[string]any); ok && str(m, "name") == "ask_user" {
+					if tm, ok := it.(map[string]any); ok && str(tm, "name") == "ask_user" {
 						goto found
 					}
 				}
@@ -439,12 +416,8 @@ found:
 	}
 	// prompts list：25 §5/T2（2026-09-25）—— agent 已撤出资产面 → **不得再列 type=agent**
 	// （旧「域 agent 经 prompts/register 注册为资产」已撤；agent 只经系统提示词"注入"）。
-	v := bus.Emit(ctx, "mcp-prompts-list", map[string]any{}).Wait()
-	if v.Err() != nil {
-		t.Fatalf("mcp-prompts-list: %v", v.Err())
-	}
-	res, _ := v.Result.(map[string]any)
-	prompts, _ := res["prompts"].([]any)
+	pres := callTopic(t, bus, "mcp-prompts-list", map[string]any{})
+	prompts, _ := pres["prompts"].([]any)
 	for _, it := range prompts {
 		m, _ := it.(map[string]any)
 		if str(m, "type") == "agent" {

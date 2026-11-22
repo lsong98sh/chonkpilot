@@ -157,7 +157,7 @@ func TestSubChatEndToEndBlackBox(t *testing.T) {
 
 	// ① 主会话首问 → mock LLM 调 subchat_open → 建子聊天 + 发 subchat-opened
 	w := watch(t, bus, mainTurn)
-	bus.Emit(context.Background(), "session-send", jb(map[string]any{
+	pubTopic(t, bus, "session-send", jb(map[string]any{
 		"instance_id": "ins-bb", "session": mainSession, "turn": mainTurn,
 		"type": "text-user", "content": "请开个子聊天",
 	}))
@@ -206,13 +206,7 @@ func TestSubChatEndToEndBlackBox(t *testing.T) {
 	// ③ subchat-list：带 parent_id → 该父会话子聊天（含生命周期）；缺省 → 全局未结束
 	list := func(payload map[string]any) []any {
 		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		v := bus.Emit(ctx, "subchat-list", jb(payload)).Wait()
-		if err := v.Err(); err != nil {
-			t.Fatalf("subchat-list: %v", err)
-		}
-		res, _ := v.Result.(map[string]any)
+		res := callTopic(t, bus, "subchat-list", payload)
 		if e, has := res["error"]; has {
 			t.Fatalf("subchat-list 失败：%v", e)
 		}
@@ -246,14 +240,9 @@ func TestSubChatEndToEndBlackBox(t *testing.T) {
 	}, 5*time.Second)
 
 	// ④ 用户拍板 subchat-finish → finished + subchat-state
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	v := bus.Emit(ctx, "subchat-finish", jb(map[string]any{"instance_id": "ins-bb", "session_id": sid})).Wait()
-	if err := v.Err(); err != nil {
-		t.Fatalf("subchat-finish: %v", err)
-	}
-	if res, _ := v.Result.(map[string]any); res["ok"] != true {
-		t.Fatalf("subchat-finish 应返回 {ok:true}：%+v", v.Result)
+	res := callTopic(t, bus, "subchat-finish", map[string]any{"instance_id": "ins-bb", "session_id": sid})
+	if res["ok"] != true {
+		t.Fatalf("subchat-finish 应返回 {ok:true}：%+v", res)
 	}
 	rec.wait(t, "subchat-state", func(m map[string]any) bool {
 		return str(m, "session_id") == sid && str(m, "lifecycle") == "finished"

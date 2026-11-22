@@ -145,21 +145,14 @@ func TestServerResultKeysSubsetOfContract(t *testing.T) {
 	registerInstance(t, bus, "ins-cr")
 	time.Sleep(500 * time.Millisecond)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	t.Run("llm-start", func(t *testing.T) {
 		ts, ok := byTopic["llm-start"]
 		if !ok {
 			t.Fatal("契约未收录 llm-start")
 		}
-		v := bus.Emit(ctx, "session-start", map[string]any{
+		res := callTopic(t, bus, "session-start", map[string]any{
 			"instance_id": "ins-cr", "session": "s-cr", "turn": "t-cr",
-		}).Wait()
-		if err := v.Err(); err != nil {
-			t.Fatalf("session-start: %v", err)
-		}
-		res, _ := v.Result.(map[string]any)
+		})
 		srvAssertKeys(t, "llm-start", "result", ts.Result, res)
 	})
 
@@ -168,11 +161,7 @@ func TestServerResultKeysSubsetOfContract(t *testing.T) {
 		if !ok {
 			t.Fatal("契约未收录 llm-simple")
 		}
-		v := bus.Emit(ctx, "llm-simple", map[string]any{"prompt": "hi"}).Wait()
-		if err := v.Err(); err != nil {
-			t.Fatalf("llm-simple: %v", err)
-		}
-		res, _ := v.Result.(map[string]any)
+		res := callTopic(t, bus, "llm-simple", map[string]any{"prompt": "hi"})
 		srvAssertKeys(t, "llm-simple", "result", ts.Result, res)
 	})
 }
@@ -217,7 +206,7 @@ func TestServerEventKeysSubsetOfContract(t *testing.T) {
 		t.Fatalf("subscribe: %v", err)
 	}
 
-	bus.Emit(context.Background(), "session-send", jb(map[string]any{
+	pubTopic(t, bus, "session-send", jb(map[string]any{
 		"instance_id": "ins-cr2", "session": session, "turn": turn,
 		"type": "text-user", "content": "hello",
 	}))

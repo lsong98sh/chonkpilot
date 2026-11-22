@@ -239,12 +239,24 @@ def s_plug_01_plugin_surface(env):
            "documentElement[data-theme]=dark；随后还原 light 并确认生效。")
 def s_theme_01_theme_roundtrip(env):
     env.capture(["data-user-config-changed"])
-    env.req("gui.ui.save", {"ui": {"theme": "dark"}})
-    env.wait(lambda: env.usr().get("theme") == "dark", "usr theme == dark", timeout=15)
-    dom = env.wait(lambda: True if env.js(
-        "document.documentElement.getAttribute('data-theme')") == "dark" else None,
-        "DOM data-theme == dark", timeout=20)
-    env.check("DOM 主题已生效", dom is True)
+    # 广播逐窗口异步投递：落库成功但首轮事件丢失/早于订阅时，DOM 不会变 ——
+    # 与下方 light 还原同口径，按「落库已 dark、DOM 仍非 dark → 重发」收敛（最多 3 次）。
+    dom = None
+    tries = 0
+    for tries in range(1, 4):
+        env.req("gui.ui.save", {"ui": {"theme": "dark"}})
+        env.wait(lambda: env.usr().get("theme") == "dark", "usr theme == dark", timeout=15)
+        try:
+            dom = env.wait(lambda: True if env.js(
+                "document.documentElement.getAttribute('data-theme')") == "dark" else None,
+                "DOM data-theme == dark（第 %d 次）" % tries, timeout=8)
+            break
+        except AssertionError:
+            env.note("主题应用重试 #%d：DOM=%r"
+                     % (tries, env.js("document.documentElement.getAttribute('data-theme')")))
+    env.check("DOM 主题已生效", dom is True,
+              "tries=%d dom=%r" % (tries, env.js(
+                  "document.documentElement.getAttribute('data-theme')")))
 
     evs = [e.get("payload") for e in env.events("data-user-config-changed")]
     env.check("配置变更广播到达", len(evs) >= 1, "n=%d" % len(evs))

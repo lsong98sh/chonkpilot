@@ -48,16 +48,11 @@ func startFakeFront(t *testing.T, path string) *fakeFront {
 					msgkeys.InstanceClaimResultDataDir:    "C:/wd/.chonkpilot",
 				}}
 			case "data-demo-load":
-				var m struct {
-					ReqID string `json:"req_id"`
-				}
-				_ = json.Unmarshal(payload, &m)
-				// persist 应答路径：与请求同主题的事件（携带 req_id），dataViaPersist 据此收敛。
-				_ = c.SendEvent("data-demo-load", map[string]any{
-					"req_id": m.ReqID, "ok": true,
-					"result": map[string]any{"list": []any{"x"}},
-				})
-				return uds.Response{OK: true}
+				// UDS 是请求-应答：结果直接走 Response（uds.Client.Publish 会合成
+				// {req_id,ok,result} 信封回投给本地订阅者 —— 与 in-process persist 的
+				// 「同主题事件」对 dataViaPersist 等价）。若仍发事件，合成的空结果信封会先到，
+				// 订阅者会以 nil 结果提前收敛（2026-11-22）。
+				return uds.Response{OK: true, Result: map[string]any{"list": []any{"x"}}}
 			default:
 				return uds.Response{OK: true}
 			}
@@ -104,10 +99,10 @@ func TestRemoteBusBridgeOverUDS(t *testing.T) {
 	t.Cleanup(func() { _ = cli.Close() })
 
 	// 1) 连接先 claim（绑定实例）——否则其后 instance-register 缺连接身份。
-	if v := cli.Emit(context.Background(), msgkeys.TopicInstanceClaim, map[string]any{
-		"user": "u", "work_dir": "C:/wd",
-	}).Wait(); v.Err() != nil {
-		t.Fatalf("instance-claim: %v", v.Err())
+	//    UDS 客户端无请求-应答（无 Emit）；Publish 为阻塞发送，错误即发送错误。
+	claimBody, _ := json.Marshal(map[string]any{"user": "u", "work_dir": "C:/wd"})
+	if err := cli.Publish(msgkeys.TopicInstanceClaim, claimBody); err != nil {
+		t.Fatalf("instance-claim: %v", err)
 	}
 
 	var (

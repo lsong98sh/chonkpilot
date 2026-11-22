@@ -109,7 +109,7 @@
             </div>
             <!-- 环境变量：K=V 行编辑 -->
             <div class="form-item form-item-full">
-              <label class="form-label">{{ $t('config.mcp.env') }}<span v-if="aiMark('env')" class="ai-badge">{{ $t('config.mcp.aiSuggested') }}</span></label>
+              <label class="form-label">{{ $t('config.mcp.env') }}</label>
               <KeyValueEditor
                 v-model="envText"
                 mode="kv"
@@ -154,17 +154,11 @@
       </Tabs>
     </div>
 
-    <!-- 就地状态区（不随页签滚动；AI 注记 / 错误，固定在底栏上方） -->
-    <div v-if="aiError || aiNotes" class="status-area">
-      <div v-if="aiError" class="ai-fill-error">{{ aiError }}</div>
-      <div v-else-if="aiNotes" class="ai-fill-note">{{ $t('config.mcp.aiFillNote', { notes: aiNotes }) }}</div>
-    </div>
-
     <!-- 底部按钮区（固定在滚动区之外，不随内容滚动）：
-         左侧「AI 填充」，右侧「启用 + 取消 + 保存」（与 EditLLMDialog 同布局口径）。 -->
+         左侧「智能填写」，右侧「启用 + 取消 + 保存」（与 EditLLMDialog 同布局口径）。 -->
     <div class="edit-footer">
       <div class="footer-left">
-        <Button :disabled="aiLoading" @click="openAiFill">{{ $t('config.mcp.aiFill') }}</Button>
+        <AiFormFill :form="formFill" :values="mcpFormValues()" />
       </div>
       <div class="footer-enabled">
         <label class="form-label">{{ $t('config.mcp.enabled') }}</label>
@@ -172,22 +166,6 @@
       </div>
       <Button v-mq:[EventNames.editMcpCancel].click>{{ $t('common.cancel') }}</Button>
       <Button type="primary" v-mq:[EventNames.editMcpSave].click>{{ $t('common.save') }}</Button>
-    </div>
-
-    <!-- AI 填充对话框：自然语言 → 结构化字段建议 → **只回填待保存态**（不落库）。
-         后端经点分相对主题 config.suggest（MsgTopics.configSuggest）；level/enabled/isolate/
-         sandbox/hot_tools 等禁填字段不动（后端白名单亦丢弃）。transport 回填后自动联动显隐。 -->
-    <div v-if="aiDialogOpen" class="ai-modal-mask" @click.self="closeAiFill">
-      <div class="ai-modal">
-        <div class="ai-modal-title">{{ $t('config.mcp.aiFillDialogTitle') }}</div>
-        <Textarea v-model="aiText" :rows="5" :placeholder="$t('config.mcp.aiFillPlaceholder')" />
-        <div class="ai-fill-hint">{{ $t('config.mcp.aiFillHint') }}</div>
-        <div v-if="aiError" class="ai-fill-error">{{ aiError }}</div>
-        <div class="ai-modal-actions">
-          <Button :disabled="aiLoading" @click="closeAiFill">{{ $t('common.cancel') }}</Button>
-          <Button type="primary" :loading="aiLoading" :disabled="aiLoading || !aiText.trim()" @click="generateSuggest">{{ $t('config.mcp.aiFillConfirm') }}</Button>
-        </div>
-      </div>
     </div>
   </div>
 </template>
@@ -200,8 +178,10 @@ import { Button, Input, Textarea, Select, Switch, Tabs, Tooltip, KeyValueEditor,
 import { MAX_NAME, MAX_URL, MAX_PATH, isHttpUrl, isAbsolutePath, tooLong, trimStr } from '../../utils/fieldRules'
 import Icon from '@ckfw/components/icon/Icon.vue'
 import { stripToolPrefix } from '../../utils/toolSource'
-import { classifyError } from '../../utils/errorMessage'
-import { suggestConfig } from '../../api/config'
+import AiFormFill from '../../ai/form/AiFormFill.vue'
+import { useFormFill } from '../../ai/form/useFormFill'
+import { setPath } from '../../ai/form/descriptor'
+import { createMcpDescriptor } from './mcpDescriptor'
 import mq, { currentInstanceId } from '@ckfw/utils/mq.js'
 import { EventNames } from '../../events/event-names'
 import { MsgClientTopics, MsgTopics } from '../../events/msgkeys.js'
@@ -462,89 +442,56 @@ function handleSave() {
   // 级别：保存落对应级 `capability/mcps/<名>.json`（app/user/project/prjusr）
   localData.level = level.value
   emit('save', { ...localData }, props.editIndex)
-  aiFields.value = [] // 保存后清「AI 建议」标记
+  formFill.clearAllAiMarks() // 保存后清「AI 建议」标记
 }
 
-// ── AI 填充（AICFG-1）：自然语言 → 结构化字段建议（config.suggest）──────────────
-// 入口在底栏左侧「AI 填充」（点击弹出对话框，与 EditLLMDialog 同交互）；只回填**待保存态**、
-// 标「AI 建议」；level/enabled/isolate/沙箱/hot_tools 禁填（不在白名单）。
+// ── AI 填写（AIFORM-1）：自然语言 → 多轮 → patch_formdata → 待填态 ──────────────
+// 只回填**待保存态**；env/headers/level/enabled/isolate/hot_tools 不进入 descriptor。
 // transport 回填后写 transport ref → showUrl/showSpawn 联动显隐（复用既有逻辑）。
-const AI_MCP_FIELDS = ['name', 'transport', 'description', 'url', 'runtime', 'args', 'env', 'namespace', 'timeout']
-const ALLOWED_MCP_TRANSPORT = ['stdio', 'http', 'sse']
+const mcpDescriptor = createMcpDescriptor(t)
+const formFill = useFormFill({
+  descriptor: mcpDescriptor,
+  mode: computed(() => (props.editIndex >= 0 ? 'edit' : 'create')),
+  title: () => t('config.mcp.aiFillDialogTitle'),
+  getValues: mcpFormValues,
+  applyPatch: applyMcpPatch,
+  setValues: replaceMcpValues,
+})
 
-const aiDialogOpen = ref(false)
-const aiText = ref('')
-const aiLoading = ref(false)
-const aiFields = ref([])
-const aiError = ref('')
-const aiNotes = ref('')
+function mcpFormValues() {
+  return {
+    ...localData,
+    transport: transport.value === 'auto' ? '' : transport.value,
+    args: textToArgs(argsText.value),
+  }
+}
 
-function aiMark(key) { return aiFields.value.includes(key) }
+function applyMcpPatch(patch) {
+  for (const [key, value] of Object.entries(patch || {})) {
+    if (key === 'transport') {
+      const next = transportToForm(value)
+      if (['stdio', 'http', 'sse'].includes(next)) transport.value = next
+      continue
+    }
+    if (key === 'args') {
+      if (Array.isArray(value)) argsText.value = normalizeArgs(value).join('\n')
+      continue
+    }
+    setPath(localData, key, value)
+  }
+}
+
+function replaceMcpValues(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return
+  for (const key of Object.keys(localData)) delete localData[key]
+  Object.assign(localData, snapshot)
+  if (snapshot.transport !== undefined) transport.value = transportToForm(snapshot.transport)
+  if (snapshot.args !== undefined) argsText.value = normalizeArgs(snapshot.args).join('\n')
+}
+
+function aiMark(key) { return formFill.aiSuggested.value.includes(key) }
 // 用户手填/改选即清除标记（由 .edit-scroll 的 @input/@change 原生事件冒泡触发；零 watch）。
-function clearAiMarks() {
-  if (aiFields.value.length) aiFields.value = []
-}
-
-function openAiFill() {
-  aiError.value = ''
-  aiDialogOpen.value = true
-}
-function closeAiFill() {
-  if (!aiLoading.value) aiDialogOpen.value = false
-}
-
-// 只把白名单字段写入待保存态（level/沙箱等禁填字段一律不动）。
-function applySuggest(fields) {
-  const applied = []
-  for (const k of AI_MCP_FIELDS) {
-    if (!(k in fields)) continue
-    if (k === 'transport') {
-      const tv = transportToForm(fields.transport)
-      if (!ALLOWED_MCP_TRANSPORT.includes(tv)) continue // 未知/空 → 不写（保持原值）
-      transport.value = tv
-    } else if (k === 'args' || k === 'env') {
-      if (!Array.isArray(fields[k])) continue
-      const joined = normalizeArgs(fields[k]).join('\n')
-      if (k === 'args') argsText.value = joined
-      else envText.value = joined
-    } else {
-      localData[k] = fields[k]
-    }
-    applied.push(k)
-  }
-  aiFields.value = applied
-}
-
-async function generateSuggest() {
-  const text = (aiText.value || '').trim()
-  if (aiLoading.value || !text) return
-  aiLoading.value = true
-  aiError.value = ''
-  aiNotes.value = ''
-  try {
-    const current = {
-      name: localData.name, transport: transport.value, description: localData.description,
-      url: localData.url, runtime: localData.runtime, namespace: localData.namespace,
-      timeout: localData.timeout,
-    }
-    const res = await suggestConfig('mcp', text, current)
-    applySuggest(res.fields || {})
-    aiNotes.value = res.notes || ''
-    // 成功即关闭填充对话框并回到「基本信息」页签核对结果（与 EditLLMDialog 同口径）
-    aiDialogOpen.value = false
-    activeTab.value = 'basic'
-  } catch (e) {
-    const msg = (e && e.message) || String(e)
-    if (e && e.kind === 'invalid') {
-      aiError.value = t('config.mcp.aiFillInvalid')
-    } else {
-      const cls = classifyError(msg)
-      aiError.value = t(cls.key, cls.params)
-    }
-  } finally {
-    aiLoading.value = false
-  }
-}
+function clearAiMarks() { formFill.clearAllAiMarks() }
 
 // 交互事件化：v-mq 触发 → 本地执行（弹窗为单实例）
 onMounted(() => {

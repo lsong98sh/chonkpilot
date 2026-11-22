@@ -83,7 +83,7 @@
                 <Tooltip :content="$t('config.llm.capabilityReasoningHint')" placement="top">
                   <Icon name="help" :size="13" class="label-help" />
                 </Tooltip>
-                <span v-if="aiMark('capabilities')" class="ai-badge">{{ $t('config.llm.aiSuggested') }}</span>
+                <span v-if="aiMark('capability.reasoning')" class="ai-badge">{{ $t('config.llm.aiSuggested') }}</span>
               </label>
               <Select
                 v-model="localData.capability.reasoning"
@@ -97,7 +97,7 @@
                 <Tooltip :content="$t('config.llm.capabilityVisionHint')" placement="top">
                   <Icon name="help" :size="13" class="label-help" />
                 </Tooltip>
-                <span v-if="aiMark('capabilities')" class="ai-badge">{{ $t('config.llm.aiSuggested') }}</span>
+                <span v-if="aiMark('capability.vision')" class="ai-badge">{{ $t('config.llm.aiSuggested') }}</span>
               </label>
               <Select
                 v-model="localData.capability.vision"
@@ -107,7 +107,7 @@
             </div>
             <!-- ⑥ 思考模式 | 温度 -->
             <div class="form-item form-item-12">
-              <label class="form-label">{{ $t('config.llm.thinking') }}<span v-if="aiMark('reasoningEffort') || aiMark('thinking')" class="ai-badge">{{ $t('config.llm.aiSuggested') }}</span></label>
+              <label class="form-label">{{ $t('config.llm.thinking') }}<span v-if="aiMark('reasoningEffort')" class="ai-badge">{{ $t('config.llm.aiSuggested') }}</span></label>
               <Select v-model="localData.reasoningEffort" :options="reasoningOptions" :placeholder="$t('config.llm.reasoningPlaceholder')" />
             </div>
             <div class="form-item form-item-12">
@@ -152,10 +152,8 @@
       </Tabs>
     </div>
 
-    <!-- 就地状态区（不随页签滚动；AI 注记/错误 + 测试连接结果） -->
-    <div v-if="aiError || aiNotes || testing || testResult" class="status-area">
-      <div v-if="aiError" class="ai-fill-error">{{ aiError }}</div>
-      <div v-else-if="aiNotes" class="ai-fill-note">{{ $t('config.llm.aiFillNote', { notes: aiNotes }) }}</div>
+    <!-- 就地状态区（不随页签滚动；测试连接结果） -->
+    <div v-if="testing || testResult" class="status-area">
       <div v-if="testing || testResult" class="test-conn">
         <span v-if="testing" class="test-conn-pending">{{ $t('config.llm.testing') }}</span>
         <template v-else-if="testResult && testResult.ok">
@@ -169,10 +167,10 @@
       </div>
     </div>
 
-    <!-- 底部按钮区（固定在滚动区之外，不随内容滚动）：左侧「AI 填充 + 测试连接」，右侧「取消 / 保存」 -->
+    <!-- 底部按钮区（固定在滚动区之外，不随内容滚动）：左侧「智能填写 + 测试连接」，右侧「取消 / 保存」 -->
     <div class="edit-footer">
       <div class="footer-left">
-        <Button :disabled="aiLoading" @click="openAiFill">{{ $t('config.llm.aiFill') }}</Button>
+        <AiFormFill :form="formFill" :values="localData" />
         <Button
           :loading="testing"
           :disabled="!canTest"
@@ -183,32 +181,20 @@
       <Button v-mq:[EventNames.editLlmCancel].click>{{ $t('common.cancel') }}</Button>
       <Button type="primary" v-mq:[EventNames.editLlmSave].click>{{ $t('common.save') }}</Button>
     </div>
-
-    <!-- AI 填充对话框：自然语言 → 结构化字段建议 → **只回填待保存态**（不落库）。
-         后端经点分相对主题 config.suggest（MsgTopics.configSuggest）；apiKey 绝不代填。 -->
-    <div v-if="aiDialogOpen" class="ai-modal-mask" @click.self="closeAiFill">
-      <div class="ai-modal">
-        <div class="ai-modal-title">{{ $t('config.llm.aiFillDialogTitle') }}</div>
-        <Textarea v-model="aiText" :rows="5" :placeholder="$t('config.llm.aiFillPlaceholder')" />
-        <div class="ai-fill-hint">{{ $t('config.llm.aiFillHint') }}</div>
-        <div v-if="aiError" class="ai-fill-error">{{ aiError }}</div>
-        <div class="ai-modal-actions">
-          <Button :disabled="aiLoading" @click="closeAiFill">{{ $t('common.cancel') }}</Button>
-          <Button type="primary" :loading="aiLoading" :disabled="aiLoading || !aiText.trim()" @click="generateSuggest">{{ $t('config.llm.aiFillConfirm') }}</Button>
-        </div>
-      </div>
-    </div>
   </div>
 </template>
 
 <script setup>
 import { reactive, ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Button, Input, Textarea, Select, Tabs, Tooltip, KeyValueEditor, message } from '@ckfw/components/ui/index.js'
+import { Button, Input, Select, Tabs, Tooltip, KeyValueEditor, message } from '@ckfw/components/ui/index.js'
 import Icon from '@ckfw/components/icon/Icon.vue'
 import { DEFAULT_LLM_PROTOCOL, RESPONSES_LLM_PROTOCOL, ANTHROPIC_LLM_PROTOCOL } from '../../config/defaults'
 import { classifyError } from '../../utils/errorMessage'
-import { suggestConfig } from '../../api/config'
+import AiFormFill from '../../ai/form/AiFormFill.vue'
+import { useFormFill } from '../../ai/form/useFormFill'
+import { setPath } from '../../ai/form/descriptor'
+import { createLlmDescriptor } from './llmDescriptor'
 import mq from '@ckfw/utils/mq.js'
 import { EventNames } from '../../events/event-names'
 // INPUTVAL-1：字段基线（与后端 validate.go 同源口径）。
@@ -433,98 +419,38 @@ function handleSave() {
   localData.extraParams = textToParams(extraParamsText.value)
   localData.headers = textToHeaders(headersText.value)
   emit('save', { ...localData }, props.editIndex)
-  aiFields.value = [] // 保存后清「AI 建议」标记
+  formFill.clearAllAiMarks() // 保存后清「AI 建议」标记
 }
 
-// ── AI 填充（AICFG-1）：自然语言 → 结构化字段建议（config.suggest）──────────────
-// 只回填**待保存态**、标「AI 建议」；**apiKey 绝不代填**（不在白名单，后端亦丢弃）。
+// ── AI 填写（AIFORM-1）：自然语言 → 多轮 → patch_formdata → 待填态 ──────────────
+// 只回填**待保存态**、标「AI 建议」；apiKey / headers / extraParams 不进入 descriptor。
 // 回填后由用户点既有【测试连接】验证，再点【保存】落库（本组件不写任何配置）。
-// 白名单（§4）：可填 + 仅建议值字段（apiKey / headers 不在内）。
-const AI_LLM_FIELDS = [
-  'name', 'model', 'protocol', 'baseUrl',
-  'maxContextToken', 'maxOutputToken', 'thinking', 'reasoningEffort',
-  'capabilities', 'temperature', 'maxToolIterations', 'extraParams',
-]
+const llmDescriptor = createLlmDescriptor(t)
+const formFill = useFormFill({
+  descriptor: llmDescriptor,
+  mode: computed(() => (props.editIndex >= 0 ? 'edit' : 'create')),
+  title: () => t('config.llm.aiFillDialogTitle'),
+  getValues: () => localData,
+  applyPatch: (patch) => {
+    for (const [key, value] of Object.entries(patch || {})) {
+      setPath(localData, key, value)
+    }
+    if (localData.capability) {
+      localData.capability = normalizeCapability(localData.capability)
+    }
+  },
+  setValues: replaceLocalData,
+})
 
-const aiDialogOpen = ref(false)
-const aiText = ref('')
-const aiLoading = ref(false)
-const aiFields = ref([]) // 被 AI 回填的字段键（用于「AI 建议」标记）
-const aiError = ref('')
-const aiNotes = ref('')
+function replaceLocalData(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return
+  for (const key of Object.keys(localData)) delete localData[key]
+  Object.assign(localData, snapshot)
+}
 
-function aiMark(key) { return aiFields.value.includes(key) }
+function aiMark(key) { return formFill.aiSuggested.value.includes(key) }
 // 用户手填/改选即清除标记（由 .edit-scroll 的 @input/@change 原生事件冒泡触发；零 watch）。
-function clearAiMarks() {
-  if (aiFields.value.length) aiFields.value = []
-}
-
-function openAiFill() {
-  aiError.value = ''
-  aiDialogOpen.value = true
-}
-function closeAiFill() {
-  if (!aiLoading.value) aiDialogOpen.value = false
-}
-
-// 只把白名单字段写入待保存态（apiKey 与未知字段一律不动）。
-function applySuggest(fields) {
-  const applied = []
-  for (const k of AI_LLM_FIELDS) {
-    if (!(k in fields)) continue
-    if (k === 'capabilities') {
-      const caps = Array.isArray(fields.capabilities)
-        ? fields.capabilities.filter((v) => typeof v === 'string')
-        : []
-      localData.capabilities = caps
-      // 旧声明式能力 → 双维度（具备 = 中位档 3.0）：AI 只给出 capabilities 时同步档位，避免保存后
-      // 按 capability 派生把 AI 建议覆盖掉。
-      localData.capability = capabilityFromLegacyCaps(caps)
-    } else if (k === 'extraParams') {
-      if (!fields.extraParams || typeof fields.extraParams !== 'object' || Array.isArray(fields.extraParams)) continue
-      extraParamsText.value = paramsToText(fields.extraParams)
-    } else {
-      localData[k] = fields[k]
-    }
-    applied.push(k)
-  }
-  aiFields.value = applied
-}
-
-// 生成建议：current 上传白名单字段（apiKey 不上送，后端二次过滤）供增量补全。
-async function generateSuggest() {
-  const text = (aiText.value || '').trim()
-  if (aiLoading.value) return
-  aiError.value = ''
-  aiNotes.value = ''
-  if (!text) {
-    aiError.value = t('config.llm.aiFillInvalid')
-    return
-  }
-  aiLoading.value = true
-  try {
-    const current = {}
-    for (const k of AI_LLM_FIELDS) current[k] = localData[k]
-    current.extraParams = textToParams(extraParamsText.value)
-    const res = await suggestConfig('llm', text, current)
-    applySuggest(res.fields || {})
-    aiNotes.value = res.notes || ''
-    if (!aiError.value) {
-      aiDialogOpen.value = false
-      activeTab.value = 'basic'
-    }
-  } catch (e) {
-    const msg = (e && e.message) || String(e)
-    if (e && e.kind === 'invalid') {
-      aiError.value = t('config.llm.aiFillInvalid')
-    } else {
-      const cls = classifyError(msg)
-      aiError.value = t(cls.key, cls.params)
-    }
-  } finally {
-    aiLoading.value = false
-  }
-}
+function clearAiMarks() { formFill.clearAllAiMarks() }
 
 // ── 测试连接（批 3 ⑮）：用当前表单配置**只读探活**一次 ──────────────────────
 // 主题 = **点分相对主题**（61-消息一览 §1「点分相对主题直通总线服务」）：桥 / 服务端上行入口对

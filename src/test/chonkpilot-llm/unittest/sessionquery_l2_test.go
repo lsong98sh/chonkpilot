@@ -53,9 +53,9 @@ func TestSessionSearchViaPluginBridge(t *testing.T) {
 
 	wd := t.TempDir()
 	t.Cleanup(data.Reset) // 先关库连接，再删临时目录（LIFO）
-	bus.Emit(context.Background(), "instance-register", jb(map[string]any{
+	pubTopic(t, bus, "instance-register", jb(map[string]any{
 		"instance_id": "ins-session-l2", "client_type": "unittest", "work_dir": wd,
-	})).Wait()
+	}))
 
 	aliceDir, err := data.PrjUsrDir(wd, "")
 	if err != nil {

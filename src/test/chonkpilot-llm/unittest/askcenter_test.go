@@ -16,7 +16,6 @@
 package llmtest
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -107,16 +106,12 @@ func askCenterMockLLM() *httptest.Server {
 }
 
 // registerInstanceAt 以**显式 work_dir** 注册实例（快照的 work_dir 断言需要确定性值；
-// Emit().Wait 保证 instance-register 的全部订阅者（persist/实例视图）已处理完）。
+// Publish 同步派发，保证 instance-register 的全部订阅者（persist/实例视图）已处理完）。
 func registerInstanceAt(t *testing.T, bus mq.Bus, instanceID, workDir string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if v := bus.Emit(ctx, "instance-register", jb(map[string]any{
+	pubTopic(t, bus, "instance-register", map[string]any{
 		"instance_id": instanceID, "client_type": "unittest", "work_dir": workDir,
-	})).Wait(); v.Err() != nil {
-		t.Fatalf("instance-register: %v", v.Err())
-	}
+	})
 }
 
 // driveAskTurn 起一轮并发送文本，等本轮 session-ask（返回第一条）与 session-complete。
@@ -124,10 +119,10 @@ func driveAskTurn(t *testing.T, bus mq.Bus, rec *evtRec, instanceID, session, tu
 	t.Helper()
 	startTurn(t, bus, session, turn, instanceID)
 	w := watch(t, bus, turn)
-	bus.Emit(context.Background(), "session-send", jb(map[string]any{
+	pubTopic(t, bus, "session-send", map[string]any{
 		"instance_id": instanceID, "session": session, "turn": turn,
 		"type": "text-user", "content": "请提问",
-	}))
+	})
 	// ask_user 非阻塞（S4）：提问立即广播，本轮随后以文本收尾。
 	// 两条提问都到达后再等收尾（单次 rec.wait 只保证「至少一条」）。
 	deadline := time.Now().Add(10 * time.Second)
@@ -163,26 +158,6 @@ func driveAskTurn(t *testing.T, bus mq.Bus, rec *evtRec, instanceID, session, tu
 	return out
 }
 
-// callTopic 经内存总线驱动一个 server 方法面，返回 result（JSON 归一，避免依赖总线内部对象形态）。
-func callTopic(t *testing.T, bus mq.Bus, topic string, payload map[string]any) map[string]any {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	v := bus.Emit(ctx, topic, payload).Wait()
-	if err := v.Err(); err != nil {
-		t.Fatalf("%s: %v", topic, err)
-	}
-	raw, err := json.Marshal(v.Result)
-	if err != nil {
-		t.Fatalf("%s result marshal: %v", topic, err)
-	}
-	var res map[string]any
-	if err := json.Unmarshal(raw, &res); err != nil {
-		t.Fatalf("%s result unmarshal: %v（raw=%s）", topic, err, raw)
-	}
-	return res
-}
-
 // asksOf 取 subscribe 结果的 asks（JSON 归一为 []map[string]any）。
 func asksOf(t *testing.T, res map[string]any) []map[string]any {
 	t.Helper()
@@ -210,7 +185,7 @@ func TestAskCenterSubscribeResolveUnsubscribe(t *testing.T) {
 	bus := newBus(t)
 	srv := startLLM(t, bus, llm.URL, false) // 真实内嵌 gateway
 	startMovedDomainPlugin(t, bus, srv)     // ask_user 已迁 task 插件：测试适配
-	t.Cleanup(data.Reset)            // 晚于 startLLM 的 TempDir 注册 → LIFO 先关库连接再删目录（Windows 句柄）
+	t.Cleanup(data.Reset)                   // 晚于 startLLM 的 TempDir 注册 → LIFO 先关库连接再删目录（Windows 句柄）
 	const inst = "ins-askc"
 	workDir := t.TempDir()
 	registerInstanceAt(t, bus, inst, workDir)

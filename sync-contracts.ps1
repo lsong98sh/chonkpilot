@@ -1,9 +1,10 @@
 ﻿# sync-contracts.ps1：契约「单一数据源 → capability」覆盖式同步（不重建、不动 exe）
 #
 # 背景：契约 md 有「权威源 → capability 部署副本」两处存在形态，同源但可静默分叉：
-#   权威源（出厂数据唯一源 = src/initdata/capability）：
-#        tools/                     <- src/initdata/capability/tools
+#   权威源（出厂数据源 = src/initdata/capability）：
 #        {skills|prompts|resources} <- src/initdata/capability/<prim>（2026-10-01 P2 扁平化：旧 knowledge/<prim> 已删）
+#        tools/                     <- src/initdata/capability/tools（**可选**：core 工具面为 0，D-71/2026-11-04；
+#                                      工具契约唯一源 = chonkpilot-plugins/<plugin>/src/tools/<cat>/，不回灌 core 根）
 #   部署副本（mcp-server 运行时扫描的 capability/）由 build-mcp-server.ps1 覆盖式拷贝而来。
 #   executor **不再内嵌契约**（`--help` 亦从磁盘 capability/tools/<cat>/ 读）→ 无 embed 副本可漂移。
 # 直接手改部署目录 capability/ 会让副本与源分叉（曾现于 file_diff.tool.md：改完静默分叉、无人察觉）。
@@ -44,17 +45,32 @@ $contractFilter = @("*.tool.md", "*.skill.md", "*.prompt.md", "*.resource.md")
 
 # -- 1) 权威源清单（相对 capability 根的路径 -> 源文件全路径） --
 $map = [ordered]@{}
+$sourceCats = @()   # 参与孤儿判定的类别（源中实际存在的）
 $initCap = Join-Path $root "src\initdata\capability"
 $toolsSrc = Join-Path $initCap "tools"
-if (-not (Test-Path $toolsSrc)) { throw "tools contracts not found: $toolsSrc" }
-Get-ChildItem $toolsSrc -Recurse -File -Include "*.tool.md" | ForEach-Object {
-    $map["tools\$($_.FullName.Substring($toolsSrc.Length + 1))"] = $_.FullName
+if (Test-Path $toolsSrc) {
+    Get-ChildItem $toolsSrc -Recurse -File -Include "*.tool.md" | ForEach-Object {
+        $map["tools\$($_.FullName.Substring($toolsSrc.Length + 1))"] = $_.FullName
+    }
+    $sourceCats += "tools"
+} else {
+    Write-Host "==> note: core 无 tools 契约（插件仓自持），本次不同步 tools"
 }
 foreach ($prim in @("skills", "prompts", "resources")) {
     $src = Join-Path $initCap $prim
     if (-not (Test-Path $src)) { throw "$prim contracts not found: $src" }
     Get-ChildItem $src -Recurse -File -Include "*.skill.md", "*.prompt.md", "*.resource.md" | ForEach-Object {
         $map["$prim\$($_.FullName.Substring($src.Length + 1))"] = $_.FullName
+    }
+    $sourceCats += $prim
+}
+# 与构建的**有意剔除**对齐（否则 -Check 恒报假漂移）：
+#   skills/se/**    = 未发布草稿（build-desktop.ps1 / build-mcp-server.ps1 显式删除）
+#   tools/file|server = 插件化 / core 域工具退场（不进 core capability 根）
+$excludePrefixes = @("skills\se\", "tools\file\", "tools\server\")
+foreach ($k in @($map.Keys)) {
+    foreach ($p in $excludePrefixes) {
+        if ($k.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase)) { $map.Remove($k); break }
     }
 }
 $srcHash = @{}
@@ -83,10 +99,16 @@ foreach ($n in $targetNames) {
             $pending += [pscustomobject]@{ kind = "drift"; rel = $k }
         }
     }
+    # 孤儿判定只扫「源中存在的类别」：tools 源缺失时不得把 dist/capability/tools/ 下
+    # 插件投放的契约当成孤儿删除。
     $orphan = @()
-    Get-ChildItem $cap -Recurse -File -Include $contractFilter | ForEach-Object {
-        $rel = $_.FullName.Substring($cap.Length + 1)
-        if (-not $map.Contains($rel)) { $orphan += $rel }
+    foreach ($cat in $sourceCats) {
+        $catRoot = Join-Path $cap $cat
+        if (-not (Test-Path $catRoot)) { continue }
+        Get-ChildItem $catRoot -Recurse -File -Include $contractFilter | ForEach-Object {
+            $rel = $_.FullName.Substring($cap.Length + 1)
+            if (-not $map.Contains($rel)) { $orphan += $rel }
+        }
     }
 
     if ($pending.Count -eq 0 -and $orphan.Count -eq 0) {

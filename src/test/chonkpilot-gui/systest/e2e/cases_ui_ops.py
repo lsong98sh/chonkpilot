@@ -79,12 +79,23 @@ def _toast_texts(env):
 def s_sess_ui_01(env):
     s1 = "e2e-sui-a-%s" % env.run_id
     s2 = "e2e-sui-b-%s" % env.run_id
-    _mk_session(env, s1, "E2E Drawer One")
-    _mk_session(env, s2, "E2E Drawer Two")
+    # 落库确认（ensure/title 为请求-应答；偶发 dialog 自愈重试后仍需可读回）。
+    for _ in range(3):
+        _mk_session(env, s1, "E2E Drawer One")
+        _mk_session(env, s2, "E2E Drawer Two")
+        ids = {str(x.get("session_id")) for x in
+               ((env.req("data-session-list", {}) or {}).get("list") or [])
+               if isinstance(x, dict)}
+        if {s1, s2} <= ids:
+            break
+    env.check("两条会话已落库", {s1, s2} <= ids, sorted(ids)[:6])
 
     # 多 workdir 后会话挂在「工作区」树（原「会话」一级段已撤）：mode=workspaces。
     _mode(env, "workspaces")
     env.wait(lambda: True if _ws_open(env) else None, "工作区树可见", timeout=20)
+    # 树可能在本用例建会话之前就已挂载（ensure-session 不同真实创建面，不广播 session-new）
+    # → 显式沿真实消费路径触发一次会话表刷新，消除冷启动竞态（2026-11-22 批跑复现）。
+    env.js("window.mq.emit('session-new', {}); 'ok'")
     segs = env.jsj("JSON.stringify([...document.querySelectorAll('.explorer-seg-btn')]"
                    ".map(e=>e.textContent.trim()))") or []
     env.check("左侧导航含 工作区·项目·记忆·扩展",
@@ -269,6 +280,14 @@ def s_status_01_structure(env):
             env.req("data-memory-delete", {"data": {"category": cat}})
         except Exception:
             pass
+        # 启用记忆期间可能触发真实提取；关闭后等状态条目回落「未启用」再交给 S-STATUS-02，
+        # 否则存量的 memory-start/done 会与本用例合成的 notice 交错（2026-11-22 批跑复现）。
+        try:
+            env.wait(lambda: True if "未启用" in (
+                (_task_state(env, "memory") or {}).get("text") or "") else None,
+                "记忆条目回落未启用（存量提取收口）", timeout=20)
+        except Exception:
+            pass
         time.sleep(0.4)
 
     errs = [e.get("text") for e in ((env.client.console() or {}).get("entries") or [])
@@ -311,21 +330,30 @@ def s_status_02_tasks(env):
                   "!!document.querySelector('.task-detail[data-detail=\"memory\"] "
                   "[data-action=\"go-settings\"]')")))
 
-    _notice(env, {"notice": "plugin-failure", "plugin": "memory", "kind": "save",
-                  "reason": "stb-boom", "message": "记忆沉淀失败：stb-boom",
-                  "message_id": "e2e-stb-mem-fail"})
-    mem2 = env.wait(lambda: _task_state(env, "memory")
-                    if "失败" in ((_task_state(env, "memory") or {}).get("text") or "")
-                    else None, "记忆失败态", timeout=15)
-    env.check("记忆失败态 + 错误色", "is-error" in (mem2.get("cls") or ""), mem2)
-    env.check("记忆详情含失败原因", "stb-boom" in _detail_text(env, "memory"))
-
-    _notice(env, {"notice": "memory-done", "plugin": "memory", "session_id": "e2e-stb",
-                  "turn_id": "t-e2e-stb-1", "message": "记忆沉淀完成",
-                  "message_id": "e2e-stb-mem-done"})
-    time.sleep(0.5)
-    mem3 = _task_state(env, "memory") or {}
-    env.check("失败优先于 done（错误态不被完成覆盖）", "失败" in (mem3.get("text") or ""), mem3)
+    # 失败优先：worker 失败后仍会补发 done。批跑中若本机真实记忆 worker 的 notice 交错，
+    # 状态会被合法地推回 running/done（新任务）——按「失败 → done 紧邻」重发，最多 3 次；
+    # message_id 每次都不同（前端按 message_id 幂等去重，复用会被忽略）。
+    mem3 = {}
+    for tries in range(1, 4):
+        _notice(env, {"notice": "plugin-failure", "plugin": "memory", "kind": "save",
+                      "reason": "stb-boom", "message": "记忆沉淀失败：stb-boom",
+                      "message_id": "e2e-stb-mem-fail-%d" % tries})
+        mem2 = env.wait(lambda: _task_state(env, "memory")
+                        if "失败" in ((_task_state(env, "memory") or {}).get("text") or "")
+                        else None, "记忆失败态", timeout=15)
+        if tries == 1:
+            env.check("记忆失败态 + 错误色", "is-error" in (mem2.get("cls") or ""), mem2)
+            env.check("记忆详情含失败原因", "stb-boom" in _detail_text(env, "memory"))
+        _notice(env, {"notice": "memory-done", "plugin": "memory", "session_id": "e2e-stb",
+                      "turn_id": "t-e2e-stb-1", "message": "记忆沉淀完成",
+                      "message_id": "e2e-stb-mem-done-%d" % tries})
+        time.sleep(0.6)
+        mem3 = _task_state(env, "memory") or {}
+        if "失败" in (mem3.get("text") or ""):
+            break
+        env.note("失败→done 被真实 notice 交错，重试 #%d：%r" % (tries, mem3))
+    env.check("失败优先于 done（错误态不被完成覆盖）", "失败" in (mem3.get("text") or ""),
+              {"tries": tries, "state": mem3})
 
     _notice(env, {"notice": "compress-start", "plugin": "compress", "session_id": "e2e-stb",
                   "turn_id": "t-e2e-stb-2", "message": "正在压缩上下文…",

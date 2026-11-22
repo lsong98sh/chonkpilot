@@ -72,24 +72,20 @@ func TestPluginSDKBindSubjectRoundTrip(t *testing.T) {
 	})
 
 	// 请求-应答：宿主发主题请求 → 插件 handler 返回值写回（宿主侧会补 call_id）。
-	v := bus.Emit(context.Background(), "t-req", map[string]any{"tool": "file_write"}).Wait()
-	if err := v.Err(); err != nil {
-		t.Fatalf("主题绑定请求失败: %v", err)
-	}
-	res, _ := v.Result.(map[string]any)
+	res := callTopic(t, bus, "t-req", map[string]any{"tool": "file_write"})
 	if res["echo"] != "file_write" {
-		t.Fatalf("绑定 handler 结果未写回: %#v", v.Result)
+		t.Fatalf("绑定 handler 结果未写回: %#v", res)
 	}
 
 	// handler error → 请求方收到错误（gateway 据此拒绝工具调用）。
-	if v := bus.Emit(context.Background(), "t-req", map[string]any{"tool": "x", "fail": true}).Wait(); v.Err() == nil {
+	if _, err := callTopicErr(t, bus, "t-req", map[string]any{"tool": "x", "fail": true}); err == nil {
 		t.Fatal("handler error 应回传为请求失败")
 	}
 
 	// 事件订阅：重试投递直到插件完成 plugin.register（订阅表就绪）。
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		bus.Emit(context.Background(), "t-evt", map[string]any{"k": "hello"})
+		pubTopic(t, bus, "t-evt", map[string]any{"k": "hello"})
 		select {
 		case got := <-evt:
 			if got != "hello" {

@@ -100,6 +100,14 @@
             <span v-if="isRunning(session.session_id)" class="session-running">
               <span class="session-running-dot"></span>{{ $t('chat.session_running') }}
             </span>
+            <!-- 等待回答（2026-11-22）：tool_names 含 ask_user，或该会话仍有未答 ask（已收尾也显示） -->
+            <span
+              v-if="needsInteraction(session.session_id)"
+              class="session-ask-pending"
+              :title="$t('chat.session_ask_pending')"
+            >
+              <Icon name="mouse-pointer-click" :size="12" />
+            </span>
             <span class="session-id">#{{ session.session_id?.slice(0, 8) }}</span>
           </div>
         </div>
@@ -183,7 +191,7 @@ import Icon from '@ckfw/components/icon/Icon.vue'
 import EmptyState from '@ckfw/components/common/EmptyState.vue'
 import mq from '@ckfw/utils/mq.js'
 import { EventNames } from '../../events/event-names'
-import { MsgTopics, FieldKeys } from '../../events/msgkeys'
+import { MsgTopics, FieldKeys, GuiAskListKeys } from '../../events/msgkeys'
 import * as sessionApi from '../../api/session'
 import { listRunningSessions, cancelRunningTurnsOf } from '../../api/chat'
 import { buildCopyMessages, serializeCopyMessages } from '../../utils/sessionCopy'
@@ -209,16 +217,32 @@ const filterText = ref('')
 
 // ── 运行中会话（2026-11-03）────────────────────────────────────────────
 // 数据源 = `session-running-list`（server **内存快照**，读 busy 注册表，**不落库**；
-// 每项含 session_id，覆盖本进程全部窗口）。窗格打开时拉一次 + 4s 轮询对齐
+// 每项含 session_id + tool_names，覆盖本进程全部窗口）。窗格打开时拉一次 + 4s 轮询对齐
 // （事件 session-turn-start / session-complete 带 instance_id，只投发起窗口，
 //  主窗口看不到别的对话窗口的在跑轮次 → 用快照轮询兜住跨窗口一致性）。
+//
+// 交互图标（2026-11-22）：tool_names 含 ask_user → 该会话在等人回答，额外显示一个
+// 「等待回答」图标。ask_user 是异步交接（调用即返回占位结果），等回答时它不在在飞集合里，
+// 且轮次可能已收尾 → 再以宿主进程级 Ask 缓存 `gui.ask.list` 兜底（跨窗口/跨项目，不新增订阅）。
 const runningIds = ref({})
+const pendingAskSessions = ref({})
 const RUNNING_POLL_MS = 4000
 let runningTimer = null
 
 /** 该会话当前是否有在跑轮次（徽标依据）。 */
 function isRunning(sessionId) {
   return !!(sessionId && runningIds.value[sessionId])
+}
+
+/** 该会话是否有未答 ask（Ask 中心缓存兜底）。 */
+function hasPendingAsk(sessionId) {
+  return !!(sessionId && pendingAskSessions.value[sessionId])
+}
+
+/** 该会话是否需要额外显示「等待回答」交互图标（在跑工具含 ask_user，或仍有未答 ask）。 */
+function needsInteraction(sessionId) {
+  const names = (sessionId && runningIds.value[sessionId]?.toolNames) || []
+  return names.includes('ask_user') || hasPendingAsk(sessionId)
 }
 
 /** 拉一次运行态快照并整体替换（静默失败：徽标非关键路径，不影响列表）。 */
@@ -228,12 +252,37 @@ async function refreshRunning() {
     const next = {}
     for (const it of list) {
       const sid = it && it.session_id
-      if (sid) next[sid] = true
+      if (sid) {
+        const names = Array.isArray(it.tool_names) ? it.tool_names : []
+        next[sid] = { toolNames: names }
+      }
     }
     runningIds.value = next
   } catch (e) {
     console.warn('[SessionsPane] session-running-list failed:', e)
   }
+}
+
+/** 拉一次 Ask 缓存并整体替换（宿主进程级；静默失败）。 */
+async function refreshAsks() {
+  try {
+    const env = await mq.emit(EventNames.guiAskList, {}, { timeout: 5000 })
+    const result = env && env.backend && env.backend.result
+    const asks = result && Array.isArray(result[GuiAskListKeys.asks]) ? result[GuiAskListKeys.asks] : []
+    const next = {}
+    for (const it of asks) {
+      const sid = it && (it.session || it.session_id)
+      if (sid) next[sid] = true
+    }
+    pendingAskSessions.value = next
+  } catch (e) {
+    console.warn('[SessionsPane] gui.ask.list failed:', e)
+  }
+}
+
+/** 运行态 + Ask 缓存一起刷新（同一次轮询，互不阻塞）。 */
+async function refreshSessionStatus() {
+  await Promise.allSettled([refreshRunning(), refreshAsks()])
 }
 
 /** 过滤命中：标题子串 或 会话号（session_id）子串；大小写不敏感。 */
@@ -377,7 +426,7 @@ async function load() {
       sessionApi.listSessions(),
       sessionApi.getActiveSessionID(),
       refreshWindows(),
-      refreshRunning(),
+      refreshSessionStatus(),
     ])
     sessions.value = res || []
     // UILAYOUT-1 裁决 1（2026-10-16）：store 优先、后端兜底。
@@ -544,8 +593,8 @@ async function handleCreate() {
 const _unsubs = []
 onMounted(() => {
   load()
-  // 运行中徽标：快照轮询（跨窗口对齐；见 refreshRunning 注释）。窗格卸载即停。
-  runningTimer = setInterval(refreshRunning, RUNNING_POLL_MS)
+  // 运行中徽标 + 等待回答图标：快照轮询（跨窗口对齐；见 refreshSessionStatus 注释）。窗格卸载即停。
+  runningTimer = setInterval(refreshSessionStatus, RUNNING_POLL_MS)
   // 打开/切到「会话」页签（工具栏 Sessions 按钮 = sessions-open；左侧导航 = filetree-mode-select）→ 重载
   _unsubs.push(mq.on(EventNames.sessionsOpen, load))
   _unsubs.push(mq.on(EventNames.filetreeModeSelect, (d) => {
@@ -815,6 +864,18 @@ onUnmounted(() => {
   height: 6px;
   border-radius: 50%;
   background: var(--accent);
+}
+/* 等待回答图标（2026-11-22）：在跑工具含 ask_user，或该会话仍有未答 ask */
+.session-ask-pending {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--accent);
+  animation: session-ask-pulse 1.4s ease-in-out infinite;
+}
+@keyframes session-ask-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
 }
 /* 操作图标：hover 时显示在文本下方（一整行，右对齐） */
 .session-actions {

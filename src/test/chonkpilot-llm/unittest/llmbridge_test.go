@@ -142,8 +142,10 @@ func TestLLMBridgeStreamingPassthrough(t *testing.T) {
 
 	sock := newSock(t)
 	bridge := llmbridge.New(llmbridge.Options{
-		Path:    sock,
-		Resolve: func(string) (llmbridge.Target, bool) { return llmbridge.Target{BaseURL: up.URL, Protocol: "openai"}, true },
+		Path: sock,
+		Resolve: func(string) (llmbridge.Target, bool) {
+			return llmbridge.Target{BaseURL: up.URL, Protocol: "openai"}, true
+		},
 	})
 	if err := bridge.Start(); err != nil {
 		t.Fatalf("Start: %v", err)

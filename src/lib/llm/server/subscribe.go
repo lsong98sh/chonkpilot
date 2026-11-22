@@ -18,6 +18,7 @@ func (s *Server) subscribeAll() error {
 		{SubjectInstanceClaim, s.onInstanceClaim},         // 实例认领（请求-响应；61 §4.1 ①，阶段 2a）
 		{SubjectLLMTestConnection, s.onLLMTestConnection}, // 设置→LLM「测试连接」只读探活（点分主题直通总线）
 		{SubjectConfigSuggest, s.onConfigSuggest},         // 配置页/工具原语「AI 智能填充」（点分主题直通总线；AICFG-1）
+		{SubjectFormFill, s.onFormFill},                   // 表单智能填写（点分主题直通总线；AIFORM-1）
 		{domainSubject(msgkeys.TopicLlmStart), s.onLLMStart},
 		{domainSubject(msgkeys.TopicLlmSend), s.onLLMSend},
 		{domainSubject(msgkeys.TopicLlmInboxAdd), s.onInboxAdd},

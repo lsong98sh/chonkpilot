@@ -256,14 +256,11 @@ def main():
                         % ((_meta or {}).get("async"),))
     try:
         rec("SELF", "夹具 mock_slow_mcp.py 自检（stdio JSON-RPC 协议）", _fixture_selftest)
-        rec("A", "A 经四级文件化 MCP 注册第三方 stdio server（重启 spawned 拉起）", case_register_thirdparty)
-        rec("D", "D 停止（task-stop 只发 tool_call_id → 层行 cancelled + 链路可用）", case_cancel_path)
-        rec("E", "E 转后台后再取消（manual detach → 层行 detached → task-stop → cancelled）",
-            case_cancel_during_async)
-        rec("F", "F manual 工具「转异步」图标（DOM 点击 → tool-background → task-background 收敛）",
-            case_manual_icon_dom)
-        rec("H", "H 真实会话工具调用 → Task 层权威行（running→done + exec_json 含 gw_task_id；I-88）",
-            case_layer_authority_row)
+        # 2026-11-22：A/D/E/F/H 已迁至 e2e 测试点 S-TOOL-ASYNC-01
+        # （e2e/cases_tool_async.py，驱动 `python run_e2e.py -k TOOL-ASYNC`）。
+        # 本脚本旧引用（case_register_thirdparty / case_cancel_path / case_manual_icon_dom 等）
+        # 的目标函数已不存在，继续注册即 NameError —— 删除死注册，避免双份维护。
+        print("    [提示] A/D/E/F/H 见 e2e S-TOOL-ASYNC-01（python run_e2e.py -k TOOL-ASYNC）")
     finally:
         _restore_mcp(SLOW_NAME, mcp_snap)
         _restore_tool_async(ta_snap)

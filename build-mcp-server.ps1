@@ -54,18 +54,29 @@ foreach ($legacy in @("chonkpilot-core-executor.exe", "chonkpilot-desktop-execut
 $legacyKnowledge = Join-Path $cap "knowledge"
 if (Test-Path $legacyKnowledge) { [System.IO.Directory]::Delete($legacyKnowledge, $true) }
 
-# 契约 embed 副本（GATEWAY-2 C，2026-10-21）：唯一源 = src/initdata/capability/{tools,prompts,skills,resources}，
-# 覆盖式同步到 mcp-server 包的 `//go:embed all:contracts` 落点（磁盘 capability 根缺失时的 app 层兜底）。
+# 契约 embed 副本（GATEWAY-2 C，2026-10-21）：源 = src/initdata/capability/{prompts,skills,resources}
+#（+ tools 若存在），覆盖式同步到 mcp-server 包的 `//go:embed all:contracts` 落点。
+# **tools 可选**：core 工具面为 0（D-71，2026-11-04）；工具契约唯一源 = 插件仓，不回灌 core 根。
 # ⚠️ 目标目录为**构建生成物（勿手改，不入库；仅 .gitkeep 占位）**；独立 mcp-server exe 亦经此副本兜底。
 Write-Host "==> [0/3] sync builtin contracts -> mcp-server embed dir"
 $embedCap = Join-Path $root "src\lib\mcp-server\server\contracts"
 New-Item -ItemType Directory -Force -Path $embedCap | Out-Null
-foreach ($sub in @("tools", "prompts", "skills", "resources")) {
+foreach ($sub in @("prompts", "skills", "resources")) {
     $subSrc = Join-Path $initCap $sub
     if (-not (Test-Path $subSrc)) { throw "contracts not found: $subSrc" }
     $subDst = Join-Path $embedCap $sub
     if (Test-Path $subDst) { [System.IO.Directory]::Delete($subDst, $true) }
     Copy-Item $subSrc $embedCap -Recurse -Force
+}
+$initTools = Join-Path $initCap "tools"
+if (Test-Path $initTools) {
+    $subDst = Join-Path $embedCap "tools"
+    if (Test-Path $subDst) { [System.IO.Directory]::Delete($subDst, $true) }
+    Copy-Item $initTools $embedCap -Recurse -Force
+} else {
+    $subDst = Join-Path $embedCap "tools"
+    if (Test-Path $subDst) { [System.IO.Directory]::Delete($subDst, $true) }
+    Write-Host "    note: core 无 tools 契约（插件仓自持），跳过"
 }
 Write-Host "    ok: embed contracts -> $embedCap ($((Get-ChildItem $embedCap -Recurse -File | Measure-Object).Count) files)"
 
@@ -89,17 +100,25 @@ try {
 } finally { Pop-Location }
 
 Write-Host "==> [2/3] deploy contracts -> capability (src/initdata -> dist/other)"
-# 契约目录覆盖式同步（6 棵契约子树：prompts/tools/resources/skills/agents/system，清理历史 knowledge/ 残留）。
+# 契约目录覆盖式同步（prompts/resources/skills/agents/system；tools 若存在才同步）。
 # agents/ = 智能体原语（*.agent.md；场景经 `${exeDir}/capability/agents/...` 引用，P4 2026-10-01）。
 # system/ = **非原语**系统文档目录（如 summary.md；OP-01/OP-02，2026-10-06；不属知识库原语树）。
-# 出厂数据唯一源 = src/initdata/capability（[42 决策]；2026-10-01 P2 扁平化）。
+# 出厂数据源 = src/initdata/capability（[42 决策]；2026-10-01 P2 扁平化）；**工具契约唯一源 = 插件仓**。
 # 注：chonkpilot-mcp-gateway.exe 与 mcp-server exe **同目录共用** capability（build-mcp-gateway.ps1 不再另建副本）。
-foreach ($sub in @("prompts", "tools", "resources", "skills", "agents", "system")) {
+foreach ($sub in @("prompts", "resources", "skills", "agents", "system")) {
     $srcSub = Join-Path $initCap $sub
     if (-not (Test-Path $srcSub)) { throw "contracts not found: $srcSub" }
     $capSub = Join-Path $cap $sub
     if (Test-Path $capSub) { [System.IO.Directory]::Delete($capSub, $true) }
     Copy-Item $srcSub $cap -Recurse -Force
+}
+$initTools = Join-Path $initCap "tools"
+if (Test-Path $initTools) {
+    $capSub = Join-Path $cap "tools"
+    if (Test-Path $capSub) { [System.IO.Directory]::Delete($capSub, $true) }
+    Copy-Item $initTools $cap -Recurse -Force
+} else {
+    Write-Host "    note: core 无 tools 契约（插件仓自持），跳过"
 }
 
 # file 系列（11 工具）已插件化（PLUGIN-1，2026-10-23）：契约随 file 插件投放

@@ -55,6 +55,7 @@ export const TOPIC_SPECS = Object.freeze([
   {topic: 'window-maximized-changed', scope: 'instance'},
   {topic: 'llm.test-connection', scope: 'instance'},
   {topic: 'config.suggest', scope: 'instance'},
+  {topic: 'form.fill', scope: 'instance'},
   {topic: 'memory.flush', scope: 'instance'},
   {topic: 'filesys.list', scope: 'instance'},
   {topic: 'filesys.content', scope: 'instance'},

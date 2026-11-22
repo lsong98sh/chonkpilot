@@ -350,6 +350,14 @@
     "windows": { "type": "array", "desc": "窗口清单" },
     "wizard_required": { "type": "bool", "desc": "需场景向导" },
     "word_count": { "type": "int", "desc": "词条数" },
+    "form_key": { "type": "string", "desc": "表单标识（form.fill：表单元数据 key）" },
+    "form_fields": { "type": "array", "desc": "表单字段清单（form.fill：当前生效字段的描述数组）" },
+    "rules": { "type": "array", "desc": "表单条件规则（form.fill：when-map 条件必填/显隐）" },
+    "patch": { "type": "object", "desc": "表单字段补丁（form.fill：AI 提议值，不落库）" },
+    "missing": { "type": "array", "desc": "还缺的必填字段 key 列表（form.fill 结果，服务端确定性计算）" },
+    "complete": { "type": "bool", "desc": "必填字段是否已齐（form.fill 结果）" },
+    "limits": { "type": "object", "desc": "form.fill 限额（max_fields/max_messages/max_content）" },
+    "locale": { "type": "string", "desc": "回复语言（form.fill：如 zh-CN）" },
     "work-dir": { "name": "work_dir", "type": "string", "desc": "工作目录（绝对或相对，斜杠归一）", "aliases": ["workdir"], "exceptions": [{ "name": "workDir", "where": "gui.init-data", "reason": "61 §0.5③ gui.* 本地面历史 camelCase（I-139 闭环）" }] },
     "tool-call-id": { "name": "tool_call_id", "type": "string", "desc": "工具调用关联 id", "aliases": ["tool-call-id"] },
     "opened-files": { "name": "opened_files", "type": "any", "desc": "已打开文件列表（gui.ui.save 持久化载荷）", "exceptions": [{ "name": "openedFiles", "where": "gui.init-data", "reason": "61 §0.5③ 历史 camelCase" }] },
@@ -959,6 +967,34 @@
         "error": { "type": "object", "required": false }
       },
       "notes": "AI 智能填充（AICFG-1，2026-10-16）：自然语言 → 结构化字段建议；kind ∈ llm|mcp|tool 决定白名单与指令；fields 只含该 kind 白名单字段（apiKey 等绝不代填）；失败恒走 result 信封"
+    },
+    {
+      "topic": "form.fill",
+      "face": "gui",
+      "direction": "client->server",
+      "payload": {
+        "instance_id": { "type": "string", "required": true },
+        "form_key": { "type": "string", "required": true },
+        "mode": { "type": "string", "required": false },
+        "title": { "type": "string", "required": false },
+        "locale": { "type": "string", "required": false },
+        "form_fields": { "type": "array", "required": true },
+        "rules": { "type": "array", "required": false },
+        "values": { "type": "object", "required": false },
+        "context": { "type": "object", "required": false },
+        "messages": { "type": "array", "required": false },
+        "limits": { "type": "object", "required": false }
+      },
+      "result": {
+        "ok": { "type": "bool", "required": true },
+        "message": { "type": "string", "required": false },
+        "patch": { "type": "object", "required": false },
+        "missing": { "type": "array", "required": false },
+        "complete": { "type": "bool", "required": false },
+        "errors": { "type": "array", "required": false },
+        "error": { "type": "object", "required": false }
+      },
+      "notes": "表单智能填写（AIFORM-1，2026-11-21）：多轮对话 → 唯一进程内工具 patch_formdata 提议 patch；只回填前端待保存态、不落库；绑定只读 web/read 外部工具（web_search/web_fetch/file_find/file_read），禁止写入/执行工具；失败恒走 result 信封"
     },
     {
       "topic": "memory.flush",
@@ -2674,7 +2710,7 @@
       "direction": "client->server",
       "payload": {},
       "result": { "list": { "type": "array", "required": true } },
-      "notes": "**2026-11-03 新增**：当前**在跑轮次的会话清单**（只读内存快照，读 server `busy` 注册表，**不落库**）。list 每项 = `{session_id, turn, instance_id}`（本进程全部窗口；前端按自己的会话列表过滤）。供会话列表做运行中标识：窗格打开时拉一次 + 低频轮询对齐，`session-turn-start` / `session-complete` 可作即时增量。主题为无点分单段 kebab（桥 `frontMethodSubjects` 同名白名单放行）。"
+      "notes": "**2026-11-03 新增**：当前**在跑轮次的会话清单**（只读内存快照，读 server `busy` 注册表，**不落库**）。list 每项 = `{session_id, turn, instance_id, tool_names}`（本进程全部窗口；前端按自己的会话列表过滤）。`tool_names`（2026-11-22 只增）= 该轮全部帧 Pending + Inflight 的工具名（去重排序）；该轮仍有未答 ask 时**合成** `ask_user`（ask 为异步交接：调用即返回占位结果，等用户回答时已不在在飞集合）→ 前端据此显示「等待回答」交互图标（另以 `gui.ask.list` 兜底已收尾但仍有未答 ask 的会话）。供会话列表做运行中标识：窗格打开时拉一次 + 低频轮询对齐，`session-turn-start` / `session-complete` 可作即时增量。主题为无点分单段 kebab（桥 `frontMethodSubjects` 同名白名单放行）。"
     },
     {
       "topic": "subchat-list",

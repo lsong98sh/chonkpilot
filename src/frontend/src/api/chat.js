@@ -102,7 +102,8 @@ export function revertInbox(id) {
 }
 
 // listRunningSessions 当前**在跑轮次**的会话清单（61 §4.2 `session-running-list`）：
-// 服务端**只读内存快照**（busy 注册表，不落库），每项 `{session_id, turn, instance_id}`，
+// 服务端**只读内存快照**（busy 注册表，不落库），每项 `{session_id, turn, instance_id,
+// tool_names}`（tool_names = 在飞/待派发工具名；有未答 ask 时服务端合成 `ask_user`），
 // 覆盖本进程全部窗口（调用方按自己的会话列表过滤）。
 export async function listRunningSessions() {
   const env = await mq.emit(MsgTopics.sessionRunningList, {}, { timeout: 10000 })

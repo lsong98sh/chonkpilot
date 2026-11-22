@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -550,13 +552,21 @@ func (s *Server) cancelTurnCleanup(instanceID string, turnIDs []string, budget t
 
 // onSessionRunningList 处理 `session-running-list`（61 §4.2，2026-11-03）：只读**内存快照** ——
 // 读 `busy` 注册表（`instKey(instance, session) → running turn`），返回当前在跑轮次的会话清单
-// `{list:[{session_id, turn, instance_id}]}`（本进程全部窗口；前端按自己的会话列表过滤）。
+// `{list:[{session_id, turn, instance_id, tool_names}]}`（本进程全部窗口；前端按自己的会话列表过滤）。
+//
+// `tool_names` = 该轮全部帧中 Pending + Inflight 的工具名（去重排序）；该轮仍有未答 ask 时
+// **合成**一个 `ask_user`——ask 是异步交接（调用即返回占位结果），等用户回答时它不在在飞集合里。
 //
 // **不落库**：进程重启后运行态本就不保留（遗留 `running` 由启动清理 `data-session-cleanup-stale`
 // 置 `interrupted`），故内存快照即权威。
 func (s *Server) onSessionRunningList(_ context.Context, _ string, v *mq.Value) error {
+	type entry struct {
+		item   map[string]any
+		tc     *turnCtx
+		hasAsk bool
+	}
 	s.mu.Lock()
-	list := make([]map[string]any, 0, len(s.busy))
+	entries := make([]entry, 0, len(s.busy))
 	// busy 键可能是项目作用域键（projectKey + session）或旧实例键（instance + session），
 	// 不能统一反解出唯一 instance/workdir；运行态注册表 turns 保留了真实来源，优先用它。
 	for key, turn := range s.busy {
@@ -566,7 +576,9 @@ func (s *Server) onSessionRunningList(_ context.Context, _ string, v *mq.Value) 
 				"turn":        turn,
 				"instance_id": sess.InstanceID(),
 			}
+			e := entry{item: item, hasAsk: s.hasPendingAskLocked(sess.InstanceID(), sess.SessionID(), turn)}
 			if tc, ok := sess.(*turnCtx); ok {
+				e.tc = tc
 				if tc.req.WorkDir != "" {
 					item["work_dir"] = tc.req.WorkDir
 				}
@@ -574,18 +586,44 @@ func (s *Server) onSessionRunningList(_ context.Context, _ string, v *mq.Value) 
 					item["data_dir"] = tc.req.DataDir
 				}
 			}
-			list = append(list, item)
+			entries = append(entries, e)
 			continue
 		}
 		// 无 turns 条目（旧调用方 / 仅 busy 注册）→ 按旧键拆分，字段口径不变。
 		instanceID, session := splitInstKey(key)
-		list = append(list, map[string]any{
+		entries = append(entries, entry{item: map[string]any{
 			"session_id":  session,
 			"turn":        turn,
 			"instance_id": instanceID,
-		})
+		}})
 	}
 	s.mu.Unlock()
+
+	// 两阶段：s.mu 内只收集；tc.mu 只在锁外取（避免 s.mu → tc.mu 与 registerPending 的
+	// tc.mu → s.mu 形成锁序反转）。
+	list := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		toolNames := make([]string, 0, 2)
+		if e.tc != nil {
+			toolNames = append(toolNames, e.tc.outstandingToolNames()...)
+		}
+		if e.hasAsk && !slices.Contains(toolNames, askUserToolName) {
+			toolNames = append(toolNames, askUserToolName)
+		}
+		sort.Strings(toolNames)
+		e.item["tool_names"] = toolNames
+		list = append(list, e.item)
+	}
 	v.Result = map[string]any{"list": list}
 	return nil
+}
+
+// hasPendingAskLocked 报告该 {instance,session,turn} 是否仍有未答 ask（调用方持 s.mu）。
+func (s *Server) hasPendingAskLocked(instanceID, sessionID, turnID string) bool {
+	for _, w := range s.asks {
+		if w.instanceID == instanceID && w.sessionID == sessionID && w.turnID == turnID {
+			return true
+		}
+	}
+	return false
 }

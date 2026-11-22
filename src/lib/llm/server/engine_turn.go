@@ -201,11 +201,21 @@ func (tc *turnCtx) engineRuntimeConfig() chat.RuntimeConfig {
 // 首次等待期间到达的插话 / 异步回执先入 engineInbox（引擎在首个 step 之后统一消费）。
 func (tc *turnCtx) engineFirstInput() (ChatMsg, bool) {
 	for {
+		// 已关闭的轮次不再起引擎（旧 select 语义：Done 可与输入同时就绪）。
 		select {
 		case <-tc.Done():
 			return ChatMsg{}, false
-		case m := <-tc.in:
+		default:
+		}
+		// 先排空可观测队列（非阻塞）；队列空时同一把锁内登记等待通道，避免丢唤醒。
+		m, ok, notify := tc.in.TakeOrNotify()
+		if ok {
 			return m, true
+		}
+		select {
+		case <-tc.Done():
+			return ChatMsg{}, false
+		case <-notify:
 		case <-tc.kick:
 			return ChatMsg{}, true
 		case item := <-tc.inboxCh:
@@ -225,13 +235,26 @@ func (tc *turnCtx) engineFirstInput() (ChatMsg, bool) {
 // 强制取消只由执行硬上限（gateway `_meta.timeout` / 界面 hard_timeout）负责。
 func (tc *turnCtx) enginePump(stop <-chan struct{}) {
 	for {
+		// 关闭优先：停止后不再把积压消息转成引擎输入（与旧 select 语义一致）。
 		select {
 		case <-stop:
 			return
 		case <-tc.Done():
 			return
-		case m := <-tc.in:
+		default:
+		}
+		// 先排空可观测队列（非阻塞）；队列空时同一把锁内登记等待通道。
+		m, ok, notify := tc.in.TakeOrNotify()
+		if ok {
 			tc.engineRouteInput(m)
+			continue
+		}
+		select {
+		case <-stop:
+			return
+		case <-tc.Done():
+			return
+		case <-notify:
 		case item := <-tc.inboxCh:
 			tc.engineRouteInsert(item)
 		case m := <-tc.asyncDone:

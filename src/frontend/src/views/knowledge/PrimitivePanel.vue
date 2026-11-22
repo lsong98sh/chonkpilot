@@ -4,7 +4,7 @@
        **首个默认页签 = 预览**；「基本信息」必填/默认键（name + 类型默认键）**恒显示且不可删**；
        正文含【AI 生成】+【AI 优化】+ 插入变量（**无「大纲」按钮**：默认正文 = 该类型大纲，新建时由后端 Template 预填）；描述【从正文提取】改走 LLM（zprompt-summarize）。
        保存走 SavePrimitive（后端按 v2 契约 H1 分区序列化）。 -->
-  <div class="prim-panel" @input="clearAiApplied" @change="clearAiApplied">
+  <div class="prim-panel" @input="clearAiMarks" @change="clearAiMarks">
     <!-- 顶部标题：类型标签 + 标题（可编辑，智能体模式由 AgentEditor 承载名称）+ 路径 + 未保存标记 -->
     <div class="prim-head">
       <Tag v-if="token" size="small" :type="tagType">{{ typeLabel }}</Tag>
@@ -174,9 +174,7 @@
       <template #content>
         <div class="prim-tab-body">
           <div class="pf-desc-head">
-            <Button size="small" text :loading="generating" :disabled="generating" @click="openGenerate">
-              <Icon name="magic-stick" :size="14" /> {{ t('knowledgeList.ai_generate') }}
-            </Button>
+            <AiFormFill :form="formFill" :values="primitiveValues()" />
             <Button size="small" text :loading="optimizingContent" :disabled="optimizingContent" @click="handleOptimizeContent">
               <Icon name="magic-stick" :size="14" /> {{ t('knowledgeList.ai_optimize') }}
             </Button>
@@ -195,7 +193,6 @@
     <!-- 底部：保存 / 恢复（+ 恢复默认） -->
     <div class="prim-footer">
       <span v-if="saveError" class="pf-error">{{ saveError }}</span>
-      <span v-if="aiFooterNote" class="pf-ai-note">{{ aiFooterNote }}</span>
       <Button
         v-if="upperLevels.length > 0"
         size="small"
@@ -205,22 +202,6 @@
       >{{ t('common.restore_default') }}</Button>
       <Button size="small" :loading="saving" @click="handleSave">{{ t('common.save') }}</Button>
       <Button size="small" @click="handleRestore">{{ t('common.restore') }}</Button>
-    </div>
-
-    <!-- AI 生成弹框 -->
-    <div v-if="genOpen" class="pf-modal-overlay" @click.self="genOpen = false">
-      <div class="pf-modal">
-        <div class="pf-modal-head">{{ t('knowledgeList.ai_generate_title') }}</div>
-        <div class="pf-modal-body">
-          <div class="pf-hint">{{ t('knowledgeList.ai_generate_hint') }}</div>
-          <Textarea v-model="genText" class="pf-gen-area" :placeholder="t('knowledgeList.ai_generate_input')" />
-          <div v-if="aiError" class="pf-ai-error">{{ aiError }}</div>
-        </div>
-        <div class="pf-modal-footer">
-          <Button size="small" @click="genOpen = false">{{ t('common.cancel') }}</Button>
-          <Button size="small" type="primary" :loading="generating" :disabled="generating || !genText.trim()" @click="handleGenerate">{{ t('knowledgeList.ai_generate') }}</Button>
-        </div>
-      </div>
     </div>
   </div>
 </template>
@@ -235,8 +216,10 @@ import Tabs from '@ckfw/components/ui/Tabs.vue'
 import JsonSchemaEditor from '../../components/editor/JsonSchemaEditor.vue'
 import { readPrimitive, savePrimitive, getKnowledgeRoot } from '../../api/knowledge'
 import { revealInExplorer, openWithDefault, openWithDialog } from '../../api/file'
-import { optimizeAgentPrompt, summarizeContent, suggestConfig } from '../../api/config'
-import { classifyError } from '../../utils/errorMessage'
+import { optimizeAgentPrompt, summarizeContent } from '../../api/config'
+import AiFormFill from '../../ai/form/AiFormFill.vue'
+import { useFormFill } from '../../ai/form/useFormFill'
+import { createPrimitiveDescriptor } from './primitiveDescriptor'
 import {
   primitiveTokenOf, primitiveTagType,
   PRIMITIVE_META_DEFAULTS, PRIMITIVE_OUTLINES, hasParamsTab, hasRefsTab, buildContractMd,
@@ -303,14 +286,7 @@ const loaded = ref(false)
 const saving = ref(false)
 const saveError = ref('')
 const summarizing = ref(false)
-const generating = ref(false)
 const optimizingContent = ref(false)
-const genOpen = ref(false)
-const genText = ref('')
-// AI 生成整份契约（AICFG-1）：回填表单**待保存态**；记录被 AI 回填的字段（「AI 建议」提示）。
-const aiApplied = ref([])
-const aiNotes = ref('')
-const aiError = ref('')
 const pristine = ref(null) // 最近一次读取/保存后的 form JSON（dirty 基准 + 恢复目标）
 // JSON Schema 编辑器重挂载标记：每次装载/恢复表单后自增（父侧 :key 变化 → 控件按新文本重建）
 const paramsVersion = ref(0)
@@ -324,6 +300,34 @@ const form = reactive({
   description: '', parameters: '',
   refsSkills: '', refsTools: '', refsResources: '', delegate: '', content: '',
 })
+
+// AI 填写（AIFORM-1）：只开放 title/description/content；parameters/meta/refs/delegate 人工确认。
+const primitiveDescriptor = createPrimitiveDescriptor(t)
+const primitiveValues = () => ({
+  title: form.title,
+  description: form.description,
+  content: form.content,
+  parameters: form.parameters,
+})
+const formFill = useFormFill({
+  descriptor: primitiveDescriptor,
+  mode: 'create',
+  title: () => t('knowledgeList.ai_generate_title'),
+  getValues: primitiveValues,
+  applyPatch: (patch) => {
+    for (const [key, value] of Object.entries(patch || {})) {
+      if (key === 'title' || key === 'description' || key === 'content') form[key] = value
+    }
+  },
+  setValues: (snapshot) => {
+    if (!snapshot || typeof snapshot !== 'object') return
+    if (typeof snapshot.title === 'string') form.title = snapshot.title
+    if (typeof snapshot.description === 'string') form.description = snapshot.description
+    if (typeof snapshot.content === 'string') form.content = snapshot.content
+  },
+})
+
+function clearAiMarks() { formFill.clearAllAiMarks() }
 
 // 文件名（去 `.<token>.md`）→ 原语名（name）。
 const nameFromPath = computed(() => {
@@ -530,8 +534,7 @@ function buildFormForCompare() {
 }
 
 function fillForm(doc) {
-  aiApplied.value = [] // 装载/恢复后清「AI 建议」提示（待保存态被整体重写）
-  aiNotes.value = ''
+  formFill.clearAllAiMarks() // 装载/恢复后清「AI 建议」提示（待保存态被整体重写）
   const d = doc || {}
   form.name = d.name || nameFromPath.value
   form.title = d.title || ''
@@ -645,105 +648,14 @@ async function handleExtractDescription() {
   )
 }
 
-function openGenerate() {
-  genText.value = ''
-  aiError.value = ''
-  genOpen.value = true
-}
-
-// 用户手填即清「AI 建议」提示（由根节点 @input/@change 原生事件冒泡触发；零 watch）。
-function clearAiApplied() {
-  if (aiApplied.value.length) aiApplied.value = []
-  if (aiNotes.value) aiNotes.value = ''
-}
-
-// 底部「AI 建议」提示：已回填字段清单 +（可选）AI 注记。
-const aiFooterNote = computed(() => {
-  const parts = []
-  if (aiApplied.value.length) parts.push(t('knowledgeList.ai_applied_note', { fields: aiApplied.value.join(', ') }))
-  if (aiNotes.value) parts.push(aiNotes.value)
-  return parts.join(' · ')
-})
-
-// 把 config.suggest 回填到**待保存态**（只改 form；落库仍走 handleSave → data-knowledge-save）。
-// 只认 tool kind 白名单字段：title/description/parameters/content/meta/refs/delegate。
-function applyContractSuggest(fields) {
-  const applied = []
-  if (typeof fields.title === 'string') { form.title = fields.title; applied.push('title') }
-  if (typeof fields.description === 'string') { form.description = fields.description; applied.push('description') }
-  if (typeof fields.parameters === 'string') {
-    form.parameters = fields.parameters
-    paramsVersion.value += 1 // 触发 JsonSchemaEditor 按新文本重建
-    applied.push('parameters')
-  }
-  if (typeof fields.content === 'string') { form.content = fields.content; applied.push('content') }
-  if (fields.meta && typeof fields.meta === 'object' && !Array.isArray(fields.meta)) {
-    for (const [k, v] of Object.entries(fields.meta)) setMeta(k, v === null || v === undefined ? '' : String(v))
-    applied.push('meta')
-  }
-  const refs = fields.refs
-  if (refs && typeof refs === 'object' && !Array.isArray(refs)) {
-    if (Array.isArray(refs.skills)) form.refsSkills = splitRefs(refs.skills.join('\n')).join('\n')
-    if (Array.isArray(refs.tools)) {
-      form.refsTools = splitRefs(refs.tools.join('\n')).join('\n')
-      agentFilterTools.value = filterToolsLoadPatch({ tools: refs.tools }).filterTools
-    }
-    if (Array.isArray(refs.resources)) form.refsResources = splitRefs(refs.resources.join('\n')).join('\n')
-    if (refs.skills || refs.tools || refs.resources) applied.push('refs')
-  }
-  if (typeof fields.delegate === 'string') { form.delegate = fields.delegate; applied.push('delegate') }
-  aiApplied.value = applied
-}
-
-// 「AI 生成」整份契约（AICFG-1）：弹框输入需求 → config.suggest（kind=tool）→ 回填表单**待保存态**
-// （title/description/parameters/content/meta/refs/delegate）；落库仍由【保存】走 data-knowledge-save。
-async function handleGenerate() {
-  const text = genText.value.trim()
-  if (!text) {
-    message.warning(t('common.input_required'))
-    return
-  }
-  if (generating.value) return
-  if ((form.content || '').trim() || (form.title || '').trim() || (form.description || '').trim()) {
-    try {
-      await confirm(t('knowledgeList.ai_generate_confirm'), t('knowledgeList.ai_generate'))
-    } catch (_) {
-      return
-    }
-  }
-  generating.value = true
-  aiError.value = ''
-  aiNotes.value = ''
-  try {
-    const res = await suggestConfig('tool', text, {
-      title: form.title, description: form.description,
-      parameters: form.parameters, content: form.content,
-    })
-    applyContractSuggest(res.fields || {})
-    aiNotes.value = res.notes || ''
-    genOpen.value = false
-    message.success(t('knowledgeList.ai_generate_done'))
-  } catch (e) {
-    const msg = (e && e.message) || String(e)
-    if (e && e.kind === 'invalid') {
-      aiError.value = t('knowledgeList.ai_generate_input_required')
-    } else {
-      const cls = classifyError(msg)
-      aiError.value = t(cls.key, cls.params)
-    }
-  } finally {
-    generating.value = false
-  }
-}
-
 // 「AI 优化」正文：按「类型 + 大纲」润色/补全**现有正文**（复用 prompt-optimise 流式链路）。
-// 与「AI 生成」同链路，差别在输入 = 现有正文（而非用户要点）。
+// 与「AI 填写」相互独立：填写负责生成/补全字段，优化只润色现有正文（用户明确要求保持不变）。
 async function handleOptimizeContent() {
   if (!(form.content || '').trim()) {
     message.warning(t('knowledgeList.optimize_no_content'))
     return
   }
-  if (optimizingContent.value || generating.value) return
+  if (optimizingContent.value) return
   optimizingContent.value = true
   const useCase = '契约类型：' + token.value + '\n正文大纲：\n' + outline.value.join('\n')
   const original = form.content

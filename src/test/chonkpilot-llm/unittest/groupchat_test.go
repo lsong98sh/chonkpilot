@@ -80,9 +80,7 @@ func dataReply(t *testing.T, bus mq.Bus, subject string, payload map[string]any)
 		t.Fatalf("subscribe %s: %v", subject, err)
 	}
 	defer sub.Unsubscribe()
-	if err := bus.Emit(context.Background(), subject, jb(payload)).Wait().Err(); err != nil {
-		t.Fatalf("%s emit: %v", subject, err)
-	}
+	pubTopic(t, bus, subject, jb(payload))
 	select {
 	case m := <-ch:
 		if ok, _ := m["ok"].(bool); !ok {
@@ -213,7 +211,7 @@ func TestGroupChatEndToEndBlackBox(t *testing.T) {
 
 	// ① 发起（N≥2 → 群聊）：主轮调 subchat_open → 建群聊 + 发 subchat-opened（主轮不挂起）。
 	w := watch(t, bus, mainTurn)
-	bus.Emit(context.Background(), "session-send", jb(map[string]any{
+	pubTopic(t, bus, "session-send", jb(map[string]any{
 		"instance_id": "ins-bb", "session": mainSession, "turn": mainTurn,
 		"type": "text-user", "content": "请开个群聊",
 	}))
@@ -363,14 +361,9 @@ func TestGroupChatEndToEndBlackBox(t *testing.T) {
 	}
 
 	// ⑥ 用户拍板 subchat-finish → lifecycle=finished + subchat-state。
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	v := bus.Emit(ctx, "subchat-finish", jb(map[string]any{"instance_id": "ins-bb", "session_id": gid})).Wait()
-	if err := v.Err(); err != nil {
-		t.Fatalf("subchat-finish: %v", err)
-	}
-	if res, _ := v.Result.(map[string]any); res["ok"] != true {
-		t.Fatalf("subchat-finish 应返回 {ok:true}：%+v", v.Result)
+	res := callTopic(t, bus, "subchat-finish", map[string]any{"instance_id": "ins-bb", "session_id": gid})
+	if res["ok"] != true {
+		t.Fatalf("subchat-finish 应返回 {ok:true}：%+v", res)
 	}
 	rec.wait(t, "subchat-state", func(m map[string]any) bool {
 		return str(m, "session_id") == gid && str(m, "lifecycle") == "finished"

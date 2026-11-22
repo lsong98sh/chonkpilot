@@ -49,9 +49,9 @@ func startMovedDomainPlugin(t *testing.T, bus mq.Bus, s *llmserver.Server) {
 			Tool    string         `json:"tool"`
 			Args    map[string]any `json:"args"`
 			Context *struct {
-				InstanceID string `json:"instance_id"`
-				Turn       string `json:"turn"`
-				ToolCallID string `json:"tool_call_id"`
+				InstanceID  string `json:"instance_id"`
+				Turn        string `json:"turn"`
+				ToolCallID  string `json:"tool_call_id"`
 				DisplayName string `json:"display_name"`
 				Purpose     string `json:"purpose"` // 旧键保留（仅测试适配器兼容）
 			} `json:"context"`
@@ -116,7 +116,7 @@ func startMovedDomainPlugin(t *testing.T, bus mq.Bus, s *llmserver.Server) {
 		{"subchat_open", "打开子聊天（L2 测试适配）"},
 		{"subchat_finish", "子聊天自报完成（L2 测试适配）"},
 	} {
-		if err := bus.Emit(ctx, "mcp-tools-register", map[string]any{
+		if _, err := callTopicErr(t, bus, "mcp-tools-register", map[string]any{
 			"name":            d.name,
 			"description":     d.desc,
 			"schema":          schema,
@@ -124,13 +124,11 @@ func startMovedDomainPlugin(t *testing.T, bus mq.Bus, s *llmserver.Server) {
 			"owner":           "task",
 			"hot":             true,
 			"category":        "task",
-		}).Wait().Err(); err != nil {
+		}); err != nil {
 			t.Fatalf("tools/register(%s): %v", d.name, err)
 		}
 	}
 	// 让 server 的工具缓存刷新（mcp-gateway-changed → onMCPChanged → gc.ListTools）。
-	if err := bus.Emit(context.Background(), "mcp-gateway-changed", map[string]any{}).Wait().Err(); err != nil {
-		t.Fatalf("mcp-gateway-changed: %v", err)
-	}
+	pubTopic(t, bus, "mcp-gateway-changed", map[string]any{})
 	time.Sleep(100 * time.Millisecond)
 }

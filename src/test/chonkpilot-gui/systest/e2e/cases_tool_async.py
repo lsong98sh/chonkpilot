@@ -4,13 +4,14 @@
 
 该测试点**需要独立实例**：第三方 stdio MCP（`slow3p`）在 GUI 启动期装配（保存后需重启），
 故在点内自起隔离实例，预写用户级 `capability/mcps/slow3p.json`（条目 hard timeout=60s），
-并以 usr `tool_async.slow3p_slow_sleep.threshold=1` 把 **manual 裁决点**压到 1s
-（2026-11-14 四模式后：threshold = 转异步/裁决点，timeout = 执行硬上限，二者分离）。
+并以 usr `tool_async.slow3p_slow_sleep.threshold=3` 把 **manual 裁决点**压到 3s
+（2026-11-14 四模式后：threshold = 转异步/裁决点，timeout = 执行硬上限，二者分离；
+留 3s 是为让工具行先渲染/会话历史先回填，避免 timeout 早于卡片 → 高亮丢失）。
 
 * manual：超时 → `mcp-tools-timeout{reason:timeout, options:[detach,cancel], tool_call_id/task_id/
-  instance_id, timeout_s}`，工具行 `message.manualThreshold` 高亮（`.background-btn.threshold-hit`）+
-  `.status-badge.async`；`task-background{tool_call_id}` → 层行 `state=detached`；
-  `task-stop{task_id}` → `cancelled` + `tasks.done{state:cancelled,success:false}`。
+  instance_id, timeout_s}`，工具行 `message.manualThreshold` 高亮（`.background-btn.threshold-hit`）
+  并显示**可点击图标**（arrow-right-to-line，无文字）；点击该图标 → 前端 `task-background` →
+  层行 `state=detached`；`task-stop{task_id}` → `cancelled` + `tasks.done{state:cancelled,success:false}`。
 """
 
 import json
@@ -25,7 +26,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURE = os.path.join(HERE, "mock_slow_mcp.py")
 EVENTS = ["turn-start", "llm-complete", "mcp-tools-timeout", "tool-result",
           "tasks.done", "tool-pair"]
-TIMEOUT_S = 1
+TIMEOUT_S = 3  # manual 裁决点（秒）：留出工具行渲染/会话历史回填时间，避免 timeout 早于卡片
 
 
 def _start_call(c, tag):
@@ -114,8 +115,8 @@ def _layer(c, sid, tcid, want=None, timeout=25):
 @case("S-TOOL-ASYNC-01", "工具异步", "超时提示：manual 转后台 + 后台取消 / 工具行高亮 DOM",
       stage="seeded", order=391, fp="18 工具异步超时与取消 · run_tool_async E",
       desc="隔离实例预注册 slow3p（usr threshold=1s / 条目 hard timeout=60s）：manual 超时 → "
-           "mcp-tools-timeout{options:[detach,cancel]} 且工具行 threshold-hit + async 徽标；"
-           "task-background → 层行 detached；task-stop(task_id) → cancelled + tasks.done。")
+           "mcp-tools-timeout{options:[detach,cancel]} 且工具行 threshold-hit + 可点击图标；"
+           "点击图标 → 层行 detached；task-stop(task_id) → cancelled + tasks.done。")
 def s_tool_async_01(env):
     home = _h.tmp_home()
     mcps = os.path.join(home, ".chonkpilot", "capability", "mcps")
@@ -153,8 +154,8 @@ def s_tool_async_01(env):
             raise AssertionError("slow3p 未装配 → 超时裁决不可测")
 
         # ── E：manual 超时 → 转后台 → 后台取消 ──
-        # manual 裁决点 = 1s（threshold）；条目 timeout=60s 仅作执行硬上限（不在用例窗口内触发）
-        _save_async(c, {"slow3p_slow_sleep": {"mode": "manual", "threshold": 1}})
+        # manual 裁决点 = 3s（threshold）；条目 timeout=60s 仅作执行硬上限（不在用例窗口内触发）
+        _save_async(c, {"slow3p_slow_sleep": {"mode": "manual", "threshold": TIMEOUT_S}})
         sid3 = _start_call(c, "manual")
         _ask(c, sid3, "please call slow3p-manual")
         p3 = _wait_ev(c, "mcp-tools-timeout", lambda x: x.get("reason") == "timeout", 60)
@@ -167,20 +168,31 @@ def s_tool_async_01(env):
             if int(_h._plain(c.eval("document.querySelectorAll('.toolpair-section').length")) or 0) > 0:
                 break
             time.sleep(0.3)
-        dom = None
-        end = time.time() + 45
+        # 分两步探测，便于区分「按钮未渲染（canDetach=false）」与「高亮未挂载（timeout 事件丢失）」：
+        #   ① 等工具行出现纯图标按钮（manual 无文字徽标）；② 等 threshold-hit 高亮。
+        probe = """(()=>{const rows=[...document.querySelectorAll(
+          '.toolpair-section')].filter(e=>e.getBoundingClientRect().width>0);
+          const r=rows.find(e=>e.querySelector('.async-convert-btn'));
+          if(!r)return {found:false};const b=r.querySelector('.async-convert-btn');
+          return {found:true,btn:!!b,icon:!!(b&&b.querySelector('svg')),
+                  text:b?b.textContent.trim():'',
+                  hit:!!r.querySelector('.async-convert-btn.threshold-hit'),
+                  badges:[...r.querySelectorAll('.status-badge')]
+                    .map(x=>x.textContent.trim())};})()"""
+        dom = {}
+        end = time.time() + 60
         while time.time() < end:
-            dom = _h._plain(c.eval("""(()=>{const rows=[...document.querySelectorAll(
-              '.toolpair-section')].filter(e=>e.getBoundingClientRect().width>0);
-              const r=rows.find(e=>e.querySelector('.background-btn.threshold-hit'));
-              if(!r)return {found:false};const b=r.querySelector('.background-btn');
-              const g=r.querySelector('.status-badge.async');
-              return {found:true,btn:!!b,badge:g?g.textContent.trim():''};})()""")) or {}
+            dom = _h._plain(c.eval(probe)) or {}
             if dom.get("found"):
                 break
             time.sleep(0.3)
-        if not dom.get("found"):
+        end = time.time() + 30
+        while dom.get("found") and not dom.get("hit") and time.time() < end:
+            time.sleep(0.3)
+            dom = _h._plain(c.eval(probe)) or dom
+        if not (dom.get("found") and dom.get("hit")):
             env.note("E 裁决行 DOM 诊断", {
+                "dom": dom,
                 "rows": int(_h._plain(c.eval(
                     "document.querySelectorAll('.toolpair-section').length")) or 0),
                 "msgs": int(_h._plain(c.eval(
@@ -188,23 +200,25 @@ def s_tool_async_01(env):
                 "tag": str(_h._plain(c.eval(
                     "(()=>{const t=document.querySelector('.chat-session-tag');"
                     "return t?(t.getAttribute('title')||t.textContent||''):''})()")) or "")})
-        env.check("E 工具行 DOM：threshold-hit + background-btn + async 徽标",
+        # 「可转异步」= 纯图标按钮：须有 svg 且无文字（2026-11-22 文字徽标改图标）。
+        env.check("E 工具行「转异步」为纯图标按钮（无文字）",
                   dom.get("found") is True and dom.get("btn") is True
-                  and bool(dom.get("badge")), dom)
+                  and dom.get("icon") is True and not dom.get("text"), dom)
+        env.check("E threshold-hit 高亮已挂载", dom.get("hit") is True, dom)
 
-        # 61 §0：instance 级主题须带 instance_id（前端 mq 自动注入；测试驱动需显式带）。
-        # 缺省 → 执行池按空实例查不到 exec → DetachExec 的 detached 执行态无接收方
-        # （层权威行停在 pending；2026-11-21 实测）。层侧现已用执行态自带 instance 兜底
-        # （exec.go OnExecState）——本处仍显式传，保持消息面口径。
-        bg = c.req("task-background", {"tool_call_id": p3["tool_call_id"],
-                                        "instance_id": p3.get("instance_id") or ""}) or {}
-        env.check("E task-background 回执 task_id", bool(bg.get("task_id")), bg)
+        # 点击图标 → 前端 toolBackground → task-background（用户要求：点击转为异步）。
+        # 61 §0：instance 级主题须带 instance_id（前端 mq 自动注入；此处走真实 DOM 点击，
+        # 由前端注入，不需测试驱动显式传）。
+        clicked = _h._plain(c.eval("""(()=>{const rows=[...document.querySelectorAll(
+          '.toolpair-section')].filter(e=>e.getBoundingClientRect().width>0);
+          const b=rows.map(r=>r.querySelector('.async-convert-btn.threshold-hit')).find(Boolean);
+          if(!b)return false;b.click();return true;})()"""))
+        env.check("E 点击「转异步」图标", clicked is True, clicked)
         row = _layer(c, sid3, p3["tool_call_id"], want="detached", timeout=25)
         env.check("E 转后台后层权威行 state=detached", (row or {}).get("state") == "detached",
                   (row or {}).get("state"))
-        # 层权威节点 id（tk-*）才可被统一停止入口反查；task-background 回执给的是 gateway 执行 id
-        stop2 = c.req("task-stop", {"task_id": (row or {}).get("task_id")
-                                    or bg.get("task_id")}) or {}
+        # 层权威节点 id（tk-*）才可被统一停止入口反查；DOM 点击拿不到 gateway 执行 id
+        stop2 = c.req("task-stop", {"task_id": (row or {}).get("task_id")}) or {}
         env.check("E 后台运行中 task-stop → cancelled",
                   stop2.get("cancelled") is True and bool(stop2.get("task_id")), stop2)
         row2 = _layer(c, sid3, p3["tool_call_id"], want="cancelled", timeout=25)

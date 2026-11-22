@@ -144,16 +144,13 @@ func TestPluginBridgeEndToEnd(t *testing.T) {
 	if res, err := cli.Call(ctx, "plugin.tool.bind", map[string]any{"subject": "ext-tool-call"}); err != nil || !res.OK {
 		t.Fatalf("tool.bind: %+v %v", res, err)
 	}
-	v := bus.Emit(ctx, "ext-tool-call", map[string]any{"name": "demo"}).Wait()
-	if v.Err() != nil {
-		t.Fatalf("ext tool: %v", v.Err())
-	}
-	if got, _ := v.Result.(map[string]any); got["from"] != "plugin" {
-		t.Fatalf("ext tool result=%+v", v.Result)
+	got := callTopic(t, bus, "ext-tool-call", map[string]any{"name": "demo"})
+	if got["from"] != "plugin" {
+		t.Fatalf("ext tool result=%+v", got)
 	}
 
 	// 订阅下行：session-complete → evt 帧
-	bus.Emit(ctx, "session-complete", map[string]any{"session": "s1", "status": "complete"}).Wait()
+	pubTopic(t, bus, "session-complete", map[string]any{"session": "s1", "status": "complete"})
 	select {
 	case f := <-events:
 		if f.Name != "session-complete" {

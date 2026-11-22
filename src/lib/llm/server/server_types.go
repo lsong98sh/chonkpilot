@@ -104,6 +104,10 @@ type Server struct {
 	// acquire 阻塞排队，收尾释放。session.run 建/续跑的轮次共用该额度。
 	sessionRunMu    sync.Mutex
 	sessionRunSlots map[string]chan struct{}
+	// formFillMu / formFillSlots：表单智能填写（AIFORM-1）每实例并发上限。
+	// 与 session 的“阻塞排队”不同，form.fill 是交互式请求：满额直接返回 busy，避免用户等待。
+	formFillMu    sync.Mutex
+	formFillSlots map[string]chan struct{}
 	// chatWindowOpener 是打开对话窗口的宿主注入口（SESSION-OPEN-1）：nil = 无 GUI 能力
 	// （headless / 测试）→ session.open 返回 unsupported。由 gui/host 装配
 	// `env.OpenChatWindow`（与托盘 / gui.window.open-chat 同一实现）。
