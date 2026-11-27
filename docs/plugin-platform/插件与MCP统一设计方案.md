@@ -74,11 +74,11 @@
 
 | 能力 | 事实 | 落点 |
 |------|------|------|
-| 插件 UDS 前门 | `pluginbridge`：帧 `{k,id,name,payload,ok,result,errors}`、UDS 默认 `%LOCALAPPDATA%\chonkpilot\plugin.sock`、后台 fanout 总线事件、订阅过滤 | `chonkpilot-framework/plugin/src/bridge/{server,transport}.go`（原 `src/lib/llm/pluginbridge` 已迁出） |
+| 插件前门（WS） | `pluginbridge`：帧 `{k,id,name,payload,ok,result,errors}`、本机 WebSocket `ws://127.0.0.1:<port>/ws`（握手 token）、后台 fanout 总线事件、订阅过滤 | `chonkpilot-framework/plugin/src/bridge/{server}.go` + `protocol/ws.go`（2026-11-27 UDS/TCP 已删除） |
 | 握手 / 注册 / 订阅 | `plugin.hello`（id / name / version / features）→ 分配 `plugin:<id>:<8hex>`；`plugin.register`（features + subscriptions）；`plugin.subscribe/unsubscribe` | `chonkpilot-framework/plugin/src/bridge/control.go` |
 | 能力白名单 | `plugin/v1/*` ≈60 条 → 既有 MQ 主题（会话 / 任务 / 配置 / 文件 / 工具 / server / 运维） | `chonkpilot-framework/plugin/src/bridge/capabilities.go` |
 | 反向 RPC | 宿主 → 插件：`plugin.tool.call` / `plugin.filter.run` / `plugin.tool.cancel`；工具主题经 `plugin.tool.bind` 绑定后转 RPC | `chonkpilot-framework/plugin/src/bridge/tools.go` |
-| Filter / 前置钩子 | 4 个 stage（已接 `llm.before_start` / `llm.before_send` / `llm.before_simple` / `tool.before_call`），`pass/replace/drop`，fail-closed；工具 `pre_hook_subject` | `chonkpilot-framework/plugin/src/bridge/filter.go` |
+| Filter / 前置钩子 | 4 个 stage（已接 `llm.before_start` / `llm.before_send` / `llm.before_simple` / `tool.before_call`），`pass/replace/drop`，fail-closed；工具 `pre_hook_subject`（逐工具）+ **server 级** `mcp_server.pre_hook_subject`（S5，history） | `chonkpilot-framework/plugin/src/bridge/filter.go` · `chonkpilot-agent/gateway/src/mcpgateway.go` |
 | 进程监管 | `host/mgr.Host/Manager`：单实例锁、env 注入、`1s→30s` 退避、最多 3 次 | `chonkpilot-framework/plugin/src/mgr/manager.go` |
 | 索引队列 | ~~`plugin.index.take/ack/pending/workdirs` → data 门面待索引队列；vfts/codegraph indexer 已在用~~ **〔2026-10-25 退场，D-71〕**：四帧 + `queuehooks` + `index_queue` + 两个 indexer exe 已删除，插件改为订阅 `filesys.changed` 自管索引 | — |
 | gateway 注册 | `servers/register`（`mcp-servers-register`）支持 `stdio` / `http`(=Streamable HTTP) / `sse`、`namespace`、`hot_tools`、`headers`、`origin`、`timeout`、`isolate` | [gateway_servers.go](file:///e:/BizWorks/chonkpilot/src/lib/llm/server/gateway_servers.go#L194-L227) |
@@ -115,7 +115,7 @@
                                       │   ├─ 注册表：status / views / bar / mcp / config   │
                                       │   └─ 广播：plugin-*（MQ → 前端）                  │
                                       │                                                   │
-                                      │  pluginbridge（UDS 前门，单一 socket）             │
+                                      │  pluginbridge（WebSocket 前门，loopback + token）   │
                                       │      ▲ 帧 req/res/evt/ctl（行分隔 JSON）           │
                                       │      │                                            │
                                       │  llm-server ── servers/register ──▶ gateway        │
@@ -160,7 +160,7 @@ running ──▶ degraded（MCP 断开 / UI RPC 连续失败；仍可打开配�
 
 ```text
 1  appwire.Build / App.Start（llm-server 就绪）
-2  pluginbridge.Start（UDS 前门）→ server-ready
+2  pluginbridge.Start（WebSocket 前门，loopback + token）→ server-ready
 3  core-mcp-server / 用户 MCP 对账（既有）
 4  PluginManager.Start：
      4.1 扫四级 capability/plugins/*/plugin.ini → 校验 → 合并（最具体级整条覆盖）
@@ -406,7 +406,7 @@ running ──▶ degraded（MCP 断开 / UI RPC 连续失败；仍可打开配�
 | `llm.before_start` | `plugin.filter.register{stage}` | 新一轮开始前；可 `replace` / `drop` |
 | `llm.before_send` | 同上 | 每次发给 LLM 前；可改写消息 |
 | `llm.before_simple` | 同上 | `llm-simple` 前 |
-| `tool.before_call` | 同上 + 工具 `pre_hook_subject` | 工具执行前；失败 = 拒绝本次调用（fail-closed） |
+| `tool.before_call` | 同上 + 工具 / server 级 `pre_hook_subject`（后者由 `servers/register` 声明，对该 server 全部工具生效） | 工具执行前；失败 = 拒绝本次调用（fail-closed） |
 | `session-compress` | 事件订阅（异步） | 轮末压缩触发（compress 插件） |
 | `filesys.changed` | 事件订阅 | 文件变化（codegraph 增量索引） |
 

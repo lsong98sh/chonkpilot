@@ -44,7 +44,8 @@ func callMethodErr(t *testing.T, bus mq.Bus, method string, payload map[string]a
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return bus.Emit(ctx, subj(method), payload).Wait().Err()
+	_, err := busCall(ctx, bus, subj(method), payload)
+	return err
 }
 
 // toolsListNames 取 tools/list 的暴露名集合。

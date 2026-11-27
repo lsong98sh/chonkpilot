@@ -19,6 +19,8 @@ replace github.com/chonkpilot/chonkpilot-workspace => ../../../lib/workspace
 
 require github.com/lsong98sh/chonkpilot-framework/host v0.0.0
 
+require github.com/gorilla/websocket v1.5.3 // indirect
+
 replace github.com/lsong98sh/chonkpilot-agent => ../../../../../chonkpilot-agent
 
 replace github.com/lsong98sh/chonkpilot-agent/chat => ../../../../../chonkpilot-agent/chat/src

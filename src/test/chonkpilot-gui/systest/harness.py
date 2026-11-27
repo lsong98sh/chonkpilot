@@ -32,6 +32,7 @@ import atexit
 import contextlib
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
@@ -1197,16 +1198,17 @@ def start_gui(port=None, work_dir=None, data_dir=None, home=None, exe=None,
         ensure_project_spec(work_dir)
     cmd = [exe or resolve_gui_exe(), "--test-port=%d" % port, "--work-dir=%s" % work_dir]
     cmd.extend(extra_args)
-    # 插件桥地址一实例一份（BRIDGE-2 测试隔离）：`CHONK_PLUGIN_UDS` 覆盖 UDS 路径；
-    # 显式给 plugin_addr（如 tcp://127.0.0.1:PORT）→ `CHONK_PLUGIN_LISTEN`，用于 Python
-    # 无 AF_UNIX 的平台（Windows）驱动插件面验收。
-    if plugin_addr:
-        plugin_uds = plugin_addr
-        plugin_env = {"CHONK_PLUGIN_LISTEN": plugin_addr}
-    else:
-        plugin_uds = os.path.join(tempfile.gettempdir(), "ck-plugin-%d.sock" % port)
-        plugin_env = {"CHONK_PLUGIN_UDS": plugin_uds}
+    # 插件桥地址一实例一份（BRIDGE-2 测试隔离）：WS 统一后默认给 `ws://127.0.0.1:<free>/ws`
+    # （宿主按该地址监听并回写 `CHONK_PLUGIN_LISTEN` 给插件）；显式给 plugin_addr 时原样使用（只收 ws://）。
+    # 令牌由 harness 生成并注入宿主环境（宿主沿用注入值，子插件继承同一份），
+    # `plugin_uds`（句柄属性，测试客户端用）携带 `?token=` 便于 Python 直接 dial。
+    token = secrets.token_hex(16)
+    addr = plugin_addr or ("ws://127.0.0.1:%d/ws" % free_port())
+    plugin_env = {"CHONK_PLUGIN_LISTEN": addr, "CHONKPILOT_PLUGIN_WS_TOKEN": token}
+    sep = "&" if "?" in addr else "?"
+    plugin_uds = addr if "token=" in addr else addr + sep + "token=" + token
     env = dict(os.environ)
+    env.pop("CHONK_PLUGIN_UDS", None)
     env.update(plugin_env)
     if env_overrides:
         env.update({str(k): str(v) for k, v in env_overrides.items()})

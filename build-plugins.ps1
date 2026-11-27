@@ -9,6 +9,7 @@
 #   ├── file/      chonkpilot-plugin-file.exe + tools/file/*.tool.md（11 契约）
 #   ├── task/      chonkpilot-plugin-task.exe（执行 / LLM / 状态 / 终止）
 #   ├── crontab/   chonkpilot-plugin-crontab.exe（本机全局定时任务）
+#   ├── todo/      chonkpilot-plugin-todo.exe（项目-用户级待办：4 工具 + 预览区待办页）
 #   ├── mcp/       chonkpilot-plugin-mcp.exe（检索 / 加载 / 调用）
 #   ├── memory/    chonkpilot-memory.exe（记忆沉淀；复用 chonkpilot-plugin-memory 业务包）
 #   └── history/   chonkpilot-history.exe（文件检查点链；复用 chonkpilot-plugin-history 业务包）
@@ -142,33 +143,36 @@ if (Test-Path $fileContractsSrc) {
     throw "file 契约缺失：$fileContractsSrc"
 }
 
-Write-Host "==> [6/12] task（执行 / LLM / 状态 / 终止）"
+Write-Host "==> [6/13] task（执行 / LLM / 状态 / 终止）"
 Build-Plugin -Mod (Join-Path $pluginsRepo "task\src") -ID "task" -ExeName "chonkpilot-plugin-task.exe"
 
-Write-Host "==> [7/12] crontab（本机全局定时任务）"
+Write-Host "==> [7/13] crontab（本机全局定时任务）"
 Build-Plugin -Mod (Join-Path $pluginsRepo "crontab\src") -ID "crontab" -ExeName "chonkpilot-plugin-crontab.exe"
 
-Write-Host "==> [8/12] mcp（检索 / 加载 / 调用）"
+Write-Host "==> [8/13] todo（项目-用户级待办：4 工具 + 预览区待办页）"
+Build-Plugin -Mod (Join-Path $pluginsRepo "todo\src") -ID "todo" -ExeName "chonkpilot-plugin-todo.exe"
+
+Write-Host "==> [9/13] mcp（检索 / 加载 / 调用）"
 Build-Plugin -Mod (Join-Path $pluginsRepo "mcp\src") -ID "mcp" -ExeName "chonkpilot-plugin-mcp.exe"
 
-Write-Host "==> [9/12] memory（记忆沉淀；业务包在 plugins 仓 memory/lib）"
+Write-Host "==> [10/13] memory（记忆沉淀；业务包在 plugins 仓 memory/lib）"
 Build-Plugin -Mod (Join-Path $pluginsRepo "memory\src") -ID "memory" -ExeName "chonkpilot-memory.exe"
 
-Write-Host "==> [10/12] history（文件检查点链；业务包在 plugins 仓 history/lib）"
+Write-Host "==> [11/13] history（文件检查点链；业务包在 plugins 仓 history/lib）"
 Build-Plugin -Mod (Join-Path $pluginsRepo "history\src") -ID "history" -ExeName "chonkpilot-history.exe"
 
 # Remote 插件（2026-11-01）：源码在 plugins 仓 remote/client（与 remote/server 同目录、分两个工程）。
-Write-Host "==> [11/12] remote（远程接入：出站 WSS 到 Remote Server）"
+Write-Host "==> [12/13] remote（远程接入：出站 WSS 到 Remote Server）"
 Build-Plugin -Mod (Join-Path $pluginsRepo "remote\client") -ID "remote" -ExeName "chonkpilot-plugin-remote.exe"
 
-Write-Host "==> [12/12] session（会话工具：检索 / 列表 / 状态 / 建会话 / 打开）"
+Write-Host "==> [13/13] session（会话工具：检索 / 列表 / 状态 / 建会话 / 打开）"
 Build-Plugin -Mod (Join-Path $pluginsRepo "session\src") -ID "session" -ExeName "chonkpilot-plugin-session.exe"
 
 # ── 部署到桌面单体产物（存在才部署）──
 $desktopPlugins = Join-Path $root "dist\plugins"
 if (Test-Path $desktopPlugins) {
     Write-Host "==> deploy -> $desktopPlugins"
-    foreach ($id in @("web", "codegraph", "browser", "desktop", "file", "task", "crontab", "mcp", "memory", "history", "remote", "session")) {
+    foreach ($id in @("web", "codegraph", "browser", "desktop", "file", "task", "crontab", "todo", "mcp", "memory", "history", "remote", "session")) {
         $srcDir = Join-Path $out $id
         $dstDir = Join-Path $desktopPlugins $id
         if (-not (Test-Path $dstDir)) {

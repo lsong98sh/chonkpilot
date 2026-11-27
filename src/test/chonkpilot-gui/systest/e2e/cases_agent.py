@@ -152,7 +152,16 @@ def s_ask_01_todo_roundtrip(env):
     env.wait(lambda: len(_payloads(env, "turn-start")) > before_turns,
              "作答触发后续轮次", timeout=30)
     dlg = ask.get("dialog_id") or ""
+    # turn-start 先于「消息落库」广播（consumeNextTurn 顺序）→ 这里等待答案落库可见，
+    # 避免只看一次历史造成时序抖动（语义断言不变）。
+    import time as _time
+    deadline = _time.time() + 10
     rows = _history_rows(env, sid, dlg)
+    while _time.time() < deadline:
+        if any(m.get("role") == "user" and answer in (m.get("content") or "") for m in rows):
+            break
+        _time.sleep(0.1)
+        rows = _history_rows(env, sid, dlg)
     env.check("历史含用户作答内容",
               any(m.get("role") == "user" and answer in (m.get("content") or "")
                   for m in rows),

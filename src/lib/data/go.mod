@@ -3,11 +3,13 @@ module github.com/chonkpilot/chonkpilot-data
 go 1.26.0
 
 require (
+	github.com/lsong98sh/chonkpilot-agent/agent v0.0.0
 	github.com/lsong98sh/chonkpilot-util v0.0.0
 	go.etcd.io/bbolt v1.4.2
 )
 
 require (
+	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/lsong98sh/chonkpilot-agent/types v0.0.0 // indirect
 	github.com/lsong98sh/chonkpilot-plugin-framework v0.1.3 // indirect
 	golang.org/x/sys v0.47.0 // indirect
@@ -32,6 +34,9 @@ require (
 )
 
 replace github.com/lsong98sh/chonkpilot-agent => ../../../../chonkpilot-agent
+
+// M-P2.1：新运行时（agent/src）作为 data/agentstore 的依赖，开发期本地 replace。
+replace github.com/lsong98sh/chonkpilot-agent/agent => ../../../../chonkpilot-agent/agent/src
 
 replace github.com/lsong98sh/chonkpilot-agent/chat => ../../../../chonkpilot-agent/chat/src
 

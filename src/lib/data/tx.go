@@ -17,6 +17,17 @@ func (db *DB) Update(fn func(tx *Tx) error) error {
 	})
 }
 
+// View 在单个 bbolt 只读事务内执行 fn（跨表一致读）。
+//
+// 与 Update 共用同一个 Tx 句柄：读原语（Get/Exists/ForEach/ForEachPrefix）口径完全一致，
+// 但写原语（Insert/Put/Delete）由 bbolt 只读事务拒绝。供适配器在一个一致快照内读取
+// 多张表（如 agent 运行时的事件日志 + 快照 + inbox）而不必用写事务。
+func (db *DB) View(fn func(tx *Tx) error) error {
+	return db.b.View(func(bt *bolt.Tx) error {
+		return fn(&Tx{tx: bt})
+	})
+}
+
 // Get 读一行（表/桶不存在 → ok=false, nil）；out 非 nil 时回填记录（含 _key）。
 func (tx *Tx) Get(table, key string, out *Record) (bool, error) {
 	b := tx.tx.Bucket([]byte(table))

@@ -50,7 +50,7 @@ type Context struct {
 }
 
 // Bridge 是插件桥连接参数（core-mcp-server 的 Config.BridgeAddr / BridgeToken）。
-// Token 仅为与宿主注入口径保持一致而保留；UDS/TCP 帧协议本身不消费。
+// 传输只有 WebSocket（S4）：握手期 token 必填，消息体不承担身份。
 type Bridge struct {
 	Addr  string
 	Token string
@@ -568,11 +568,7 @@ var dialConn = dial
 // dial 按显式桥地址连接插件桥（不读进程环境：进程内调用无 executor 子进程环境）。
 func dial(ctx context.Context, bridge Bridge) (transport.Conn, error) {
 	addr := strings.TrimSpace(bridge.Addr)
-	opts := transport.Options{Addr: addr}
-	if strings.HasPrefix(addr, "tcp://") {
-		opts.Backend = transport.BackendTCP
-		opts.Addr = strings.TrimPrefix(addr, "tcp://")
-	}
+	opts := transport.Options{Backend: transport.BackendWS, Addr: addr, Token: strings.TrimSpace(bridge.Token)}
 	c, err := transport.Dial(ctx, opts)
 	if err != nil {
 		return nil, err

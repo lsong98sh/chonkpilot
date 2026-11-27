@@ -288,11 +288,7 @@ func (s *Server) taskTurnFor(instanceID, turn, taskID string) *turnCtx {
 		(instanceID == "" || tc.req.InstanceID == instanceID) {
 		return tc
 	}
-	for _, sess := range s.turns {
-		t, ok := sess.(*turnCtx)
-		if !ok {
-			continue
-		}
+	for _, t := range s.turns {
 		if instanceID != "" && t.req.InstanceID != instanceID {
 			continue
 		}

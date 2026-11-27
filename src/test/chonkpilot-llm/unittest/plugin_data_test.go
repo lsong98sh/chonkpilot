@@ -47,7 +47,7 @@ func TestPluginDataPrjUsersListAndAudit(t *testing.T) {
 		UsersRoot:   func(string) (string, error) { return usersRoot, nil },
 	})
 
-	addr := filepath.Join(t.TempDir(), "plugin.sock")
+	addr := "127.0.0.1:0"
 	pb := pluginbridge.New(pluginbridge.Options{Bus: bus, Addr: addr, Version: "test"})
 	pb.SetPluginHooks(pluginbridge.PluginHooks{Data: store.Hooks()})
 	if err := pb.Start(); err != nil {
@@ -57,7 +57,7 @@ func TestPluginDataPrjUsersListAndAudit(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendUDS, Addr: pb.Addr()})
+	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendWS, Addr: pb.Addr()})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}

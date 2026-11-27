@@ -157,9 +157,10 @@ func TestSweepPublishesInstanceExit(t *testing.T) {
 	// 幂等②：同一 id 的 instance-exit 再投递两次（模拟本包与 persist 两处扫描同时判定 /
 	// 显式 exit 与超时回收叠加）→ 全部订阅方（含本包 onExit → exitInstance）不报错。
 	for i := 0; i < 2; i++ {
-		v := emitWait(t, s.bus, SubjectExit, jb(map[string]any{"instance_id": "ins-exit-pub"}))
-		if len(v.Errors) != 0 {
-			t.Fatalf("重复 instance-exit 不应产生错误（第 %d 次）: %v", i+1, v.Errors)
+		// 纯事件（无 req_id 应答）：Publish 同步派发；handler 错误只收集在派发值内，
+		// 不向发布方返回——这里断言派发本身无错，并消费订阅观测。
+		if err := s.bus.Publish(SubjectExit, jb(map[string]any{"instance_id": "ins-exit-pub"})); err != nil {
+			t.Fatalf("重复 instance-exit 发布失败（第 %d 次）: %v", i+1, err)
 		}
 		<-exits // 消费本次投递（订阅观测与产品订阅同一派发）
 	}

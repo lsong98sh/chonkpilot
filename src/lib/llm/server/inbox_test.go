@@ -672,7 +672,7 @@ func TestInboxDiscardBeforeConsume(t *testing.T) {
 	s.inboxRemember("ins-test", item)
 	s.inboxSetStatus(item.ID, "discarded") // 用户已在消费前撤回
 
-	tc.engineRouteInsert(item)
+	tc.agentRouteInsert(nil, item)
 	time.Sleep(200 * time.Millisecond)
 	for _, turnMsgs := range reqs.snapshot() {
 		for _, m := range turnMsgs {
@@ -745,7 +745,7 @@ func TestInboxNextTurnBatchSkipsDiscarded(t *testing.T) {
 	// 内存索引（consumeNextTurn 的 pending 门槛/复核依赖它）
 	s.inboxRemember("ins-test", facade.InboxItem{ID: idKeep, SessionID: "s-batch", Type: "next_turn", Content: "【保留】A", Status: "pending"})
 	s.inboxRemember("ins-test", facade.InboxItem{ID: idDrop, SessionID: "s-batch", Type: "next_turn", Content: "【撤回】B", Status: "pending"})
-if v := emitWait(t, s.bus, "inbox-discard", jb(map[string]any{
+	if v := emitWait(t, s.bus, "inbox-discard", jb(map[string]any{
 		"instance_id": "ins-test", "id": idDrop,
 	})); v.Err() != nil {
 		t.Fatalf("discard: %v", v.Err())
@@ -868,7 +868,7 @@ func TestInboxRevertIntent(t *testing.T) {
 	}
 	id := str(res["id"])
 	// 取消意向 → next_turn（仍 pending）。
-v := emitWait(t, s.bus, "inbox-revert", jb(map[string]any{
+	v := emitWait(t, s.bus, "inbox-revert", jb(map[string]any{
 		"instance_id": "ins-test", "id": id,
 	}))
 	if v.Err() != nil {
@@ -941,8 +941,8 @@ func (s *Server) mustPending(session string) []facade.InboxItem {
 
 // ── 自动消费广播（session-inbox-changed{action:"consumed"}）──
 //
-// 缺陷背景（2026-11-07）：`consumeNextTurnPass` 逐条置 consumed 后原先只在引擎内插入消费
-// （engine_turn.go commitInbox）广播；自动消费 next_turn（无运行轮 / 轮末批量）不广播 →
+// 缺陷背景（2026-11-07）：`consumeNextTurnPass` 逐条置 consumed 后原先只在运行轮内插入消费
+// 广播；自动消费 next_turn（无运行轮 / 轮末批量）不广播 →
 // 前端镜像只能在 turn-start 重拉，且该时点仍可能读到 pending → 已消费项残留成幽灵待发项。
 
 // ensureTestSession 自举 ins-test 实例 + 会话行（一树一库：inbox 行落对话库，须先有 dialog_id）。
@@ -1046,7 +1046,7 @@ func TestInboxConsumeBroadcastsPerItem(t *testing.T) {
 	id1 := appendNextTurn(t, s, sess, "【BROADCAST】批量甲")
 	id2 := appendNextTurn(t, s, sess, "【BROADCAST】批量乙")
 	// list 填充内存 pending 索引（consumeNextTurnPass 依赖 inboxHasPending 的内存桶）。
-lv := emitWait(t, s.bus, "inbox-list", jb(map[string]any{
+	lv := emitWait(t, s.bus, "inbox-list", jb(map[string]any{
 		"instance_id": "ins-test", "session": sess,
 	}))
 	if lv.Err() != nil {
@@ -1157,7 +1157,7 @@ func TestInboxLazyRestoreOnlyDurable(t *testing.T) {
 	s.inboxLoaded = map[string]bool{}
 	s.inboxMu.Unlock()
 
-lv := emitWait(t, s.bus, "inbox-list", jb(map[string]any{
+	lv := emitWait(t, s.bus, "inbox-list", jb(map[string]any{
 		"instance_id": "ins-test", "session": sess,
 	}))
 	if lv.Err() != nil {

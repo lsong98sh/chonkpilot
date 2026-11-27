@@ -2,15 +2,18 @@
 """插件桥最小客户端（L4 验收用）：行分隔 JSON 帧（req/res/evt/ctl）。
 
 仅实现测试所需：hello / 能力方法调用 / 工具主题绑定 / 接收下行帧。
-权威协议：`src/lib/core/transport/transport.go` + `docs/bridge-plugin/插件桥接端口设计方案.md`。
+权威协议：`chonkpilot-plugin-framework/plugin/src/protocol`（帧）+ 本文 transport 说明。
+
+传输（2026-11-27，S4）：**只有 `ws://host:port/ws?token=…`**（UDS/TCP 已删除）。
 """
 
 import json
 import os
 import queue
-import socket
 import threading
 import time
+
+from wsclient import WSConn
 
 
 class PluginClient:
@@ -22,14 +25,9 @@ class PluginClient:
         self._pending = {}
         self._events = queue.Queue()
         self._closed = False
-        if addr.startswith("tcp://"):
-            host, _, port = addr[len("tcp://"):].partition(":")
-            self.sock = socket.create_connection((host, int(port)), timeout=timeout)
-        else:
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self.sock.settimeout(timeout)
-            self.sock.connect(addr)
-        self._buf = b""
+        if not addr.startswith("ws://"):
+            raise ValueError("插件桥地址必须是 ws://host:port/ws?token=…（S4 起唯一传输）: %r" % (addr,))
+        self.ws = WSConn(addr, timeout=timeout)
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -63,18 +61,25 @@ class PluginClient:
     def close(self):
         self._closed = True
         try:
-            self.sock.close()
+            self.ws.close()
         except Exception:
             pass
 
     # ── 内部 ────────────────────────────────────────────────
     def _send(self, frame):
-        data = (json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8")
-        self.sock.sendall(data)
+        data = json.dumps(frame, ensure_ascii=False)
+        if self.ws is not None:
+            self.ws.send_text(data)
+            return
+        self.sock.sendall((data + "\n").encode("utf-8"))
 
     def _read_loop(self):
         try:
             while not self._closed:
+                if self.ws is not None:
+                    msg = self.ws.recv_text()
+                    self._dispatch(msg)
+                    continue
                 chunk = self.sock.recv(65536)
                 if not chunk:
                     break
@@ -83,17 +88,7 @@ class PluginClient:
                     line, self._buf = self._buf.split(b"\n", 1)
                     if not line.strip():
                         continue
-                    try:
-                        f = json.loads(line)
-                    except Exception:
-                        continue
-                    if f.get("k") == "res":
-                        with self._mu:
-                            q = self._pending.get(f.get("id"))
-                        if q is not None:
-                            q.put(f)
-                    else:
-                        self._events.put(f)
+                    self._dispatch(line)
         except Exception:
             pass
         finally:
@@ -105,14 +100,33 @@ class PluginClient:
                 except Exception:
                     pass
 
+    def _dispatch(self, raw):
+        try:
+            f = json.loads(raw)
+        except Exception:
+            return
+        if f.get("k") == "res":
+            with self._mu:
+                q = self._pending.get(f.get("id"))
+            if q is not None:
+                q.put(f)
+        else:
+            self._events.put(f)
 
-def default_plugin_uds():
-    """与 Go `pluginbridge.DefaultAddr()` 同口径。"""
-    p = os.environ.get("CHONK_PLUGIN_UDS", "")
-    if p:
-        return p
-    base = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or "."
-    return os.path.join(base, "chonkpilot", "plugin.sock")
+
+def default_plugin_addr():
+    """插件桥默认地址（WS 统一后）：**必须**由宿主/harness 注入实际地址。
+
+    `CHONK_PLUGIN_LISTEN` 只给监听地址；令牌来自 `CHONKPILOT_PLUGIN_WS_TOKEN`，
+    这里拼成测试客户端可直接 dial 的 URL。
+    """
+    addr = os.environ.get("CHONK_PLUGIN_LISTEN", "").strip()
+    if not addr:
+        raise RuntimeError("未注入 CHONK_PLUGIN_LISTEN（ws://host:port/ws）—— 插件桥无默认地址")
+    token = os.environ.get("CHONKPILOT_PLUGIN_WS_TOKEN", "").strip()
+    if token and "token=" not in addr:
+        addr += ("&" if "?" in addr else "?") + "token=" + token
+    return addr
 
 
 def wait_socket(addr, timeout=30):

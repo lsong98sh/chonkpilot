@@ -1,6 +1,5 @@
-// chat 引擎宿主适配器（MOD-1 M5b-①）：router→LLMClient。
+// 宿主 LLM 端口适配器：router → chat.LLMClient（生产路径）。
 //
-// 本文件**不改生产路径**：现有 turn 仍走 `turnCtx`；适配器供引擎执行路径使用。
 // 约束：适配器内部可依赖 router / data / mq；chat 组件本身仍零依赖（见 chat/deps_test.go）。
 package server
 

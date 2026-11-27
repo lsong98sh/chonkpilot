@@ -21,11 +21,16 @@ import (
 	"time"
 
 	"github.com/chonkpilot/chonkpilot-data/facade"
+	sessioninbox "github.com/lsong98sh/chonkpilot-agent/session/inbox"
 	pluginbridge "github.com/lsong98sh/chonkpilot-plugin-framework/bridge"
 )
 
 // sessionRunMaxKey 是并发上限配置键（usr 优先，prj 作默认；缺省 3；<=0 = 不限）。
 const sessionRunMaxKey = "plugins.session.run.max-concurrent"
+
+// queuedSendSource 是 `session_send(queue=true)` 排队项的来源标识（与 llm next_run / 用户
+// 排队项区分）：只对"登记时的目标轮"有效；目标轮被新轮取代 → discarded。
+const queuedSendSource = "session_send"
 
 type sessionRunCapIn struct {
 	InstanceID  string  `json:"instance_id"`
@@ -36,6 +41,7 @@ type sessionRunCapIn struct {
 	Agent       string  `json:"agent"`
 	ScenarioID  string  `json:"scenario_id"`
 	WaitSec     float64 `json:"wait_sec"`
+	Queue       bool    `json:"queue"` // 忙时排队（缺省 false = 保持 session_busy）
 	Turn        string  `json:"turn"`
 	ToolCallID  string  `json:"tool_call_id"`
 	DisplayName string  `json:"display_name"`
@@ -142,6 +148,16 @@ func (s *Server) sessionRunCap(ctx context.Context, _ *pluginbridge.Session, arg
 	// 独立 ctx：父轮正常收尾不取消派生会话；取消经 llm-cancel / task-stop 的级联路径。
 	h, err := s.startScheduledTurn(context.Background(), startReq, prompt)
 	if err != nil {
+		// queue=true：仅当失败原因是「该会话已有运行轮」才排队（其它错误照旧上报）。
+		if qid, ok := s.enqueueBusySend(instanceID, sessionID, creating, in.Queue, prompt); ok {
+			release()
+			return map[string]any{
+				"ok": true, "state": "queued", "queued": true,
+				"session_id": sessionID, "dialog_id": resp.DialogID,
+				"queue_id": qid,
+				"message":  "会话忙，已排队；本轮结束（或失败）后自动执行",
+			}, nil
+		}
 		release()
 		return nil, &pluginbridge.Error{Code: "session_busy", Msg: err.Error()}
 	}
@@ -207,6 +223,61 @@ func (s *Server) sessionRunCap(ctx context.Context, _ *pluginbridge.Session, arg
 	res := delegatedWireResult(h, node, out, werr)
 	res["dialog_id"] = resp.DialogID
 	return res, nil
+}
+
+// enqueueBusySend 在目标会话已有运行轮时，把 prompt 登记为 source=session_send 的 next_turn。
+// 返回 (queueID, true) = 已排队；false = 未启用 / 非忙 / 不支持排队（调用方回 session_busy）。
+//
+// 只支持主会话：子聊天 / 群聊 / 子会话的 next_turn 由各自调度器驱动，不消费本队列。
+func (s *Server) enqueueBusySend(instanceID, sessionID string, creating, queue bool, prompt string) (string, bool) {
+	if !queue || creating || !s.sessionBusy(instanceID, sessionID) {
+		return "", false
+	}
+	if s.sessionRow(instanceID, sessionID).Kind != "" {
+		return "", false
+	}
+	tc := s.turnBySessionForAdd(instanceID, sessionID)
+	if tc == nil {
+		return "", false
+	}
+	id, err := s.enqueueSessionSend(instanceID, sessionID, tc.req.Turn, prompt)
+	if err != nil {
+		logf("[chonkpilot-server] session_send(queue=true) 排队失败（session=%s）: %v\n", sessionID, err)
+		return "", false
+	}
+	return id, true
+}
+
+// enqueueSessionSend 落一条外部续推排队项（last-wins：同会话同目标轮已有 pending 项 → 覆盖正文）。
+// 与 llm next_run 的区别：来源 = session_send，非正常终态（error / interrupted）后仍会被消费。
+func (s *Server) enqueueSessionSend(instanceID, sessionID, turnID, content string) (string, error) {
+	if items, err := s.inboxList(instanceID, sessionID, sessioninbox.StatusPending); err == nil {
+		for _, it := range items {
+			if it.Source == queuedSendSource && it.TurnID == turnID {
+				if uerr := s.inboxUpdate(instanceID, it.ID, "", "", content); uerr != nil {
+					return "", uerr
+				}
+				it.Content = content
+				s.inboxRemember(instanceID, it)
+				s.publishInboxChanged(instanceID, sessionID, "added", []string{it.ID})
+				return it.ID, nil
+			}
+		}
+	}
+	scope := s.scopeForSession(instanceID, sessionID)
+	id, err := s.inboxAppend(instanceID, scope, facade.InboxAppendRequest{
+		SessionID: sessionID, TurnID: turnID, Type: string(sessioninbox.NextTurn),
+		Content: content, Source: queuedSendSource,
+	})
+	if err != nil {
+		return "", err
+	}
+	s.inboxRemember(instanceID, facade.InboxItem{
+		ID: id, SessionID: sessionID, TurnID: turnID, Type: string(sessioninbox.NextTurn),
+		Content: content, Status: sessioninbox.StatusPending, Source: queuedSendSource,
+	})
+	s.publishInboxChanged(instanceID, sessionID, "added", []string{id})
+	return id, nil
 }
 
 // validateSessionRunAgent 与 agent.delegate 同口径：拼错的 agent 不静默退化为全能力。

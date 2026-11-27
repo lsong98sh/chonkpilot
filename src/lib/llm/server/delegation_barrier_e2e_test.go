@@ -251,7 +251,7 @@ func setupDelegation(t *testing.T, s *Server) {
 func startDelegationTurn(t *testing.T, s *Server, session, turn, prompt string) {
 	t.Helper()
 	startTurn(t, s, session, turn)
-	engineTextTurn(s, session, turn, prompt)
+	sendTextTurn(s, session, turn, prompt)
 }
 
 // waitLLMTask 等 kind=llm 任务节点建好（用于取消子轮次）。

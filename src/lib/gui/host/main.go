@@ -14,6 +14,8 @@ package host
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -42,8 +44,20 @@ import (
 	"github.com/lsong98sh/chonkpilot-framework/host/singleinstance"
 	pluginbridge "github.com/lsong98sh/chonkpilot-plugin-framework/bridge"
 	pluginmgr "github.com/lsong98sh/chonkpilot-plugin-framework/mgr"
+	protocol "github.com/lsong98sh/chonkpilot-plugin-framework/protocol"
 	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/dispatch"
 )
+
+// newPluginBridgeToken 生成本进程内的插件桥握手令牌（ws 后端；32 hex 字符）。
+// 仅内存 + 子进程环境变量传递，不落盘、不写日志。
+func newPluginBridgeToken() string {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		// 随机源失败不应静默降级为弱令牌：回落到进程启动时间 + pid 的高熵组合。
+		return fmt.Sprintf("%x-%x", time.Now().UnixNano(), os.Getpid())
+	}
+	return hex.EncodeToString(buf)
+}
 
 // Main 是单体装配宿主入口（webview2 宿主 + 内嵌 server/persist/filesys + 插件装配 + 桥接线）。
 //
@@ -329,6 +343,22 @@ func runMain(distFS fs.FS, opts gui.Options, activations <-chan singleinstance.C
 
 		// 插件桥接入口（BRIDGE-2）：桌面单体默认开启；gui 客户端不在此进程监听（由 server 提供）。
 		if opts.Form == gui.FormDesktop {
+			// 传输后端（S4，2026-11-27）：**只有 WebSocket**（loopback + 一次性 token）。
+			// token 写回环境 → 插件子进程随 `os.Environ()` 继承
+			// `CHONKPILOT_PLUGIN_WS_TOKEN`；监听端口用 :0 由系统分配，Start 成功后把**实际地址**
+			// 写回 `CHONK_PLUGIN_LISTEN`，插件管理器 spawn 时据此下发（`pluginAddr()`）。
+			// token：优先沿用注入值（e2e / 嵌入方需要同一份令牌 dial），否则本进程生成。
+			token := strings.TrimSpace(os.Getenv("CHONKPILOT_PLUGIN_WS_TOKEN"))
+			if token == "" {
+				token = newPluginBridgeToken()
+			}
+			_ = os.Setenv("CHONKPILOT_PLUGIN_WS_TOKEN", token)
+			// 监听地址：`CHONK_PLUGIN_LISTEN` 可覆盖（测试/多实例隔离），空 = loopback 系统分配端口。
+			bridgeAddr := strings.TrimSpace(os.Getenv("CHONK_PLUGIN_LISTEN"))
+			if bridgeAddr == "" {
+				bridgeAddr = "127.0.0.1:0"
+			}
+			bridgeTransport := protocol.Options{Backend: protocol.BackendWS, Token: token}
 			pb = pluginbridge.New(pluginbridge.Options{
 				Bus:     bus,
 				Version: "desktop",
@@ -344,16 +374,20 @@ func runMain(distFS fs.FS, opts gui.Options, activations <-chan singleinstance.C
 					}
 					return mqHub.Dispatch
 				}(),
-				// 监听地址覆盖（测试 / 多实例隔离）：tcp://127.0.0.1:PORT 或 UDS 路径；
-				// 缺省 = pluginbridge.DefaultAddr()（UDS；`CHONK_PLUGIN_UDS` 可覆盖路径）。
-				Addr: os.Getenv("CHONK_PLUGIN_LISTEN"),
-				// PRODSIM-1：插件桥只保留 **UDS 免认证前门**（HTTP 前门已删除）。
+				// 监听地址覆盖（测试 / 多实例隔离）：`ws://host:port/ws` 或裸 `host:port`；
+				// 缺省 = `127.0.0.1:0`（系统分配端口）。UDS 已删除（S4）。
+				Addr:      bridgeAddr,
+				Transport: bridgeTransport,
+				// WS + token 是唯一入口（D1）：不再存在"UDS 免认证前门"。
 				Logf: func(format string, args ...any) { slog.Info(fmt.Sprintf(format, args...)) },
 			})
 			if err := pb.Start(); err != nil {
 				slog.Warn("plugin bridge 启动失败（可选子系统，继续运行）", "err", err)
 				pb = nil
 			} else {
+				// :0 端口由系统分配 → 实际地址写回环境，供插件 spawn 时读取。
+				_ = os.Setenv("CHONK_PLUGIN_LISTEN", pb.Addr())
+				_ = os.Unsetenv("CHONK_PLUGIN_UDS")
 				srv.SetFilters(pb.Filters())
 				srv.SetPluginRegistry(pb.Registry())
 				slog.Info("plugin bridge started", "addr", pb.Addr())

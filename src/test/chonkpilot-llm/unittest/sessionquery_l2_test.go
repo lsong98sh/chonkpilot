@@ -69,7 +69,7 @@ func TestSessionSearchViaPluginBridge(t *testing.T) {
 	llm.SetPluginData(store)
 
 	pb := pluginbridge.New(pluginbridge.Options{
-		Bus: bus, Addr: filepath.Join(t.TempDir(), "plugin.sock"), Version: "test",
+		Bus: bus, Addr: "127.0.0.1:0", Version: "test",
 	})
 	if err := pb.Start(); err != nil {
 		t.Fatalf("pluginbridge start: %v", err)
@@ -79,7 +79,7 @@ func TestSessionSearchViaPluginBridge(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendUDS, Addr: pb.Addr()})
+	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendWS, Addr: pb.Addr()})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}

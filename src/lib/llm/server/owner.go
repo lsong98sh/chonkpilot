@@ -63,7 +63,7 @@ func (s *Server) claimSessionOwner(instanceID, session string) (string, bool) {
 // 「别的窗口正在跑」）。
 func (s *Server) ownerConflict(instanceID, session, turn string) (string, bool) {
 	if session == "" && turn != "" {
-		session = s.turnSession(turn)
+		session = s.sessionOfTurn(turn)
 	}
 	if session == "" {
 		return "", true

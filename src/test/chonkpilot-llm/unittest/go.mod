@@ -45,7 +45,6 @@ require (
 
 replace github.com/chonkpilot/chonkpilot-assembly => ../../../lib/assembly
 
-
 // TURNRUN-1 批次 2：契约类型仓 + 两个独立仓（本地克隆与主仓同级）——开发期本地 replace。
 
 // 开发期依赖策略（2026-10-29）：同机跨仓依赖一律本地 replace；正式发版时统一切回版本号并删除本节。
@@ -63,6 +62,8 @@ require github.com/lsong98sh/chonkpilot-framework/host v0.0.0
 
 replace github.com/lsong98sh/chonkpilot-agent => ../../../../../chonkpilot-agent
 
+replace github.com/lsong98sh/chonkpilot-agent/agent => ../../../../../chonkpilot-agent/agent/src
+
 replace github.com/lsong98sh/chonkpilot-agent/chat => ../../../../../chonkpilot-agent/chat/src
 
 replace github.com/lsong98sh/chonkpilot-agent/gateway => ../../../../../chonkpilot-agent/gateway/src
@@ -74,8 +75,9 @@ replace github.com/lsong98sh/chonkpilot-agent/session => ../../../../../chonkpil
 replace github.com/lsong98sh/chonkpilot-agent/types => ../../../../../chonkpilot-agent/types/src
 
 require (
-	github.com/lsong98sh/chonkpilot-agent v0.0.0 // indirect
-	github.com/lsong98sh/chonkpilot-agent/chat v0.0.0-00010101000000-000000000000 // indirect
+	github.com/gorilla/websocket v1.5.3 // indirect
+	github.com/lsong98sh/chonkpilot-agent/agent v0.0.0 // indirect
+	github.com/lsong98sh/chonkpilot-agent/chat v0.0.0 // indirect
 	github.com/lsong98sh/chonkpilot-agent/gateway v0.0.0-00010101000000-000000000000 // indirect
 	github.com/lsong98sh/chonkpilot-agent/router v0.0.0-00010101000000-000000000000 // indirect
 	github.com/lsong98sh/chonkpilot-agent/session v0.0.0-00010101000000-000000000000 // indirect

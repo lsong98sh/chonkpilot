@@ -9,7 +9,6 @@ package llmtest
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -25,7 +24,7 @@ const movedDomainCallSubject = "test-moved-domain-call"
 func startMovedDomainPlugin(t *testing.T, bus mq.Bus, s *llmserver.Server) {
 	t.Helper()
 	pb := pluginbridge.New(pluginbridge.Options{
-		Bus: bus, Addr: filepath.Join(t.TempDir(), "plugin.sock"), Version: "test",
+		Bus: bus, Addr: "127.0.0.1:0", Version: "test",
 	})
 	if err := pb.Start(); err != nil {
 		t.Fatalf("pluginbridge start: %v", err)
@@ -35,7 +34,7 @@ func startMovedDomainPlugin(t *testing.T, bus mq.Bus, s *llmserver.Server) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
-	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendUDS, Addr: pb.Addr()})
+	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendWS, Addr: pb.Addr()})
 	if err != nil {
 		t.Fatalf("plugin bridge dial: %v", err)
 	}

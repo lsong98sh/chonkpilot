@@ -122,9 +122,16 @@ func subRaw(bus mq.Bus, subject string, h func(subject string, payload []byte)) 
 	})
 }
 
-// pubFire fire-and-forget 发布（仅测试用；= v2 Emit 不 await，忽略派发结果）。
+// pubFire fire-and-forget 发布（仅测试用；Publish 同步派发，忽略返回）。
 func pubFire(bus mq.Bus, subject string, payload any) {
-	_ = bus.Emit(context.Background(), subject, payload)
+	var raw []byte
+	switch v := payload.(type) {
+	case []byte:
+		raw = v
+	default:
+		raw, _ = json.Marshal(v)
+	}
+	_ = bus.Publish(subject, raw)
 }
 
 // dataCall 发 data-* 请求并等结果（persist.reply 发布到同一 subject，订阅匹配 ok 载荷）。

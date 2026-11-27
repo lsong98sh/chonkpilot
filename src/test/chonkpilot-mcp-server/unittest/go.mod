@@ -23,7 +23,6 @@ require (
 
 replace github.com/chonkpilot/chonkpilot-mcp-server => ../../../lib/mcp-server
 
-
 // 开发期依赖策略（2026-10-29）：同机跨仓依赖一律本地 replace；正式发版时统一切回版本号并删除本节。
 replace github.com/lsong98sh/chonkpilot-plugin-framework => ../../../../../chonkpilot-framework/plugin/src
 
@@ -34,7 +33,10 @@ replace github.com/lsong98sh/chonkpilot-framework/host => ../../../../../chonkpi
 
 replace github.com/chonkpilot/chonkpilot-workspace => ../../../lib/workspace
 
-require github.com/lsong98sh/chonkpilot-framework/host v0.0.0 // indirect
+require (
+	github.com/gorilla/websocket v1.5.3 // indirect
+	github.com/lsong98sh/chonkpilot-framework/host v0.0.0 // indirect
+)
 
 replace github.com/lsong98sh/chonkpilot-agent => ../../../../../chonkpilot-agent
 

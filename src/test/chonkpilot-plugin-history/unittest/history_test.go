@@ -1,10 +1,11 @@
 // history 插件 L2 黑盒行为测试（外部包历史_test）：全部经「发送 mq 消息」驱动、「监听 mq 消息」
 // 与 git 仓库可观察副作用断言（见 docs/spec/50-testing/50-测试体系.md §1）。
 //
-// 覆盖（2026-09-27 批次③改造后语义）：
-//   - 启用且 workdir 有 .git → 注册 4 个工具（载荷带 pre_hook_subject）；前置钩子在脏时打点建链；
-//   - 门控：history.enabled 非 "true" → 不打点、不注册工具；
-//   - 非 git 仓库 → 不打点、不注册（工具摘除）；
+// 覆盖（2026-11-27 S5 迁 MCP 后语义）：
+//   - 工具面 = 4 个静态 MCP 工具（ToolSpecs）；server 级 pre_hook_subject 由 manifest 声明；
+//   - 前置钩子在脏时打点建链；
+//   - 门控：history.enabled 非 "true" → 不打点、工具调用返回明确错误；
+//   - 非 git 仓库 → 不打点、工具调用返回明确错误；
 //   - session-complete（主轮次）轮末补点；
 //   - **绝不在用户分支产生提交**（HEAD 不变）；
 //   - git 不可用 → Start 返回 nil（功能禁用，非启动失败）。
@@ -20,13 +21,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/chonkpilot/chonkpilot-plugin-history"
 	mq "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/bus"
 	plugin "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/hook"
-	"github.com/chonkpilot/chonkpilot-plugin-history"
 )
 
 func pubJSON(bus mq.Bus, subject string, v any) {
@@ -34,32 +34,9 @@ func pubJSON(bus mq.Bus, subject string, v any) {
 	bus.Publish(subject, b)
 }
 
-// regCapture 记录 gateway tools/register|unregister 消息（并应答，使插件注册成功）。
-type regCapture struct {
-	mu   sync.Mutex
-	regs []map[string]any
-	uns  int
-}
-
-func (r *regCapture) regsList() []map[string]any {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]map[string]any, len(r.regs))
-	copy(out, r.regs)
-	return out
-}
-
-func (r *regCapture) unregCount() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.uns
-}
-
-// stubPrjConfig 桩应答 `data-prj-config-load`（按 key 返回值）与 `-save`（吞下应答），
-// 并冒充 gateway 方法面 mcp-tools-register/unregister。
-func stubPrjConfig(t *testing.T, bus mq.Bus, vals map[string]string) *regCapture {
+// stubPrjConfig 桩应答 `data-prj-config-load`（按 key 返回值）与 `-save`（吞下应答）。
+func stubPrjConfig(t *testing.T, bus mq.Bus, vals map[string]string) {
 	t.Helper()
-	cap := &regCapture{}
 	if _, err := bus.On("data-prj-config-load", 0, func(_ context.Context, _ string, v *mq.Value) error {
 		var m map[string]any
 		if json.Unmarshal(v.Payload, &m) != nil || m["ok"] != nil {
@@ -90,30 +67,6 @@ func stubPrjConfig(t *testing.T, bus mq.Bus, vals map[string]string) *regCapture
 	}); err != nil {
 		t.Fatalf("桩应答订阅失败: %v", err)
 	}
-	if _, err := bus.On("mcp-tools-register", 0, func(_ context.Context, _ string, v *mq.Value) error {
-		var p map[string]any
-		_ = json.Unmarshal(v.Payload, &p)
-		if p["ok"] != nil {
-			return nil // 2026-11-19 起 v.Result 写回会以 {req_id,ok,result} 回派发 → 跳过应答信封
-		}
-		cap.mu.Lock()
-		cap.regs = append(cap.regs, p)
-		cap.mu.Unlock()
-		v.Result = map[string]any{"registered": true, "name": p["name"]}
-		return nil
-	}); err != nil {
-		t.Fatalf("桩注册订阅失败: %v", err)
-	}
-	if _, err := bus.On("mcp-tools-unregister", 0, func(_ context.Context, _ string, v *mq.Value) error {
-		cap.mu.Lock()
-		cap.uns++
-		cap.mu.Unlock()
-		v.Result = map[string]any{"unregistered": true}
-		return nil
-	}); err != nil {
-		t.Fatalf("桩注销订阅失败: %v", err)
-	}
-	return cap
 }
 
 func gitCmd(wd string, args ...string) (string, error) {
@@ -166,22 +119,23 @@ func waitFor(cond func() bool, timeout time.Duration) bool {
 	return cond()
 }
 
-// startHistory 建总线 + 插件 + 桩；返回（bus, 注册捕获）。
-func startHistory(t *testing.T, wd, enabled string) (mq.Bus, *regCapture) {
+// startHistory 建总线 + 插件 + 桩；返回（bus, 插件实例）。
+func startHistory(t *testing.T, wd, enabled string) (mq.Bus, *history.History) {
 	t.Helper()
 	bus, err := mq.New(mq.Options{Prefix: "chonk."})
 	if err != nil {
 		t.Fatalf("mq.New: %v", err)
 	}
 	t.Cleanup(func() { _ = bus.Close() })
-	cap := stubPrjConfig(t, bus, map[string]string{"history.enabled": enabled})
-	if err := history.New().Start(plugin.Deps{Bus: bus, Logf: t.Logf}); err != nil {
+	stubPrjConfig(t, bus, map[string]string{"history.enabled": enabled})
+	plug := history.New()
+	if err := plug.Start(plugin.Deps{Bus: bus, Logf: t.Logf}); err != nil {
 		t.Fatalf("history Start: %v", err)
 	}
 	pubJSON(bus, "instance-register", map[string]any{
 		"instance_id": "ins-l2", "client_type": "unittest", "work_dir": wd,
 	})
-	return bus, cap
+	return bus, plug
 }
 
 // preHook 发一次前置打点钩子（执行工具前）。
@@ -198,29 +152,30 @@ func dirty(bus mq.Bus, wd, name string) {
 	pubJSON(bus, "filesys.changed", map[string]any{"work_dir": wd, "path": name, "operation": "write"})
 }
 
-// TestHistoryDisabledNoCheckpointNoTools：history.enabled 缺失/非 "true" → 不打点、不注册工具。
+// TestHistoryDisabledNoCheckpointNoTools：history.enabled 缺失/非 "true" → 不打点、工具调用报错。
 func TestHistoryDisabledNoCheckpointNoTools(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git 不可用")
 	}
 	wd := initRepo(t)
-	bus, cap := startHistory(t, wd, "") // 键缺失 → 关闭
+	bus, plug := startHistory(t, wd, "") // 键缺失 → 关闭
 	if err := os.WriteFile(filepath.Join(wd, "a.txt"), []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	dirty(bus, wd, "a.txt")
 	preHook(bus, "s1", "", "file_write")
-	// 有界观察窗口内：不得建链、不得注册工具
+	// 有界观察窗口内：不得建链
 	if waitFor(func() bool { return refExists(wd, "s1") }, 300*time.Millisecond) {
 		t.Fatal("未启用不应打点")
 	}
-	if len(cap.regsList()) != 0 {
-		t.Fatalf("未启用不应注册工具，got %d", len(cap.regsList()))
+	// 工具面存在，但调用按门控返回明确错误
+	if text, isErr := plug.CallTool("ins-l2", "s1", "", "", "history_status", nil); !isErr || !strings.Contains(text, "未启用") {
+		t.Fatalf("未启用时工具调用应报错, got isErr=%v text=%q", isErr, text)
 	}
 }
 
 // TestHistoryPreHookCheckpointsAndNoUserCommit：启用 + git 仓库 → 前置钩子打点建链；
-// 工具注册载荷带 pre_hook_subject；**不在用户分支产生提交**。
+// **不在用户分支产生提交**。
 func TestHistoryPreHookCheckpointsAndNoUserCommit(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git 不可用")
@@ -233,19 +188,7 @@ func TestHistoryPreHookCheckpointsAndNoUserCommit(t *testing.T) {
 	_, _ = gitCmd(wd, "commit", "-q", "-m", "init")
 	head0 := headCommit(wd)
 
-	bus, cap := startHistory(t, wd, "true")
-	// 等异步回读落定 → 工具注册（4 个，声明 pre_hook_subject）
-	if !waitFor(func() bool { return len(cap.regsList()) == 4 }, 3*time.Second) {
-		t.Fatalf("应注册 4 个工具，got %d", len(cap.regsList()))
-	}
-	for _, p := range cap.regsList() {
-		if p["pre_hook_subject"] != "history-pre-tool-hook" {
-			t.Fatalf("注册载荷缺 pre_hook_subject: %+v", p)
-		}
-		if p["handler_subject"] != "history-tool-call" {
-			t.Fatalf("注册载荷 handler_subject 不符: %+v", p)
-		}
-	}
+	bus, _ := startHistory(t, wd, "true")
 	// 脏 → 前置钩子打点
 	if err := os.WriteFile(filepath.Join(wd, "a.txt"), []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
@@ -278,10 +221,7 @@ func TestHistorySessionCompleteBackfill(t *testing.T) {
 		t.Skip("git 不可用")
 	}
 	wd := initRepo(t)
-	bus, cap := startHistory(t, wd, "true")
-	if !waitFor(func() bool { return len(cap.regsList()) == 4 }, 3*time.Second) {
-		t.Fatal("工具应注册")
-	}
+	bus, _ := startHistory(t, wd, "true")
 	// 前置钩子建首个点（登记会话归属）
 	if err := os.WriteFile(filepath.Join(wd, "a.txt"), []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
@@ -302,23 +242,23 @@ func TestHistorySessionCompleteBackfill(t *testing.T) {
 	}
 }
 
-// TestHistorySkipsNonGitRepo：非 git 仓库 → 不打点、不注册工具（工具摘除）。
+// TestHistorySkipsNonGitRepo：非 git 仓库 → 不打点、工具调用返回明确错误。
 func TestHistorySkipsNonGitRepo(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git 不可用")
 	}
 	wd := t.TempDir() // 非 git 仓库
-	bus, cap := startHistory(t, wd, "true")
+	bus, plug := startHistory(t, wd, "true")
 	if err := os.WriteFile(filepath.Join(wd, "a.txt"), []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	dirty(bus, wd, "a.txt")
 	preHook(bus, "s1", "", "file_write")
-	if waitFor(func() bool { return len(cap.regsList()) > 0 }, 300*time.Millisecond) {
-		t.Fatal("非 git 仓库不应注册工具")
-	}
 	if refExists(wd, "s1") {
 		t.Fatal("非 git 仓库不应打点")
+	}
+	if text, isErr := plug.CallTool("ins-l2", "s1", "", "", "history_status", nil); !isErr || !strings.Contains(text, "不是 git 仓库") {
+		t.Fatalf("非 git 仓库工具调用应报错, got isErr=%v text=%q", isErr, text)
 	}
 }
 
@@ -335,33 +275,27 @@ func TestHistoryDisabledWithoutGit(t *testing.T) {
 	}
 }
 
-// TestHistoryToolFaceSnapshot：`history_*` 工具面**逐字快照**（名称 / 描述 / schema 文本 /
-// owner / category / hot / handler_subject / pre_hook_subject）。
+// TestHistoryToolFaceSnapshot：`history_*` 工具面**逐字快照**（名称 / 描述 / schema）。
 //
-// 变更背景（2026-10-24）：history 从「宿主编译期内嵌 Hook」改为**独立 exe 插件**（外挂），
-// 工具面必须与改造前**逐字一致**（工具名 / schema 不得随部署形态变化）。快照值 = 内嵌实现
-// （2026-09-27 批次③）的注册载荷；若确需变更工具面，须同步更新本快照并在变更说明中声明。
+// 变更背景（2026-10-24）：history 从「宿主编译期内嵌 Hook」改为**独立 exe 插件**（外挂）；
+// 2026-11-27（S5）：又改为 MCP server 注册（manifest `mcp.pre_hook_subject` 承载打点钩子）。
+// 工具名 / 描述 / schema 必须与改造前**逐字一致**（工具面对 LLM 可见）；若确需变更，
+// 须同步更新本快照并在变更说明中声明。
 func TestHistoryToolFaceSnapshot(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git 不可用")
+	specs := history.ToolSpecs()
+	if len(specs) != 4 {
+		t.Fatalf("工具面应为 4 个，got %d", len(specs))
 	}
-	wd := initRepo(t)
-	_, cap := startHistory(t, wd, "true")
-	if !waitFor(func() bool { return len(cap.regsList()) == 4 }, 3*time.Second) {
-		t.Fatalf("应注册 4 个工具，got %d", len(cap.regsList()))
-	}
-	lines := make([]string, 0, 4)
-	for _, p := range cap.regsList() {
-		lines = append(lines, fmt.Sprintf("%v|%v|%v|%v|%v|%v|%v|%v",
-			p["name"], p["description"], p["schema"], p["owner"],
-			p["category"], p["hot"], p["handler_subject"], p["pre_hook_subject"]))
+	var lines []string
+	for _, sp := range specs {
+		schema, _ := json.Marshal(sp.Schema())
+		lines = append(lines, fmt.Sprintf("%s|%s|%s", sp.Name, sp.Description, schema))
 	}
 	sort.Strings(lines)
-	joined := strings.Join(lines, "\n")
-	sum := sha256.Sum256([]byte(joined))
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
 	got := fmt.Sprintf("%x", sum)
-	const want = "c47be87d17db4eb08d08e8eeaded941bce970ccc6f41cd06d25116407b95e6f7"
+	const want = "d6ab2efdd30f8791ed3e543cea8d2239ecffebfec6720276192448c81215d927"
 	if got != want {
-		t.Fatalf("工具面已变化（必须逐字一致）：\n%s\n含入参字段集合的摘要 got=%s want=%s", joined, got, want)
+		t.Fatalf("工具面已变化（必须逐字一致）：\n%s\n含 schema 的摘要 got=%s want=%s", strings.Join(lines, "\n"), got, want)
 	}
 }

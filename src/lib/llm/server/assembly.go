@@ -34,7 +34,7 @@ type (
 	TokenUsage = session.TokenUsage
 )
 
-// buildAssembly 组装本轮上下文（引擎 ContextProvider 的唯一取数实现 + 四步压缩策略）。
+// buildAssembly 组装本轮上下文（ContextProvider 的唯一取数实现 + 四步压缩策略）。
 //
 // 每次调用按当前 `tc.hist` + 本轮已落库消息重新组装；返回 error 时调用方必须走错误终态。
 // 恢复 / 重试轮（forceFull）保持全量拼接，不参与压缩（恢复轮没有可压缩的历史上下文）。

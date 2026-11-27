@@ -20,8 +20,9 @@ type InboxItem struct {
 	Status         string `json:"status"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
 	CreatedAt      string `json:"created_at,omitempty"`
-	// Source 来源标识（NEXTRUN-1 §3.4）：`"llm"` = 模型经 `next_run` 登记；
-	// 缺省（空）= 用户输入。**仅非空才写键** —— 用户行形状与既有逐字节一致。
+	// Source 来源标识（NEXTRUN-1 §3.4 / SESSION-REVIEW-1）：`"llm"` = 模型经 `next_run`
+	// 登记；`"session_send"` = session_send(queue=true) 的外部续推；缺省（空）= 用户输入。
+	// **仅非空才写键** —— 用户行形状与既有逐字节一致。
 	Source string `json:"source,omitempty"`
 }
 
@@ -39,7 +40,7 @@ type InboxAppendRequest struct {
 	Effort         any    `json:"effort,omitempty"`
 	ScenarioID     string `json:"scenario_id,omitempty"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
-	// Source 来源标识（可选；`"llm"` = 模型 `next_run` 登记；空 = 用户输入）。
+	// Source 来源标识（可选；`"llm"` = 模型 `next_run` 登记；`"session_send"` = 外部续推排队；空 = 用户输入）。
 	Source string `json:"source,omitempty"`
 	Scope  Scope  `json:"scope,omitempty"`
 }

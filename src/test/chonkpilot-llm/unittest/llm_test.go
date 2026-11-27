@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -87,18 +89,36 @@ func registerInstance(t *testing.T, bus mq.Bus, instanceID string) {
 // startLLM 建 server（文本 LLM；DisableMCP 由调用方决定）。
 func startLLM(t *testing.T, bus mq.Bus, llmBase string, disableMCP bool) *llmserver.Server {
 	t.Helper()
+	// 不用 t.TempDir()：它的清理注册早于 s.Stop（LIFO → Stop 之前就删目录），而轮末
+	// 异步续轮 goroutine（finish → consumeNextTurn → 打开 prjusr/dialog 库）可能晚于
+	// Stop 返回，Windows 上会命中「文件被占用」的 TempDir 清理失败。这里自建根目录，
+	// 在同一个收尾回调里按 Stop → data.Reset → 有界重试删除 的顺序处理。
+	root, err := os.MkdirTemp("", "chonkpilot-llm-test-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
 	s := llmserver.New(bus, llmserver.Options{
 		LLMBase: llmBase, LLMModel: "mock",
 		DisableMCP:    disableMCP,
-		MCPServerRoot: t.TempDir(),
-		UsrPath:       t.TempDir() + "/usr.db",
+		MCPServerRoot: filepath.Join(root, "mcp"),
+		UsrPath:       filepath.Join(root, "usr.db"),
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	if err := s.Start(ctx); err != nil {
 		t.Fatalf("server start: %v", err)
 	}
-	t.Cleanup(s.Stop)
+	t.Cleanup(func() {
+		s.Stop()
+		data.Reset()
+		for i := 0; i < 40; i++ {
+			if err := os.RemoveAll(root); err == nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Logf("临时根目录仍被占用（留待系统清理）: %s", root)
+	})
 	return s
 }
 

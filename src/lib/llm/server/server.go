@@ -98,7 +98,7 @@ func (s *Server) exitInstance(instanceID string) {
 	s.mu.Lock()
 	// 只清该 instance 名下的运行态（2026-09-19 缺口 5：按 instance 分桶 → 不误伤其他 instance）。
 	// 锁内仅做 map 摘除与收集（无 IO），Close（含 session 锁释放 = 文件解锁 IO）留到锁外执行。
-	var closing []turnSession
+	var closing []*turnCtx
 	for key, sess := range s.turns {
 		if sess.InstanceID() != instanceID {
 			continue
@@ -255,7 +255,8 @@ func externalToolsEnabled() bool {
 	return os.Getenv("CHONKPILOT_EXTERNAL_TOOLS") == "1"
 }
 
-func (s *Server) turnSession(turnID string) string {
+// sessionOfTurn 按 turn 反查其所属 session（运行轮不存在 → 空）。
+func (s *Server) sessionOfTurn(turnID string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if tc := s.lookupTurnLocked("", turnID); tc != nil {
@@ -293,16 +294,38 @@ func (s *Server) visibleTools(instance string, workDirs ...string) []ToolDef {
 }
 
 // toolsForLLM 组装发给 LLM 的**缺省**工具列表（21-llm-server · 25 §4.1）：
-// = visibleTools 筛 `hot==true`（hot 工具 ∪ gateway in-memory meta 工具；实例级 capability
-// dir 节点工具不污染其他 instance 的 LLM 工具面）。白名单非空时改走 `llmTools` 的白名单分支。
+// = visibleTools 筛 hot；实例级 capability dir 节点工具不污染其他 instance 的 LLM 工具面。
+// 白名单非空时改走 `llmTools` 的白名单分支。
+//
+// hot 判定顺序（2026-11-27，S0）：usr `tool_hot` 覆盖（按暴露名）> `_meta.hot`
+//（manifest / 契约声明）。注册 ≠ hot：未声明 hot 的工具仍在 tools/list 与渐进式检索
+//（mcp_find / mcp_match / mcp_load）中可见，只是不进入缺省下发面。
 func (s *Server) toolsForLLM(instance string, workDirs ...string) []ToolDef {
 	visible := s.visibleTools(instance, workDirs...)
+	over := s.toolHotOverrides()
 	out := make([]ToolDef, 0, len(visible))
 	for _, t := range visible {
-		if !t.Hot {
+		if !toolIsHot(t, over) {
 			continue
 		}
 		out = append(out, t)
 	}
 	return out
+}
+
+// toolIsHot 判定单个工具是否进入缺省下发面：usr `tool_hot` 覆盖 > `_meta.hot`。
+// over 为 nil/无该键 → 回落工具自身的 hot 标记。
+func toolIsHot(t ToolDef, over map[string]bool) bool {
+	if v, ok := over[t.Name]; ok {
+		return v
+	}
+	return t.Hot
+}
+
+// toolHotOverrides 返回 usr `tool_hot` 的当前快照（nil = 未配置）。快照不可变 → 读侧无锁。
+func (s *Server) toolHotOverrides() map[string]bool {
+	if p := s.toolHot.Load(); p != nil {
+		return *p
+	}
+	return nil
 }

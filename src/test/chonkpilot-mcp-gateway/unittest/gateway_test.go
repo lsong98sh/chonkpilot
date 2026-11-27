@@ -17,12 +17,14 @@ package mcpgatewaytest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/lsong98sh/chonkpilot-framework/host/core/buscall"
 	"github.com/lsong98sh/chonkpilot-framework/host/core/mq"
 	"github.com/lsong98sh/chonkpilot-framework/host/core/msgkeys"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -112,6 +114,20 @@ func startTestGW(t *testing.T, specs []mockSpec) (mq.Bus, *mcpgw.Gateway) {
 // subj 协议相对主题（对齐公开方法面：method → mcp-<组>-<动作>）。
 func subj(method string) string { return "mcp-" + strings.ReplaceAll(method, "/", "-") }
 
+// busCall 经方法面发请求并按 req_id 回执等结果（总线 promise 退场，2026-11-19：
+// mcp-* handler 以 {req_id, ok, result|error} 信封应答，客户端统一 buscall）。
+// 超时 30s > 各用例 ctx（15s）：与旧 Wait「等至 ctx 取消」语义等价，不引入更短的隐式上限。
+func busCall(ctx context.Context, bus mq.Bus, subject string, payload map[string]any) (any, error) {
+	return busCallWithTimeout(ctx, bus, subject, payload, 30*time.Second)
+}
+
+// busCallWithTimeout 同 busCall，按次覆盖等待时间（用于断言「无消费者 = 无应答」）。
+func busCallWithTimeout(ctx context.Context, bus mq.Bus, subject string, payload map[string]any, timeout time.Duration) (any, error) {
+	c := buscall.New(bus)
+	defer c.Close()
+	return c.CallWithTimeout(ctx, timeout, subject, payload)
+}
+
 // callMethod 经总线调用方法面并返回结果 map。
 func callMethod(t *testing.T, bus mq.Bus, method string, payload map[string]any) map[string]any {
 	t.Helper()
@@ -122,11 +138,11 @@ func callMethod(t *testing.T, bus mq.Bus, method string, payload map[string]any)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	v := bus.Emit(ctx, subj(method), payload).Wait()
-	if err := v.Err(); err != nil {
+	res, err := busCall(ctx, bus, subj(method), payload)
+	if err != nil {
 		t.Fatalf("%s: %v", method, err)
 	}
-	m, _ := v.Result.(map[string]any)
+	m, _ := res.(map[string]any)
 	return m
 }
 
@@ -272,12 +288,12 @@ func TestBackgroundManual(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		v := bus.Emit(ctx, subj("tools/call"), map[string]any{
+		res, callErr := busCall(ctx, bus, subj("tools/call"), map[string]any{
 			"name": "tool_bg", "instance_id": "ins-test", "tool_call_id": "call-bg-1",
 			"arguments": map[string]any{"async": "manual"},
-		}).Wait()
-		res, _ := v.Result.(map[string]any)
-		outCh <- callOutcome{res: res, err: v.Err()}
+		})
+		m, _ := res.(map[string]any)
+		outCh <- callOutcome{res: m, err: callErr}
 	}()
 
 	select {
@@ -415,9 +431,9 @@ func callAsync(t *testing.T, bus mq.Bus, payload map[string]any) chan map[string
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		v := bus.Emit(ctx, subj("tools/call"), payload).Wait()
-		res, _ := v.Result.(map[string]any)
-		outCh <- res
+		res, _ := busCall(ctx, bus, subj("tools/call"), payload)
+		m, _ := res.(map[string]any)
+		outCh <- m
 	}()
 	return outCh
 }
@@ -717,18 +733,20 @@ func TestTaskError(t *testing.T) {
 }
 
 // TestExecControlRemovedFaces：已移除的方法面（tasks/status|result|list|cancel、
-// tools/background）**无消费者** → 经总线调用恒无回执数据（空 Result），且不影响主路径。
+// tools/background）**无消费者** → 请求无应答（buscall 超时；等价旧总线「静默无回执」），
+// 且不影响主路径。
 func TestExecControlRemovedFaces(t *testing.T) {
 	bus, _ := startTestGW(t, []mockSpec{{name: "tool_x", desc: "x"}})
 	for _, m := range []string{"tasks/status", "tasks/result", "tasks/list", "tasks/cancel", "tools/background"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		v := bus.Emit(ctx, subj(m), map[string]any{"task_id": "tk-0001"}).Wait()
+		res, err := busCallWithTimeout(ctx, bus, subj(m), map[string]any{"task_id": "tk-0001"}, 300*time.Millisecond)
 		cancel()
-		if v.Err() != nil {
-			t.Fatalf("%s 应无消费者（静默无回执），got err=%v", m, v.Err())
+		var te *buscall.TimeoutError
+		if !errors.As(err, &te) {
+			t.Fatalf("%s 应无消费者（无应答超时），got res=%v err=%v", m, res, err)
 		}
-		if v.Result != nil {
-			t.Fatalf("%s 已移除，不应有回执: %v", m, v.Result)
+		if res != nil {
+			t.Fatalf("%s 已移除，不应有回执: %v", m, res)
 		}
 	}
 }

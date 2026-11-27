@@ -347,8 +347,8 @@ func (s *Server) onLLMSend(ctx context.Context, _ string, v *mq.Value) error {
 	}
 	s.mu.Lock()
 	// 按 instance 归属取轮次（缺口 5）：载荷带 instance_id → 只在本 instance 桶内命中；
-	// 未带（旧调用方）→ 全桶回退（旧语义）。A4-P3a-0：定位走 turnSession 接口句柄。
-	sess := s.lookupTurnSessionLocked(req.InstanceID, req.Turn)
+	// 未带（旧调用方）→ 全桶回退（旧语义）。
+	sess := s.lookupTurnLocked(req.InstanceID, req.Turn)
 	if sess == nil && req.Turn == "" && req.Session != "" {
 		sess = s.turnBySessionSessionLocked(req.InstanceID, req.Session)
 	}
@@ -368,13 +368,6 @@ func (s *Server) onLLMSend(ctx context.Context, _ string, v *mq.Value) error {
 		v.Result = map[string]any{"accepted": false, "error": "turn not found"}
 		return nil
 	}
-	in, ok := sess.(turnInput)
-	if !ok {
-		// 防御分支（现行代码路径不可达：登记的实现均为 *turnCtx）：不投递输入，回执口径同上。
-		logf("[chonkpilot-server] llm-send: turn %s 不接受输入（%T），按未命中处理\n", sess.TurnID(), sess)
-		v.Result = map[string]any{"accepted": false, "error": "turn not found"}
-		return nil
-	}
 	// 受理成功（轮次就在本实例上）→ 无主时本实例成为 owner（同一 instance 重入幂等；
 	// SCOPE-1：「用户选择即激活」）。
 	s.claimSessionOwner(req.InstanceID, sess.SessionID())
@@ -388,14 +381,14 @@ func (s *Server) onLLMSend(ctx context.Context, _ string, v *mq.Value) error {
 		// 用户发送即重置 next_run 连续计数（NEXTRUN-1 §3.3.3）。
 		s.resetNextRunCount(sess.InstanceID(), sess.SessionID())
 		if cont {
-			in.FeedContinue(req.Content)
+			sess.FeedContinue(req.Content)
 		} else {
-			in.FeedText(req.Content)
+			sess.FeedText(req.Content)
 		}
 	case SendTypeTextNotify:
-		in.FeedNotify(req.Content)
+		sess.FeedNotify(req.Content)
 	case SendTypeToolResult:
-		in.FeedToolResult(req.ToolCallID, req.Content)
+		sess.FeedToolResult(req.ToolCallID, req.Content)
 	}
 	return nil
 }
@@ -411,7 +404,7 @@ func (s *Server) isStopped() bool {
 }
 
 // onLLMCancel 用户取消：以 llm-start 分配的 session+turn 为依据定位轮次。
-// S6：取消发 llm-complete{status:interrupted} 终态（引擎侧 ctx 取消静默，不再发 llm-error）。
+// S6：取消发 llm-complete{status:interrupted} 终态（运行侧 ctx 取消静默，不再发 llm-error）。
 // turn 缺省（旧 RPC CancelChat 不带 turn）→ 按 session 回退运行中轮次。
 //
 // 2026-11-16（第 1 条：turn 取消快速终态）：清理编排拆成**快路径 + 后台清理**——
@@ -468,7 +461,7 @@ func (s *Server) onLLMCancel(_ context.Context, _ string, v *mq.Value) error {
 	for _, w := range removedAsks {
 		s.notifyAskCenterRemove(w, "turn_closed")
 		if w != nil && w.toolID != "" {
-			tc.persistToolResult(w.toolID, engineInterruptedToolText, persist.ToolStatusInterrupted, nil)
+			tc.persistToolResult(w.toolID, interruptedToolText, persist.ToolStatusInterrupted, nil)
 		}
 	}
 
@@ -577,14 +570,12 @@ func (s *Server) onSessionRunningList(_ context.Context, _ string, v *mq.Value) 
 				"instance_id": sess.InstanceID(),
 			}
 			e := entry{item: item, hasAsk: s.hasPendingAskLocked(sess.InstanceID(), sess.SessionID(), turn)}
-			if tc, ok := sess.(*turnCtx); ok {
-				e.tc = tc
-				if tc.req.WorkDir != "" {
-					item["work_dir"] = tc.req.WorkDir
-				}
-				if tc.req.DataDir != "" {
-					item["data_dir"] = tc.req.DataDir
-				}
+			e.tc = sess
+			if sess.req.WorkDir != "" {
+				item["work_dir"] = sess.req.WorkDir
+			}
+			if sess.req.DataDir != "" {
+				item["data_dir"] = sess.req.DataDir
 			}
 			entries = append(entries, e)
 			continue
@@ -626,4 +617,17 @@ func (s *Server) hasPendingAskLocked(instanceID, sessionID, turnID string) bool 
 		}
 	}
 	return false
+}
+
+// pendingAskCountForSession 返回该会话全部未答 ask 数（不区分轮次；巡检用）。
+func (s *Server) pendingAskCountForSession(instanceID, sessionID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, w := range s.asks {
+		if w.instanceID == instanceID && w.sessionID == sessionID {
+			n++
+		}
+	}
+	return n
 }

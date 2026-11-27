@@ -2,39 +2,49 @@ package server
 
 import (
 	"context"
+	"strings"
 	"time"
+
+	pluginbridge "github.com/lsong98sh/chonkpilot-plugin-framework/bridge"
 )
 
 // RegisterPluginServer 把一个进程外插件自带的 Streamable HTTP MCP server 登记到 gateway。
 //
 // 与 RegisterCoreServer 的区别：name / namespace / hot_tools / origin 全部由插件 manifest
 // 决定；插件进程由 PluginManager 独占管理，因此 spec 里**不带 runtime**（禁止 gateway 再 spawn）。
-func (s *Server) RegisterPluginServer(ctx context.Context, name, url, token, namespace string, hotTools []string, category, origin string, timeoutSec int) error {
+func (s *Server) RegisterPluginServer(ctx context.Context, reg pluginbridge.MCPRegistration) error {
 	if s == nil || s.gw == nil {
 		return nil
 	}
+	if reg.Name == "" {
+		return nil
+	}
 	mcp := map[string]any{
-		"url":       url,
+		"url":       reg.URL,
 		"transport": "http",
-		"headers":   map[string]string{"Authorization": "Bearer " + token},
+		"headers":   map[string]string{"Authorization": "Bearer " + reg.Token},
 	}
-	if namespace != "" {
-		mcp["namespace"] = namespace
+	if reg.Namespace != "" {
+		mcp["namespace"] = reg.Namespace
 	}
-	if len(hotTools) > 0 {
-		mcp["hot_tools"] = hotTools
+	if len(reg.HotTools) > 0 {
+		mcp["hot_tools"] = reg.HotTools
 	}
-	if category != "" {
-		mcp["category"] = category
+	if reg.Category != "" {
+		mcp["category"] = reg.Category
 	}
-	if origin != "" {
-		mcp["origin"] = origin
+	if reg.Origin != "" {
+		mcp["origin"] = reg.Origin
 	}
-	if timeoutSec > 0 {
-		mcp["timeout"] = timeoutSec
+	if reg.TimeoutSec > 0 {
+		mcp["timeout"] = reg.TimeoutSec
+	}
+	// server 级前置钩子（S5）：gateway 在执行任意工具前同步调用该主题，失败即拒绝。
+	if subj := strings.TrimSpace(reg.PreHookSubject); subj != "" {
+		mcp["pre_hook_subject"] = subj
 	}
 	_, err := s.emitGateway(ctx, "servers/register", map[string]any{
-		"name":       name,
+		"name":       reg.Name,
 		"mcp_server": mcp,
 	})
 	return err

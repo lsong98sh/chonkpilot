@@ -46,9 +46,9 @@ func nonBlockLLM(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// TestEngineTurnSyncToolDoesNotBlockCoordinator：同步工具执行中，插话仍能被引擎消费；
+// TestTurnSyncToolDoesNotBlockCoordinator：同步工具执行中，插话仍能被运行轮消费；
 // 释放工具后主帧正常续轮收尾（同一 turn id）。
-func TestEngineTurnSyncToolDoesNotBlockCoordinator(t *testing.T) {
+func TestTurnSyncToolDoesNotBlockCoordinator(t *testing.T) {
 	llm := nonBlockLLM(t)
 	s := newTestServer(t, llm)
 	release := make(chan struct{})
@@ -56,14 +56,14 @@ func TestEngineTurnSyncToolDoesNotBlockCoordinator(t *testing.T) {
 	t.Cleanup(func() { setFakeGatewayBlock(nil) })
 
 	drive := func(session, turn string, log *eventLog) {
-		engineTextTurn(s, session, turn, "block tool please")
+		sendTextTurn(s, session, turn, "block tool please")
 		waitInsertable(t, s, session) // 工具已派发（inflight 登记）→ 可插入
 		res := inboxAddInsertMQ(t, s, session, "【NB】插话A")
 		if str(res["type"]) != "insert" {
 			t.Fatalf("同步工具执行期应分类为 insert：%+v", res)
 		}
 		// 关键断言：工具仍在阻塞（release 未关）时，插入帧已经跑完并广播回答。
-		engineWaitEvent(t, log, "插入帧回答（同步工具阻塞期间）", func(ev map[string]any) bool {
+		waitEvent(t, log, "插入帧回答（同步工具阻塞期间）", func(ev map[string]any) bool {
 			if str(ev["type"]) != NotifyTypeText {
 				return false
 			}

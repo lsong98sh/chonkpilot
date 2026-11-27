@@ -9,6 +9,7 @@ require (
 
 require (
 	github.com/google/jsonschema-go v0.4.3 // indirect
+	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/lsong98sh/chonkpilot-agent/types v0.0.0 // indirect
 	github.com/lsong98sh/chonkpilot-plugin-framework v0.1.3 // indirect
 	github.com/lsong98sh/chonkpilot-util v0.0.0 // indirect

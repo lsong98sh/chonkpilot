@@ -124,8 +124,8 @@ type turnCtx struct {
 	in   *turnInbox // 输入队列（可观测 FIFO；见 turninbox.go）
 	hist []ChatMsg  // 会话历史（llm-start 组装：摘要 + 未压缩 turn，见 BuildHistory）
 	// kick 是「以**库内既有上下文**触发一次 LLM 循环」的内部触发（缓冲 1；子聊天首轮专用，
-	// SUBCHAT-2 阶段 B-2）：交接内容已由 subchat_open handler 同步落库 → 本触发只让 `engineFirstInput`
-	// 起引擎（无新输入、不重复落库 → 引擎从库带回交接消息）。loop 唯一消费点。
+	// SUBCHAT-2 阶段 B-2）：交接内容已由 subchat_open handler 同步落库 → 本触发只让
+	// agentWaitFirstInput 以 kick 起轮（无新输入、不重复落库）。loop 唯一消费点。
 	kick chan struct{}
 
 	mu sync.Mutex // 保护 frames / toolMsgKeys
@@ -133,26 +133,29 @@ type turnCtx struct {
 	// pending = 转异步挂起的登记（task_id → 发起信息），与主帧共同构成续轮闸门（见 Frames.Open）——
 	// 同一批 tool_calls 混有 ask/子作业 + 异步工具时，只有全部结果到齐才续轮（否则未决 tool_call
 	// 只有 running 占位行，assistant.tool_calls 与 tool 结果配对破坏）。结果经 `tc.in` 回喂时由
-	// `engineRouteInput` 摘除登记。
+	// `agentRouteInput` 摘除登记。
 	frames       sessionrunner.Frames[pendingTool]
 	toolMsgKeys  map[string]string       // tool_call_id → role=tool 行主键（发起即落 running；终态回填同一行）
 	toolCallMeta map[string]toolCallMeta // tool_call_id → 发起信息（B-05：终态回填免一次全量 LoadMessages）
-	asyncDone    chan asyncDoneMsg       // gateway 回执 task-report → 引擎输入
+	asyncDone    chan asyncDoneMsg       // gateway 回执 task-report → 运行轮输入
 	// retryAttempt = 本 turn **当前 LLM 调用**已执行的重试次数（RETRY-1，2026-10-17）：
 	// 每次失败重发前自增并随中间态 `session-retry`（前端 llm-retry）广播；终态
 	// `session-complete{status:error}` 携带该值（0 = 未重试）。仅在 loop goroutine 读写。
 	retryAttempt int
-	// engineInbox 是引擎的唯一输入口（A4-P4b：引擎整轮为唯一执行路径）：生产投递点
-	// （in / inboxCh / asyncDone）统一转 engineInbox，由引擎在轮内消费。
-	engineInbox *chatInbox
-	// isRecovery = 本 turn 由 recoverTurnCtx 重建（进程重启 / 死 turn 恢复）→ 引擎在 RunTurn
-	// 前补齐「assistant.tool_calls 缺 tool 行」的断链（engineSynthesizeDanglingToolResults）。
+	// runtimeTurn = 本轮执行器（agentTurn → Chat）：异步工具/ask 回执经它投给
+	// Chat.SubmitToolResult。受 tc.mu 保护（worker 也可能读）。
+	runtimeTurn *agentTurn
+	// agentStepErr = 本 turn 最近一次 Step 的原始错误（新运行时终态分类用；
+	// Chat 事件只带字符串 error，宿主需保留 *LLMError 的 retryable/code）。受 tc.mu 保护。
+	agentStepErr error
+	// isRecovery = 本 turn 由 recoverTurnCtx 重建（进程重启 / 死 turn 恢复）→ 运行轮在 runAgentLoop
+	// 前补齐「assistant.tool_calls 缺 tool 行」的断链（synthesizeDanglingToolResults）。
 	isRecovery bool
 	// isNotifyTurn = 本 turn 是后台任务完成通知触发的**内部通知轮**（§5.3）：其内派生的任务
 	// 完成只落库/广播，不再级联触发新通知轮（防循环）。构造后只读（不加锁）。
 	isNotifyTurn bool
-	// autoContinueOff = 引擎接管时的**子轮次判定**（父链非空 / 子会话 / 干活子会话）：不做自动
-	// 续写（子轮次恒不续写；见 engineRuntimeConfig）。
+	// autoContinueOff = 本轮的**子轮次判定**（父链非空 / 子会话 / 干活子会话）：不做自动
+	// 续写（子轮次恒不续写；见 autoContinueParams）。
 	autoContinueOff bool
 	result          string // 终态输出文本（子轮次递归时父侧读取；finish 写入）
 	turnErr         error  // 终态错误（子轮次递归时父侧读取；finish error 写入）
@@ -172,9 +175,9 @@ type turnCtx struct {
 	// llm-complete）。与关闭的 once 相互独立。
 
 	// ── INBOX 帧栈（中途插话，见 docs/agent-chat/中途插话设计方案.md §2/§3）──
-	// 帧栈由 `frames`（session/runner）持有：空 = 当前帧是主帧。引擎的插入帧由引擎自持（Depth），
+	// 帧栈由 `frames`（session/runner）持有：空 = 当前帧是主帧。插入帧由 Chat 自持（Depth），
 	// 此处仅保留待异步回执的 pending/inflight 归属（ask / 转异步结果按帧摘除）。
-	inboxCh chan facade.InboxItem // insert 消费入口（engineRouteInsert 转 engineInbox）
+	inboxCh chan facade.InboxItem // insert 消费入口（agentRouteInsert → Chat.Insert）
 
 	llmTemperature     *float64 // 来自 provider 配置的 LLM temperature（存在即生效，含 0；启动时加载一次）
 	llmMaxOutputToken  *int     // 来自 provider 配置的 LLM maxOutputToken（最大输出 token；存在即生效，含 0；口径 Z1）
@@ -221,7 +224,7 @@ type turnCtx struct {
 	// NEXTRUN-1：连续自动接续上限（usr `nextRunMax`，默认 30；0 = 关闭 → 工具不下发 + 兜底拒绝）。
 	nextRunMax int
 	// nextRunItemID 是本 turn 已登记的 LLM 排队项 inbox id（only 本轮有效；last-wins 覆盖目标）。
-	// 仅引擎工具执行 goroutine 读写，nextRunMu 保护（防御并发工具派发）。
+	// 仅工具执行 goroutine 读写，nextRunMu 保护（防御并发工具派发）。
 	nextRunItemID string
 	nextRunMu     sync.Mutex
 	// maxToolIterations 单轮工具循环上限（来自 provider 定义；缺省 20）。
@@ -372,8 +375,8 @@ func newTurnCtx(parent context.Context, s *Server, req StartReq) *turnCtx {
 	// 组装历史：经总线 persist 一次取上下文（优先快照：快照 + snapshot_turn 之后 turns；
 	// 无快照自动回退全量历史 summary 注入），见 sessionStore.BuildContextTokens。
 	// 同轮次继续（req.Continue）：本 turn 已被快照覆盖（finish 写 snapshot_turn=本 turn），
-	// 若仍走快照分支会与下方引擎上下文的 LoadMessages(本 turn) 重复——改用全量历史分支并
-	// 排除本 turn，本 turn 既有消息由引擎从库带回，保证该 turn 恒为末段（全量拼接）。
+	// 若仍走快照分支会与下方上下文组装的 LoadMessages(本 turn) 重复——改用全量历史分支并
+	// 排除本 turn，本 turn 既有消息由上下文组装从库带回，保证该 turn 恒为末段（全量拼接）。
 	hist, turnTokens := s.newSessionStore(req.InstanceID, req.scope()).BuildContextTokens(req.Session, req.Turn, !req.Continue)
 	// LLM-P4「单轮配置读收敛」：本轮**只读两次配置**——usr 对象 1 次（provider / 超时 / 续写 /
 	// defaultLLM）+ prj 平铺表 1 次（压缩触发阈值 + 占位符路径键），其余全部从本快照派生。
@@ -507,11 +510,10 @@ func newTurnCtx(parent context.Context, s *Server, req StartReq) *turnCtx {
 		denyTools:            denyTools,
 		compressTrigger:      compressTriggerTokensOf(zoneVals),
 		turnTokens:           turnTokens,
-		engineInbox:          newChatInbox(),
 		sysPromptText:        sc.sysPrompt,
 		isNotifyTurn:         req.NotifyTurn,
 	}
-	// 子轮次（父链非空 / 子会话 / 干活子会话）不做自动续写（见 engineRuntimeConfig）。
+	// 子轮次（父链非空 / 子会话 / 干活子会话）不做自动续写（见 autoContinueParams）。
 	tc.autoContinueOff = subTurnNoAutoContinue(req, sc)
 	tc.server.launchTurnLoop(tc)
 	return tc
@@ -533,7 +535,7 @@ func (s *Server) launchTurnLoop(tc *turnCtx) {
 	}()
 }
 
-// subTurnNoAutoContinue 判定引擎接管时是否**强制关闭自动续写**（A4-P4a）：
+// subTurnNoAutoContinue 判定子轮次时是否**强制关闭自动续写**（A4-P4a）：
 // 子轮次（父链非空 / 子会话 / 干活子会话）不做自动续写（活动会话恒为主会话 / 群聊窗口），
 // 也不计入 AutoContinueMax。
 // 子聊天（`sub_chat`）保留 usr 配置（其窗口可成为活动会话，行为与生产一致）。
@@ -986,8 +988,7 @@ func (s *Server) taskNodeBase(tc *turnCtx) (topSession, parentID string) {
 	return topSession, parentID
 }
 
-// InstanceID / SessionID / TurnID 是 turnSession 的只读身份访问器（A4-P3a-0 接口抽象）；
-// 取值与 req.* 同源，不引入任何状态。
+// InstanceID / SessionID / TurnID 是只读身份访问器；取值与 req.* 同源，不引入任何状态。
 func (tc *turnCtx) InstanceID() string { return tc.req.InstanceID }
 
 func (tc *turnCtx) SessionID() string { return tc.req.Session }
@@ -1104,9 +1105,9 @@ func (tc *turnCtx) outstandingToolNames() []string {
 	return out
 }
 
-// loop 调度循环 = 引擎唯一执行路径（A4-P4b）：一轮完整 turn（首个输入等待 → LLM step →
-// 工具循环 → 中途插话 → 异步回执续轮 → 自动续写 → 终态）由 `runEngineLoop` 执行；
-// 终态仍由 `server.finish` 唯一收口（引擎 `turn_complete` 有意不发，避免二次终态）。
+// loop 调度循环 = 唯一执行路径（A4-P4b）：一轮完整 turn（首个输入等待 → LLM step →
+// 工具循环 → 中途插话 → 异步回执续轮 → 自动续写 → 终态）由 `runAgentLoop` 执行；
+// 终态仍由 `server.finish` 唯一收口（运行时不发 `turn_complete`，避免二次终态）。
 func (tc *turnCtx) loop() {
 	defer func() {
 		// 清理只作用于仍指向本 turnCtx 的登记：tool-retry 死 turn 恢复会沿用原 {session, turn}
@@ -1146,7 +1147,7 @@ func (tc *turnCtx) loop() {
 		}
 		tc.Close()
 	}()
-	tc.runEngineLoop()
+	tc.runAgentLoop()
 }
 
 // registerPending 登记「转异步挂起」（task_id → 发起信息）并同步 task_id → 本 turn 运行态索引
@@ -1223,7 +1224,7 @@ func (tc *turnCtx) pushInbox(item facade.InboxItem) bool {
 }
 
 // handleAsyncDone 处理异步任务完成：落一条 role=tool 记录（call + async + result，一条记录承载
-// 三段）→ 结果投递到 engineInbox（与 ask 回执同形），由引擎的轮内等待消费（回执到达或取消）。
+// 三段）→ 结果投递到 Chat.SubmitToolResult（与 ask 回执同形），由 runner 的轮内等待消费。
 // 2026-09-18（用户决定）：结果取自保留的通知面 mcp-tasks-report（`result_summary` = 结果全文，
 // 见 gateway reportTaskDone），**不再经 `tasks/result` 方法面**；落库后该记录即
 // tool_result / 后续查询的读取源（message 表）。
@@ -1258,8 +1259,8 @@ func (tc *turnCtx) handleAsyncDone(m asyncDoneMsg) {
 	})
 	// 结果已被本轮取走 → 登记 consumed（§5.3：之后即使再收到完成回报/调用方离开，也不再发通知）。
 	tc.server.markTaskResultConsumed(tc.req.InstanceID, m.taskID, pt.toolCallID)
-	// 结果进入统一输入队列（与 ask 回执同形），由引擎轮内等待消费。
-	tc.engineInbox.Push(engineToolResultItem(pt.toolCallID, resultText, status != "completed"))
+	// 结果进入统一输入队列（与 ask 回执同形）→ Chat.SubmitToolResult。
+	tc.pushRuntimeToolResult(pt.toolCallID, resultText, status != "completed")
 	// 回执清空一个 pending → 若本帧仍有其他在飞项，则仍处于可插入相位；把待插意向立即投递
 	// （事件驱动，不依赖轮询）。无待插项 / 已不可插入时 flush 内部会直接返回。
 	tc.server.flushInsertIntents(tc)
@@ -1386,16 +1387,16 @@ func toolNodeLevel(t ToolDef) string {
 // dispatchToolCall 复刻生产「单个工具调用」的完整处理（策略 → running 落库 → 任务节点 →
 // ask/异步/worker → 结果落库 → 任务终态）。
 //
-// 引擎的 ToolInvoker 端口直连本函数——逐字搬迁自原内联块，
+// ToolInvoker 端口直连本函数——逐字搬迁自原内联块，
 // 文案 / 顺序 / 通知 / 任务节点字段 / `tasks.start|complete` / `taskTurnIndex` / `markInflight` /
 // task·dsl 特判一律未改；异步/超时策略由 gateway 按界面 > md > 默认裁决。
 //
 // 2026-11-04：**不再在 turn 协调线程上执行 `gc.Call`**——同步 / 异步 / 裁决工具统一交
-// `dispatchToolWorker`（独立 goroutine），本函数恒在毫秒级返回；结果经引擎 Inbox 回喂。
+// `dispatchToolWorker`（独立 goroutine），本函数恒在毫秒级返回；结果经运行轮输入队列回喂。
 //
 // pending=true 表示结果将经回执异步到达（ask_user / 全部 gateway 工具），此时 toolMsg 为空、
 // 本次调用不参与聚合回喂。err 非 nil = 该次调用在**派发前**已被拒绝（白名单 / 建节点失败），
-// toolMsg 已含落库的失败文本；引擎端口据此填 IsError。
+// toolMsg 已含落库的失败文本；端口实现据此填 IsError。
 func (tc *turnCtx) dispatchToolCall(call ToolCall) (toolMsg ChatMsg, pending bool, err error) {
 	name := call.Name
 	args := parseArgs(call.Arguments)
@@ -1518,9 +1519,9 @@ func (tc *turnCtx) dispatchToolCall(call ToolCall) (toolMsg ChatMsg, pending boo
 }
 
 // dispatchToolWorker 把一次 gateway 工具调用交给**独立 worker** 执行：
-//   - 发起立刻登记 inflight（续轮闸门 / 插话相位判定与 ask 同口径）后返回，调用方（引擎
+//   - 发起立刻登记 inflight（续轮闸门 / 插话相位判定与 ask 同口径）后返回，调用方（
 //     工具循环）立即进入轮内等待回执，**不占用 turn 协调线程**；
-//   - 结果（同步完成 / 失败 / 超时裁决取消）由 worker 落库并经引擎 Inbox 回喂 → 同一 turn
+//   - 结果（同步完成 / 失败 / 超时裁决取消）由 worker 落库并经运行轮输入队列回喂 → 同一 turn
 //     续轮；转异步（task_id）则由既有的 `registerPending` + `onGatewayTaskDone` 通道回喂。
 //
 // node 可空（task 型域工具由 domain handler 自行建节点）。
@@ -1563,7 +1564,7 @@ func (tc *turnCtx) dispatchToolWorker(call ToolCall, name string, args map[strin
 		text := resultTextFromMap(res)
 		// 工具级错误（MCP CallToolResult.IsError → gateway result.isError）：
 		// ask_user 的参数校验失败走这里。异步/同步模式都把工具行落 failed、任务节点置 error，
-		// 并让引擎看到 isError=true；不能沿用「占位成功」分支，否则行/节点永久停在 running。
+		// 并让模型看到 isError=true；不能沿用「占位成功」分支，否则行/节点永久停在 running。
 		toolErr, _ := res["isError"].(bool)
 		if resultStatus(res) == "cancelled" {
 			// 超时裁决「取消」的同步返回（gateway 结构化标记）：任务节点落 cancelled（而非 done，
@@ -1599,17 +1600,17 @@ func (tc *turnCtx) dispatchToolWorker(call ToolCall, name string, args map[strin
 	}()
 }
 
-// finishBackgroundTool 摘除 inflight 登记并把 worker 结果投递进引擎 Inbox（tool_result）：
-// 与 `onAsyncDone` / ask 回执同一消费点（引擎轮内等待），保证只续轮一次。
+// finishBackgroundTool 摘除 inflight 登记并把 worker 结果投递进运行轮输入队列（tool_result）：
+// 与 `onAsyncDone` / ask 回执同一消费点（轮内等待），保证只续轮一次。
 func (tc *turnCtx) finishBackgroundTool(callID, text, status string) {
 	tc.clearInflight(callID)
-	tc.engineInbox.Push(engineToolResultItem(callID, text, status != "completed"))
+	tc.pushRuntimeToolResult(callID, text, status != "completed")
 	// 同步 / 失败 / 取消结果回填 → 若本帧仍有其他在飞项，立即投递待插意向。
 	tc.server.flushInsertIntents(tc)
 }
 
 // publishInterrupted 发布 `session-interrupted`（前端 `llm-interrupted`）：载荷与
-// 引擎接管的宿主侧补发同形（避免两处漂移）。
+// 运行侧补发同形（避免两处漂移）。
 func (tc *turnCtx) publishInterrupted(code, message string, retryable bool, delay time.Duration) {
 	payload := map[string]any{
 		"instance_id": tc.req.InstanceID, "session": tc.req.Session, "turn": tc.req.Turn,
@@ -1753,7 +1754,7 @@ func (tc *turnCtx) persistToolResultAsk(toolCallID, result, status string, async
 		return
 	}
 	// 派发前拒绝（白名单 / 建节点失败）等路径此前未落 running 行 → 终态按新键落库。
-	// 登记该主键，使引擎的 Pending 占位（SavePendingTool）识别为「事实已在」，不再补 running 行
+	// 登记该主键，使 Pending 占位（SavePendingTool）识别为「事实已在」，不再补 running 行
 	// （否则同一 tool_call 会出现两条行，且 LoadToolContent 可能读到后写的空结果占位）。
 	if key == "" && id != "" {
 		tc.mu.Lock()

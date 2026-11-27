@@ -35,7 +35,7 @@ import (
 // 覆盖表；有变化时触发 reloadAppContracts → 暴露 _meta 热更新，见 applyToolAsync）。
 // 调用时机：instance-register（注册即注入）与 data-prj-config-refresh（prj 执行配置保存/删除
 // 即重跑 → 保存即生效，P0-B；见 onPrjConfigRefresh）；usr `tool_async` 的保存/删除另走
-// data-user-config-refresh（见 onUserConfigRefresh / reloadToolAsyncOverrides）。
+// data-user-config-refresh（见 onUserConfigRefresh / reloadToolOverrides）。
 func (s *Server) loadExecConfig(instanceID string) {
 	if s.mcpCfg == nil {
 		return
@@ -56,13 +56,14 @@ func (s *Server) loadExecConfig(instanceID string) {
 	prjList, prjErr := s.readPrjConfigList(instanceID)
 	execVals := s.prjConfigValues(instanceID, "timeout_sec", "max_concurrency", "skip_dirs")
 
-	var toolAsyncRaw, toolSandboxRaw string
+	var toolAsyncRaw, toolSandboxRaw, toolHotRaw string
 	loaded := false
 	if usrErr == nil {
 		if usrCfg != nil {
 			loaded = true
 			toolAsyncRaw, _ = usrCfg[toolAsyncUserConfigKey].(string)
 			toolSandboxRaw, _ = usrCfg[toolSandboxUserConfigKey].(string)
+			toolHotRaw, _ = usrCfg[toolHotUserConfigKey].(string)
 		}
 	} else {
 		logf("[chonkpilot-server] loadExecConfig: UserConfigGet failed: %v\n", usrErr)
@@ -85,6 +86,7 @@ func (s *Server) loadExecConfig(instanceID string) {
 		// 读成功才应用（读失败保留现值，避免把已有覆盖误清空）。
 		s.applyToolAsync(toolAsyncRaw)
 		s.applyToolSandbox(toolSandboxRaw)
+		s.applyToolHot(toolHotRaw)
 	}
 	// 基线 = 内嵌 mcp-server 内置默认（mcpms.DefaultConfig：300s / 16 / 12 个跳过目录）：
 	// prj 未配置 → 显式用默认（与 mcp-tools 内置 SkipDirs 同集，行为等价）；
@@ -170,6 +172,35 @@ func (s *Server) applyToolAsync(raw string) {
 	s.reloadAppContracts()
 }
 
+// toolHotUserConfigKey 是工具「常驻下发（hot）」的 usr 键（64-配置项一览 §3）：值 = 结构化
+// JSON 对象字符串，形状 = `{"<工具暴露名>": true|false}`。
+//
+// 语义（2026-11-27，S0）：**注册 ≠ hot**。注册决定"可被发现/可被调用"，hot 只决定
+// "缺省下发给 LLM"。渐进式发现（mcp_find / mcp_match / mcp_load）覆盖全部已注册工具，
+// 因此插件 hot 列表可以为空；用户在工具配置页按需把某几个工具设为常驻。
+//   - 键 = tools/list 暴露名（与 `tool_async` 同一名字空间）；
+//   - 未配置的工具 = 回落 `_meta.hot`（manifest / 契约声明）；
+//   - 「恢复默认」= 删该键项；整键删空 = 全部回落 `_meta.hot`。
+const toolHotUserConfigKey = "tool_hot"
+
+// applyToolHot 解析 usr `tool_hot` 并写入内存快照（atomic，读侧零锁）。
+// raw 为空/键缺失 → 清空覆盖（= 全部回落 `_meta.hot`）；非法 JSON → 忽略并记日志、保留现值。
+// 与 `tool_async` 不同：本项**不触发重注册/重拉**（覆盖在 `toolsForLLM` 组装时施加）。
+func (s *Server) applyToolHot(raw string) {
+	var next map[string]bool
+	if strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &next); err != nil {
+			logf("[chonkpilot-server] %s 解析失败（忽略，保留现值）: %v\n", toolHotUserConfigKey, err)
+			return
+		}
+	}
+	if len(next) == 0 {
+		s.toolHot.Store(nil)
+		return
+	}
+	s.toolHot.Store(&next)
+}
+
 // toGatewayAsyncOverrides 把 mcp-server 归一后的工具配置覆盖转为 gateway 自有类型（RB-2：
 // gateway lib 不依赖 chonkpilot-mcp-server 包）。携带 gateway 面消费的 mode / threshold /
 // hard_timeout / touch_files：
@@ -199,7 +230,7 @@ func toGatewayAsyncOverrides(in map[string]mcpms.ToolAsyncOverride) map[string]m
 //
 // **未配置 / false = 不启用隔离**。旧 usr `mcps[].sandbox` 载体已删除（不再读取/迁移）；
 // 沙箱开关唯一来源 = 本表。
-// 消费链：loadExecConfig/reloadToolAsyncOverrides → gateway SetSandboxOverrides → mcp-server
+// 消费链：loadExecConfig/reloadToolOverrides → gateway SetSandboxOverrides → mcp-server
 // Config.SetToolSandbox → gateway stdio spawn / mcp-server callTool 按单位键查开关。
 // 2026-10-21：应用层路径校验已废弃，沙箱改由 gateway 在 spawn 时以进程级 Low IL 施加；
 // 开关表暂保留待 L6 迁移（当前 spawn 不再注入 CHONKPILOT_SANDBOX）。

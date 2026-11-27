@@ -275,7 +275,7 @@ func (s *Server) reconcileUserMCPs(instanceID string) {
 }
 
 // onUserConfigRefresh usr 配置域保存/删除广播（data-user-config-refresh，61-消息一览 §3）→
-// usr `tool_async` 工具级异步配置热生效（reloadToolAsyncOverrides）+ usr `llms` → router 动态
+// usr `tool_async` 工具级异步配置热生效（reloadToolOverrides）+ usr `llms` → router 动态
 // 增减（reconcileLLMProviders）。非上述键的变更（theme/超时等）由增量比较天然空转，不产生任何
 // 网关动作。
 //
@@ -287,7 +287,7 @@ func (s *Server) reconcileUserMCPs(instanceID string) {
 func (s *Server) onUserConfigRefresh(_ string, _ []byte) {
 	go func() {
 		defer recoverLog("onUserConfigRefresh")
-		s.reloadToolAsyncOverrides() // 工具异步配置：变化才重注册（秒级生效，零新增主题）
+		s.reloadToolOverrides() // 工具异步配置：变化才重注册（秒级生效，零新增主题）
 		s.reconcileLLMProviders()    // usr `llms` → router 动态增减（LR-11；纯内存，零额外主题）
 	}()
 }

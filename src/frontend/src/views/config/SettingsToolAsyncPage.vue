@@ -83,6 +83,23 @@
             </div>
           </template>
 
+          <!-- 常驻下发（hot）：注册 ≠ hot。开 = 每轮缺省下发给 LLM；关 = 仅经 mcp_find 发现后按需加载。
+               与 `_meta.hot`（manifest / 契约声明）一致 → 不写库；覆盖写 usr 键 `tool_hot`。 -->
+          <template #hot="{ row }">
+            <div class="cell-hot">
+              <Switch
+                :model-value="row.hot"
+                :aria-label="$t('config.toolAsync.hot') + ': ' + row.name"
+                @update:model-value="(v) => onHotChange(row, v)"
+              />
+              <span
+                class="hot-badge"
+                :class="row.hot ? 'is-hot' : 'is-on-demand'"
+                :title="$t('config.toolAsync.hotHint')"
+              >{{ row.hot ? $t('config.toolAsync.hotOn') : $t('config.toolAsync.hotOff') }}</span>
+            </div>
+          </template>
+
           <!-- 转异步阈值：仅 auto / manual 有意义（其它档以「—」呈现） -->
           <template #threshold="{ row }">
             <div class="cell-threshold">
@@ -142,6 +159,12 @@
           </template>
 
           <!-- 表头 ? 说明 -->
+          <template #header-hot>
+            <span class="th-help">
+              {{ $t('config.toolAsync.hot') }}
+              <Tooltip :content="$t('config.toolAsync.hotHint')"><Icon name="help" :size="12" /></Tooltip>
+            </span>
+          </template>
           <template #header-mode>
             <span class="th-help">
               {{ $t('config.toolAsync.mode') }}
@@ -188,6 +211,9 @@ const { t } = useI18n()
 
 // usr 配置键（自由键通道）：值是 JSON 对象字符串（persist 侧自由键按字符串原样存取）。
 const CFG_KEY = 'tool_async'
+// 常驻下发（hot）的 usr 键：形状 {"<工具暴露名>": true|false}，与 tool_async 互不影响。
+// 注册 ≠ hot：注册只决定"可发现/可调用"，本键只决定"缺省下发给 LLM"。
+const CFG_HOT = 'tool_hot'
 // 契约默认异步阈值兜底（spec 72 参考值；契约 `async-threshold` 缺省 = 30）
 const FALLBACK_THRESHOLD = 30
 // 四档模式（新模型：sync/async/auto/manual；旧值 never→sync / always→async 仅读取兼容）
@@ -205,6 +231,8 @@ const saving = ref(false)
 const groups = ref([]) // [{ key, tools: [row] }]
 const savedMap = ref({}) // 上次落库态（usr `tool_async`）
 const workMap = ref({}) // 本地待保存态（改模式/数值只动它；点【保存】才落库）
+const hotSaved = ref({}) // 上次落库态（usr `tool_hot`）
+const hotWork = ref({}) // 本地待保存态（hot 开关）
 
 const modeOptions = computed(() => [
   { label: t('config.toolAsync.modeSync'), value: 'sync' },
@@ -215,6 +243,7 @@ const modeOptions = computed(() => [
 
 const columns = computed(() => [
   { label: t('config.toolAsync.tool'), prop: 'name', minWidth: 200 },
+  { label: t('config.toolAsync.hot'), prop: 'hot', width: 130 },
   { label: t('config.toolAsync.mode'), prop: 'mode', width: 150 },
   { label: t('config.toolAsync.transferThreshold'), prop: 'threshold', width: 140 },
   { label: t('config.toolAsync.hardTimeout'), prop: 'timeout', width: 140 },
@@ -332,6 +361,16 @@ function resetRowFromMaps(row) {
     row.hardTimeout = ''
     row.touch = row.touchDefault
   }
+  // hot 是**独立键**：workMap 与 savedMap 都无效（两者只承载 tool_async）。
+  row.hot = effectiveHot(row, hotWork.value, hotSaved.value)
+}
+
+// hot 显示值：待保存 > 已落库 > 契约 `_meta.hot`。
+function effectiveHot(row, work, saved) {
+  const k = row.cfgKey || row.name
+  if (Object.prototype.hasOwnProperty.call(work, k)) return work[k] === true
+  if (Object.prototype.hasOwnProperty.call(saved, k)) return saved[k] === true
+  return row.cHot === true
 }
 
 function applyRows() {
@@ -347,8 +386,26 @@ function syncRow(row) {
   workMap.value = next
 }
 
+// hot 开关：与 `_meta.hot` 一致 → 不写库（保持配置干净）。
+function syncHot(row) {
+  const next = { ...hotWork.value }
+  const k = row.cfgKey || row.name
+  if (row.hot === (row.cHot === true)) delete next[k]
+  else next[k] = row.hot === true
+  hotWork.value = next
+}
+
+function onHotChange(row, v) {
+  const next = v === true
+  if (next === row.hot) return
+  row.hot = next
+  syncHot(row)
+}
+
 function isUserSet(row) {
-  return Object.prototype.hasOwnProperty.call(workMap.value, row.cfgKey || row.name)
+  const k = row.cfgKey || row.name
+  return Object.prototype.hasOwnProperty.call(workMap.value, k) ||
+    Object.prototype.hasOwnProperty.call(hotWork.value, k)
 }
 
 // 待保存态是否与已落库态不同（无改动 → 保存按钮禁用）
@@ -363,6 +420,14 @@ const dirty = computed(() => {
   const keys = new Set([...Object.keys(a), ...Object.keys(b)])
   for (const k of keys) {
     if (canon(a[k]) !== canon(b[k])) return true
+  }
+  // hot 是独立键：**存在性 + 值**都要比（`false` 覆盖 ≠ 未覆盖）。
+  const hk = new Set([...Object.keys(hotWork.value), ...Object.keys(hotSaved.value)])
+  for (const k of hk) {
+    const inWork = Object.prototype.hasOwnProperty.call(hotWork.value, k)
+    const inSaved = Object.prototype.hasOwnProperty.call(hotSaved.value, k)
+    if (inWork !== inSaved) return true
+    if (inWork && (hotWork.value[k] === true) !== (hotSaved.value[k] === true)) return true
   }
   return false
 })
@@ -392,11 +457,14 @@ async function loadTools() {
         cMode: normalizeUiMode(meta.async || 'auto'),
         cThreshold: metaNum(meta['async-threshold']),
         cTimeout: metaNum(meta.timeout),
+        // 常驻下发缺省：契约 `_meta.hot`（manifest 声明 / 契约声明）；无声明 = 按需（false）。
+        cHot: meta.hot === true,
         // 涉及文件变动缺省：契约 `_meta.touch_files` 优先，无声明回落来源启发式
         touchDefault: defaultTouchFiles(tl.name, srv, meta),
         mode: normalizeUiMode(meta.async || 'auto'),
         threshold: '',
         hardTimeout: '',
+        hot: meta.hot === true,
         // 已落库/待保存值由 applyRows → resetRowFromMaps 覆盖。
         touch: defaultTouchFiles(tl.name, srv, meta),
       })
@@ -420,14 +488,33 @@ async function loadUserConfig() {
     const parsed = parseToolAsync(uc[CFG_KEY])
     savedMap.value = { ...parsed }
     workMap.value = { ...parsed }
+    const parsedHot = parseToolHot(uc[CFG_HOT])
+    hotSaved.value = { ...parsedHot }
+    hotWork.value = { ...parsedHot }
   } catch (e) {
     // ④ 加载失败须用户可见（不再仅 console；与 loadTools 用不同 item，避免两条同文案刷屏）
     console.warn('[SettingsToolAsync] load user config failed:', e)
     message.error(loadFailedText(t, t('config.toolAsync.sourceUser'), e))
     savedMap.value = {}
     workMap.value = {}
+    hotSaved.value = {}
+    hotWork.value = {}
   }
   applyRows()
+}
+
+// 解析 usr `tool_hot`：形状 {"<暴露名>": true|false}；非法/非对象 → {}。
+function parseToolHot(v) {
+  let obj = v
+  if (typeof obj === 'string') {
+    try { obj = JSON.parse(obj) } catch (_) { return {} }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {}
+  const out = {}
+  for (const [k, val] of Object.entries(obj)) {
+    if (typeof val === 'boolean') out[k] = val
+  }
+  return out
 }
 
 async function reload() {
@@ -437,13 +524,20 @@ async function reload() {
 
 // 手动保存：一次性提交本页全部待保存变更（无改动 → 不写库）。
 // 注意 saveUserConfig 是**增量合并**（persist_userconfig.go saveUserConfig），只写本键不影响其它配置。
+// 两个键**一次提交**（同一 save 调用）：避免分两次写出现「异步档已生效、hot 未生效」的中间态。
 async function onSave() {
   if (!dirty.value) return
   saving.value = true
   try {
+    const entries = {}
+    if (Object.keys(workMap.value).length > 0) entries[CFG_KEY] = workMap.value
+    if (Object.keys(hotWork.value).length > 0) entries[CFG_HOT] = hotWork.value
+    if (Object.keys(entries).length > 0) await saveUserConfig(entries)
+    // 键写空 = 恢复默认（删键 → 全部回落 `_meta`）。
     if (Object.keys(workMap.value).length === 0) await resetUserKey(CFG_KEY)
-    else await saveUserConfig({ [CFG_KEY]: workMap.value })
+    if (Object.keys(hotWork.value).length === 0) await resetUserKey(CFG_HOT)
     savedMap.value = { ...workMap.value }
+    hotSaved.value = { ...hotWork.value }
     message.success(t('config.toolAsync.saved'))
   } catch (e) {
     message.error(saveFailedText(t, e))
@@ -515,13 +609,18 @@ function onNumberBlur(row, field) {
 // 恢复默认 = 从待保存态删除该工具键项（点【保存】落库；最后一项 → 整键删除）。
 // 行显示明确回落契约现值（不读 savedMap）。
 function restoreDefault(row) {
+  const k = row.cfgKey || row.name
   const next = { ...workMap.value }
-  delete next[row.cfgKey || row.name]
+  delete next[k]
   workMap.value = next
+  const nextHot = { ...hotWork.value }
+  delete nextHot[k]
+  hotWork.value = nextHot
   row.mode = row.cMode
   row.threshold = String(defaultThreshold(row))
   row.hardTimeout = ''
   row.touch = row.touchDefault
+  row.hot = row.cHot === true
 }
 
 onMounted(reload)
@@ -609,6 +708,19 @@ onMounted(reload)
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 常驻下发：开关 + 派生「常驻 / 按需」标记 */
+.cell-hot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.hot-badge {
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: help;
+}
+.hot-badge.is-hot { color: var(--success); }
+.hot-badge.is-on-demand { color: var(--text-muted); }
 .cell-mode { width: 130px; }
 .cell-threshold { width: 110px; }
 .cell-timeout {

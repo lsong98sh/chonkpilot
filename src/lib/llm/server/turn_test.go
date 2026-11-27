@@ -136,7 +136,7 @@ var (
 	fakeGWCallCtx   = map[string][2]string{}
 )
 
-// fakeGWBlockMu/fakeGWBlockCh 是「同步工具阻塞闸门」（engine 去阻塞回归用）：非 nil 时，
+// fakeGWBlockMu/fakeGWBlockCh 是「同步工具阻塞闸门」（去阻塞回归用）：非 nil 时，
 // 带 `_block` 参数的 mcp-tools-call 在**执行侧**等待该通道关闭。测试自行设置 / 清理。
 var (
 	fakeGWBlockMu sync.Mutex
@@ -445,6 +445,12 @@ var testWorkDir string
 // newTestServer 建完整测试环境（内部 MQ + 内嵌 persist 数据服务 + mock LLM + fake gateway）。
 func newTestServer(t *testing.T, llmSrv *httptest.Server) *Server {
 	t.Helper()
+	return newTestServerWithOptions(t, llmSrv, nil)
+}
+
+// newTestServerWithOptions 与 newTestServer 相同，但允许测试在 Start 前调整 Options。
+func newTestServerWithOptions(t *testing.T, llmSrv *httptest.Server, mutate func(*Options)) *Server {
+	t.Helper()
 	data.Reset()
 	testWorkDir = t.TempDir()
 	t.Cleanup(func() { testWorkDir = "" })
@@ -457,8 +463,12 @@ func newTestServer(t *testing.T, llmSrv *httptest.Server) *Server {
 	// DisableMCP：测试用 fakeGateway 模拟内嵌 gateway（fake 对域工具转发 server 执行）；
 	// 真实内嵌 gateway（inprocess://）链路由专门的 mcp 集成测试覆盖。
 	// UsrPath：注入临时 usr 库（避免污染/占用 ~/.chonkpilot 用户库；persist 数据服务同路径）。
-	s := New(bus, Options{LLMBase: llmSrv.URL, LLMModel: "mock", DisableMCP: true,
-		UsrPath: t.TempDir() + "/usr.db"})
+	opts := Options{LLMBase: llmSrv.URL, LLMModel: "mock", DisableMCP: true,
+		UsrPath: t.TempDir() + "/usr.db"}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	s := New(bus, opts)
 	// 执行侧控制面注入（与生产装配同形：DisableMCP 时 gateway 不存在 → 由测试用记录器模拟执行池）。
 	// 取消 / 转后台经此 sink 直调（2026-09-18：mcp-tasks-cancel / mcp-tools-background 方法面已移除）。
 	s.execSink = testExecSink

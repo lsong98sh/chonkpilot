@@ -5,6 +5,10 @@ go 1.26.0
 require (
 	github.com/chonkpilot/chonkpilot-plugin-history v0.0.0
 	github.com/lsong98sh/chonkpilot-plugin-framework v0.1.3
+)
+
+require (
+	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/lsong98sh/chonkpilot-util v0.0.0 // indirect
 )
 

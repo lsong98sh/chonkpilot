@@ -282,7 +282,7 @@ func TestEngineStepOverflowFallback(t *testing.T) {
 		{Role: "user", Kind: "text", Content: "q-now"},
 	}
 	fake := &overflowOnceLLM{}
-	l := engineStepLLM{tc: tc, inner: fake}
+	l := turnStepLLM{tc: tc, inner: fake}
 	ch, err := l.Step(context.Background(), chat.StepRequest{Messages: payload}, chat.StepOptions{})
 	if err != nil {
 		t.Fatalf("兜底重试后不应返回错误: %v", err)
@@ -335,7 +335,7 @@ func TestEngineStepOverflowNoFallback(t *testing.T) {
 	}
 	boom := errors.New("401 unauthorized")
 	fake := &errLLM{err: boom}
-	l := engineStepLLM{tc: tc, inner: fake}
+	l := turnStepLLM{tc: tc, inner: fake}
 	if _, err := l.Step(context.Background(),
 		chat.StepRequest{Messages: []ChatMsg{{Role: "user", Content: "q"}}}, chat.StepOptions{}); err == nil {
 		t.Fatal("非超窗错误应原样返回")

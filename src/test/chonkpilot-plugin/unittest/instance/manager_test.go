@@ -3,7 +3,6 @@
 package instance_test
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -53,7 +52,7 @@ func regPayload(id, workDir, dataDir string) []byte {
 // TestRegister：register → Lookup 命中（work_dir/data_dir 绑定）。
 func TestRegister(t *testing.T) {
 	m, bus := newTestManager(t)
-	_ = bus.Emit(context.Background(), instance.SubjectRegister, regPayload("i1", `C:\proj`, `D:\data`))
+	_ = bus.Publish(instance.SubjectRegister, regPayload("i1", `C:\proj`, `D:\data`))
 	waitFor(t, time.Second, func() bool {
 		_, ok := m.Lookup("i1")
 		return ok
@@ -70,7 +69,7 @@ func TestRegister(t *testing.T) {
 // TestRegisterEmptyIgnored：缺 instance_id 的注册被忽略。
 func TestRegisterEmptyIgnored(t *testing.T) {
 	m, bus := newTestManager(t)
-	_ = bus.Emit(context.Background(), instance.SubjectRegister, regPayload("", "", ""))
+	_ = bus.Publish(instance.SubjectRegister, regPayload("", "", ""))
 	time.Sleep(50 * time.Millisecond)
 	if m.Count() != 0 {
 		t.Fatalf("Count=%d, want 0", m.Count())
@@ -85,7 +84,7 @@ func TestHeartbeatRefresh(t *testing.T) {
 	// 快进时钟后心跳 → LastBeat 跟随
 	m.SetClock(func() time.Time { return time.Unix(1010, 0) })
 	hb, _ := json.Marshal(map[string]any{"instance_id": "i1"})
-	_ = bus.Emit(context.Background(), instance.SubjectHeartbeat, hb)
+	_ = bus.Publish(instance.SubjectHeartbeat, hb)
 	waitFor(t, time.Second, func() bool {
 		info, ok := m.Lookup("i1")
 		return ok && info.LastBeat.Equal(time.Unix(1010, 0))
@@ -100,7 +99,7 @@ func TestExitRemoval(t *testing.T) {
 		t.Fatalf("setup Count=%d", m.Count())
 	}
 	ex, _ := json.Marshal(map[string]any{"instance_id": "i1"})
-	_ = bus.Emit(context.Background(), instance.SubjectExit, ex)
+	_ = bus.Publish(instance.SubjectExit, ex)
 	waitFor(t, time.Second, func() bool { return m.Count() == 0 })
 }
 
@@ -111,7 +110,7 @@ func TestStopUnsubscribes(t *testing.T) {
 	_ = m.Start()
 	m.HandleRegister(regPayload("i1", "w", "d"))
 	m.Stop()
-	_ = bus.Emit(context.Background(), instance.SubjectExit, []byte(`{"instance_id":"i1"}`))
+	_ = bus.Publish(instance.SubjectExit, []byte(`{"instance_id":"i1"}`))
 	time.Sleep(50 * time.Millisecond)
 	if m.Count() != 1 {
 		t.Fatalf("after Stop, Count=%d, want 1 (should ignore exit)", m.Count())

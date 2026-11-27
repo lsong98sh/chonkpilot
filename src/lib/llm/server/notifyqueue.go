@@ -85,7 +85,7 @@ func (s *Server) ensureNotifyMapsLocked() {
 //     进程内去重 / 归属 / 串联状态，重启后必须从零建立（consumed 的可靠兜底是 message 表）。
 //
 // 持久 lane（用户 `inbox_items` 的 next_turn / insert）**不受影响**：那部分按 pending 恢复。
-// 其余易失项（tool_result / control / runtime）只存在于引擎内存 / 轮次状态里，本就没有可清空
+// 其余易失项（tool_result / control / runtime）只存在于运行内存 / 轮次状态里，本就没有可清空
 // 的持久行。
 func (s *Server) clearEphemeralLanes() {
 	s.notifyMu.Lock()

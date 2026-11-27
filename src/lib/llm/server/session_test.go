@@ -92,7 +92,7 @@ func TestSessionStoreThreadsDialogID(t *testing.T) {
 		t.Fatalf("AppendFullKeyed: %v", err)
 	}
 
-	// 另一个 store（模拟 assembly / engine 按需新建）也应能按 turn 找回对话并读回消息。
+	// 另一个 store（模拟 assembly / 运行侧按需新建）也应能按 turn 找回对话并读回消息。
 	other := newSessionStore(bus, "ins-test")
 	if msgs := other.LoadMessages("t-dlg"); len(msgs) != 1 || msgs[0].Content != "hi" {
 		t.Fatalf("LoadMessages 应读回 1 条: %+v", msgs)

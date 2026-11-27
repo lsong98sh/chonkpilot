@@ -36,7 +36,6 @@ replace github.com/chonkpilot/chonkpilot-assembly => ../../../lib/assembly
 
 replace github.com/chonkpilot/chonkpilot-appwire => ../../../lib/appwire
 
-
 require github.com/lsong98sh/chonkpilot-plugin-framework v0.1.3
 
 // TURNRUN-1 批次 2：契约类型仓 + 两个独立仓（本地克隆与主仓同级）——开发期本地 replace。
@@ -67,6 +66,7 @@ replace github.com/lsong98sh/chonkpilot-agent/session => ../../../../../chonkpil
 replace github.com/lsong98sh/chonkpilot-agent/types => ../../../../../chonkpilot-agent/types/src
 
 require (
+	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/lsong98sh/chonkpilot-agent/session v0.0.0-00010101000000-000000000000 // indirect
 	github.com/lsong98sh/chonkpilot-agent/types v0.0.0 // indirect
 )

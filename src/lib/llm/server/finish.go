@@ -122,6 +122,17 @@ func (s *Server) finish(tc *turnCtx, status, finishReason, code, message, text s
 			<-tc.Done()
 			s.discardNextRunForTurn(inst, sess, turn)
 		}(tc.req.InstanceID, tc.req.Session, tc.req.Turn)
+		// 外部续推排队项（session_send(queue=true)）与 LLM next_run 语义不同：
+		//   - error / interrupted：只是上一次没跑完（网络断 / 进程退出）→ 继续执行排队指令；
+		//   - cancelled：用户显式停止 → 丢弃，不自动续跑。
+		go func(inst, sess, turn string, userCancelled bool) {
+			<-tc.Done()
+			if userCancelled {
+				s.discardQueuedSends(inst, sess, turn)
+				return
+			}
+			s.consumeQueuedSends(inst, sess)
+		}(tc.req.InstanceID, tc.req.Session, tc.req.Turn, status == "cancelled" || tc.cancelRequested.Load())
 	}
 	// §5.3 轮末冲刷：本轮运行期间挂账的完成通知，在本轮真正结束后按完成顺序落库 + 广播。
 	// 此时会话即将 idle，但**不**自动发起通知轮（item 3 的自动续轮只针对“到达时已 idle”的完成回报，

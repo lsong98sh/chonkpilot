@@ -15,6 +15,7 @@ require (
 require (
 	github.com/chonkpilot/chonkpilot-gwadapter v0.0.0 // indirect
 	github.com/google/jsonschema-go v0.4.3 // indirect
+	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/kr/pretty v0.3.1 // indirect
 	github.com/lsong98sh/chonkpilot-agent/types v0.0.0 // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
@@ -55,7 +56,7 @@ replace (
 	github.com/lsong98sh/chonkpilot-util => ../../../../chonkpilot-util
 )
 
-// TOPO-1锛?026-10-29锛夛細骞冲彴鍩哄骇锛坈ore + 绐楀彛灞傦級宸茶縼鑷?framework/host銆俙r
+// TOPO-1（2026-10-29）：平台基座（core + 窗口层）已迁至 framework/host。
 replace github.com/lsong98sh/chonkpilot-framework/host => ../../../../chonkpilot-framework/host/src
 
 replace github.com/chonkpilot/chonkpilot-workspace => ../workspace
@@ -68,6 +69,9 @@ require (
 
 replace github.com/lsong98sh/chonkpilot-agent => ../../../../chonkpilot-agent
 
+// M-P2.1：新运行时（agent/src）作为 data/agentstore 的依赖，开发期本地 replace。
+replace github.com/lsong98sh/chonkpilot-agent/agent => ../../../../chonkpilot-agent/agent/src
+
 replace github.com/lsong98sh/chonkpilot-agent/chat => ../../../../chonkpilot-agent/chat/src
 
 replace github.com/lsong98sh/chonkpilot-agent/gateway => ../../../../chonkpilot-agent/gateway/src
@@ -79,7 +83,8 @@ replace github.com/lsong98sh/chonkpilot-agent/session => ../../../../chonkpilot-
 replace github.com/lsong98sh/chonkpilot-agent/types => ../../../../chonkpilot-agent/types/src
 
 require (
-	github.com/lsong98sh/chonkpilot-agent/chat v0.0.0-00010101000000-000000000000
+	github.com/lsong98sh/chonkpilot-agent/agent v0.0.0
+	github.com/lsong98sh/chonkpilot-agent/chat v0.0.0
 	github.com/lsong98sh/chonkpilot-agent/gateway v0.0.0-00010101000000-000000000000
 	github.com/lsong98sh/chonkpilot-agent/router v0.0.0-00010101000000-000000000000
 	github.com/lsong98sh/chonkpilot-agent/session v0.0.0-00010101000000-000000000000

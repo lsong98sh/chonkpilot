@@ -456,7 +456,7 @@ func (s *Server) askWithID(turnID, toolID string, args map[string]any, taskID, a
 	// `ensureDialogIndex`），与 turn / message 落库用的是同一份映射。
 	// 取不到（历史遗留会话、映射缺失）时**不编造**：记 Warn 并按空串发送 ——
 	// **这是 `session-ask.dialog_id` 唯一允许的空值场景**（前端只会原样回带）。
-	sess := s.turnSession(turnID)
+	sess := s.sessionOfTurn(turnID)
 	dialogID := s.ensureDialogIndex(turnInstance, sess, scope)
 	if dialogID == "" {
 		logf("[chonkpilot-server] session-ask 取不到 dialog_id（会话 → 对话映射缺失，按空串发送）: session=%s ask_id=%s\n",
@@ -877,7 +877,7 @@ func (s *Server) onAskCenterUnsubscribe(_ context.Context, _ string, v *mq.Value
 // 「父 + 子都要」的广播分支（不带 `instance_id`）**不适用于 ask**：单问单答只需**抛问的那个会话窗口**
 // 作答，故恒定向（本函数恒返回非空——最次回落 turn 实例）。
 func (s *Server) askTargetInstance(turnInstance, turnID string) string {
-	sess := s.turnSession(turnID)
+	sess := s.sessionOfTurn(turnID)
 	if sess == "" {
 		return turnInstance
 	}

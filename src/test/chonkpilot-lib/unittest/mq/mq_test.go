@@ -4,6 +4,7 @@ package mq_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,9 +62,16 @@ func onCollect(bus mq.Bus, subject string, add func(subject string, payload []by
 	})
 }
 
-// emitFire 以 v2 Emit fire-and-forget 发布（仅测试用；忽略派发结果）。
+// emitFire 以 Publish fire-and-forget 发布（仅测试用；同步派发，忽略返回）。
 func emitFire(bus mq.Bus, subject string, payload any) {
-	_ = bus.Emit(context.Background(), subject, payload)
+	var raw []byte
+	switch v := payload.(type) {
+	case []byte:
+		raw = v
+	default:
+		raw, _ = json.Marshal(v)
+	}
+	_ = bus.Publish(subject, raw)
 }
 
 func TestPublishSubscribeExact(t *testing.T) {
@@ -168,7 +176,7 @@ func TestHandlerPanicRecovered(t *testing.T) {
 	_, _ = onCollect(bus, "p.1", func(string, []byte) { ok <- struct{}{} })
 
 	// fire-and-forget：panic 收集进 Future.Errors 但不中断后续 handler（不检查 Err，对齐事件语义）
-	_ = bus.Emit(context.Background(), "p.1", nil)
+	_ = bus.Publish("p.1", nil)
 	select {
 	case <-ok:
 	case <-time.After(2 * time.Second):

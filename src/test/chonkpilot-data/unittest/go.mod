@@ -41,6 +41,7 @@ replace github.com/lsong98sh/chonkpilot-agent/session => ../../../../../chonkpil
 replace github.com/lsong98sh/chonkpilot-agent/types => ../../../../../chonkpilot-agent/types/src
 
 require (
+	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/lsong98sh/chonkpilot-agent/session v0.0.0-00010101000000-000000000000 // indirect
 	github.com/lsong98sh/chonkpilot-agent/types v0.0.0 // indirect
 )

@@ -53,22 +53,58 @@ func newTestFilesys(t *testing.T) (mq.Bus, *filesys.Filesys, string) {
 	return bus, svc, wd
 }
 
+// jb 序列化 JSON 载荷（总线 Publish 只收 []byte）。
+func jb(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
 // registerInstance 发布 instance-register（61-消息一览 §4.1）绑定 instance → work_dir。
 func registerInstance(t *testing.T, bus mq.Bus, instanceID, workDir string) {
 	t.Helper()
-	bus.Emit(context.Background(), "instance-register", map[string]any{
+	_ = bus.Publish("instance-register", jb(map[string]any{
 		"instance_id": instanceID,
 		"work_dir":    workDir,
-	}).Wait()
+	}))
 }
 
-// call 发 filesys.* 请求（请求-响应：Wait 收集 handler 写回的 Result/Errors）。
+// dispatch 发一条请求并返回 handler 写回的 Result/Errors（Emit().Wait() 退场后的等价观察）。
+//
+// 总线 promise 退场后测试不能再拿到派发中的 *mq.Value（buscall 只透传 error 文本，
+// filesys 的 mapErr{code,message} 错误码会丢失）。这里以高位 order 订阅同一主题，
+// 在派发完成时复制共享 Value —— 仍只用公开 pub/sub API，保留错误码断言强度。
+func dispatch(bus mq.Bus, subject string, payload map[string]any) *mq.Value {
+	got := &mq.Value{}
+	sub, err := bus.On(">", 1<<20, func(_ context.Context, s string, v *mq.Value) error {
+		if s != subject {
+			return nil
+		}
+		var probe map[string]any
+		if json.Unmarshal(v.Payload, &probe) != nil {
+			return nil
+		}
+		if _, isReply := probe["ok"]; isReply {
+			return nil // 自动回执信封（派发后的应答），不是请求本身的处理结果
+		}
+		got.Result = v.Result
+		got.Errors = append([]error(nil), v.Errors...)
+		return nil
+	})
+	if err != nil {
+		return got
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	_ = bus.Publish(subject, jb(payload))
+	return got
+}
+
+// call 发 filesys.* 请求（请求-响应：dispatch 收集 handler 写回的 Result/Errors）。
 // instance_id 缺省补测试实例（filesys 只按绑定解析 work_dir；载荷 work_dir 不再被采信）。
 func call(bus mq.Bus, subject string, payload map[string]any) *mq.Value {
 	if _, ok := payload["instance_id"]; !ok {
 		payload["instance_id"] = testInstanceID
 	}
-	return bus.Emit(context.Background(), subject, payload).Wait()
+	return dispatch(bus, subject, payload)
 }
 
 // mustOK 断言无错误并返回 Result map。
@@ -355,8 +391,8 @@ func TestWorkDirScopeTrustBoundary(t *testing.T) {
 		t.Fatalf("显式 work_dir 基目录应为 %v，实得 %v", wd, res["path"])
 	}
 	// 无 instance_id + 已注册 work_dir → 同样可用
-	mustOK(t, "filesys.list", bus.Emit(context.Background(), "filesys.list",
-		map[string]any{"work_dir": wd, "path": ""}).Wait())
+	mustOK(t, "filesys.list", dispatch(bus, "filesys.list",
+		map[string]any{"work_dir": wd, "path": ""}))
 
 	// ④ 无 work_dir + 未登记 instance_id → forbidden（不接受"唯一实例回退"）
 	wantErrCode(t, call(bus, "filesys.list", map[string]any{
@@ -366,12 +402,12 @@ func TestWorkDirScopeTrustBoundary(t *testing.T) {
 	// ⑤ instance-exit 释放实例绑定：无 scope 请求被拒；显式注册（pinned）项目仍可用。
 	liveNoScope := map[string]any{"path": ""}
 	mustOK(t, "filesys.list", call(bus, "filesys.list", liveNoScope))
-	pin := bus.Emit(context.Background(), "gui.project.add", map[string]any{"work_dir": wd}).Wait()
+	pin := dispatch(bus, "gui.project.add", map[string]any{"work_dir": wd})
 	if len(pin.Errors) != 0 {
 		t.Fatalf("project.register 不应报错：%v", pin.Errors)
 	}
-	exited := bus.Emit(context.Background(), "instance-exit",
-		map[string]any{"instance_id": testInstanceID}).Wait()
+	exited := dispatch(bus, "instance-exit",
+		map[string]any{"instance_id": testInstanceID})
 	if len(exited.Errors) != 0 {
 		t.Fatalf("instance-exit 处理不应报错：%v", exited.Errors)
 	}
@@ -379,8 +415,8 @@ func TestWorkDirScopeTrustBoundary(t *testing.T) {
 	mustOK(t, "filesys.list", call(bus, "filesys.list", map[string]any{"work_dir": wd, "path": ""}))
 
 	// 幂等：同一 instance_id 的 instance-exit 重复到达 → 不报错、绑定不复活。
-	again := bus.Emit(context.Background(), "instance-exit",
-		map[string]any{"instance_id": testInstanceID}).Wait()
+	again := dispatch(bus, "instance-exit",
+		map[string]any{"instance_id": testInstanceID})
 	if len(again.Errors) != 0 {
 		t.Fatalf("重复 instance-exit 不应报错：%v", again.Errors)
 	}
@@ -652,10 +688,10 @@ func TestHideDirsFromPrjConfigRefresh(t *testing.T) {
 	}
 
 	// 经既有 data-prj-config-refresh 下发 filetree.hide-dirs=target（instance 绑定 → work_dir）
-	bus.Emit(context.Background(), "data-prj-config-refresh", map[string]any{
+	_ = bus.Publish("data-prj-config-refresh", jb(map[string]any{
 		"instance_id": testInstanceID,
 		"list":        map[string]string{"filetree.hide-dirs": "target"},
-	}).Wait()
+	}))
 
 	res = mustOK(t, "filesys.list", call(bus, "filesys.list", map[string]any{"work_dir": wd, "path": "."}))
 	if childrenHas(res, "target") {

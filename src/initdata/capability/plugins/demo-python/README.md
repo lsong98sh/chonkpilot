@@ -51,7 +51,8 @@ LLM 工具面）/ `demo_time` / `demo_counter` / `demo_llm`；后三个缺省只
 
 ```powershell
 # 1) 直接跑（宿主必须先起着，否则没有 ADDR）
-$env:CHONKPILOT_PLUGIN_ADDR = "$env:LOCALAPPDATA\chonkpilot\plugin.sock"
+$env:CHONKPILOT_PLUGIN_ADDR = "ws://127.0.0.1:<port>/ws"  # 宿主写回 CHONK_PLUGIN_LISTEN
+$env:CHONKPILOT_PLUGIN_WS_TOKEN = "<宿主注入的握手令牌>"
 python -u plugin.py
 # 2) MCP 端点：stdout 会打印 ready: mcp=http://127.0.0.1:<port>/mcp
 #    用宿主的内置日志确认 plugin.mcp.register 成功（<dataDir>/plugins/demo-python/logs/plugin.log）

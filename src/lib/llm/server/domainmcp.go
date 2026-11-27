@@ -147,17 +147,6 @@ func (s *Server) registeredAgentDef(ref string) (AgentDef, bool) {
 	return uniqueAgentByName(s.agents, name)
 }
 
-// lookupTurnSession 按 (instance, turn) 查运行 turn 的接口句柄（s.mu 保护；A4-P3a-0）。
-// instance 维度缺省（全桶回退），语义与 lookupTurn 一致。
-func (s *Server) lookupTurnSession(instanceID, turn string) turnSession {
-	if turn == "" {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lookupTurnSessionLocked(instanceID, turn)
-}
-
 // lookupTurn 按 turn id 查会话状态机（s.mu 保护）。instance 维度缺省（全桶回退）——旧调用方/
 // 测试用；已知实例归属时用 lookupTurnIn（缺口 5：不跨 instance 命中同 turn id 的轮次）。
 func (s *Server) lookupTurn(turn string) *turnCtx {

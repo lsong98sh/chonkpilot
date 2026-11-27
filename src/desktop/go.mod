@@ -46,10 +46,11 @@ require (
 
 replace github.com/chonkpilot/chonkpilot-assembly => ../lib/assembly
 
-
 require (
 	github.com/chonkpilot/chonkpilot-workspace v0.0.0 // indirect
-	github.com/lsong98sh/chonkpilot-agent/chat v0.0.0-00010101000000-000000000000 // indirect
+	github.com/gorilla/websocket v1.5.3 // indirect
+	github.com/lsong98sh/chonkpilot-agent/agent v0.0.0 // indirect
+	github.com/lsong98sh/chonkpilot-agent/chat v0.0.0 // indirect
 	github.com/lsong98sh/chonkpilot-agent/gateway v0.0.0-00010101000000-000000000000 // indirect
 	github.com/lsong98sh/chonkpilot-agent/router v0.0.0-00010101000000-000000000000 // indirect
 	github.com/lsong98sh/chonkpilot-agent/session v0.0.0-00010101000000-000000000000 // indirect
@@ -77,6 +78,9 @@ require github.com/lsong98sh/chonkpilot-framework/host v0.0.0
 
 replace github.com/lsong98sh/chonkpilot-agent => ../../../chonkpilot-agent
 
+// M-P2.1：新运行时（agent/src）作为 data/agentstore 的依赖，开发期本地 replace。
+replace github.com/lsong98sh/chonkpilot-agent/agent => ../../../chonkpilot-agent/agent/src
+
 replace github.com/lsong98sh/chonkpilot-agent/chat => ../../../chonkpilot-agent/chat/src
 
 replace github.com/lsong98sh/chonkpilot-agent/gateway => ../../../chonkpilot-agent/gateway/src
@@ -86,5 +90,3 @@ replace github.com/lsong98sh/chonkpilot-agent/router => ../../../chonkpilot-agen
 replace github.com/lsong98sh/chonkpilot-agent/session => ../../../chonkpilot-agent/session/src
 
 replace github.com/lsong98sh/chonkpilot-agent/types => ../../../chonkpilot-agent/types/src
-
-require github.com/lsong98sh/chonkpilot-agent v0.0.0 // indirect

@@ -349,6 +349,37 @@ func (s *Server) inboxHasPending(instanceID, sessionID string) bool {
 	return len(s.inboxPending[s.runKey(instanceID, sessionID)]) > 0
 }
 
+// pendingInboxCount 返回该会话 durable pending 项数（懒恢复后从数据面读）。
+// ok=false = 数据面不可用 / 读取失败：调用方不得据此判定空闲（保守按"非 idle"处理）。
+func (s *Server) pendingInboxCount(instanceID, sessionID string) (int, bool) {
+	if instanceID == "" || sessionID == "" {
+		return 0, false
+	}
+	s.inboxEnsureDurableLoaded(instanceID, sessionID)
+	items, err := s.inboxList(instanceID, sessionID, sessioninbox.StatusPending)
+	if err != nil {
+		logf("[chonkpilot-server] pendingInboxCount(%s): %v\n", sessionID, err)
+		return 0, false
+	}
+	return len(items), true
+}
+
+// inboxHasPendingSource 报告该会话是否有指定来源的 pending 项（source="" = 任意外观来源）。
+// 消费循环的「再跑一轮」用它，避免只消费子集时被其它来源的 pending 空转。
+func (s *Server) inboxHasPendingSource(instanceID, sessionID, source string) bool {
+	if source == "" {
+		return s.inboxHasPending(instanceID, sessionID)
+	}
+	s.inboxMu.Lock()
+	defer s.inboxMu.Unlock()
+	for id := range s.inboxPending[s.runKey(instanceID, sessionID)] {
+		if it, ok := s.inboxIndex[id]; ok && it.Source == source {
+			return true
+		}
+	}
+	return false
+}
+
 // inboxEnsureDurableLoaded 是启动后的**按会话懒恢复**：把该会话的 durable pending
 // （next_turn / insert）从 prjusr `inbox_items` 读回内存索引。每个 (instance, session) 只加载一次
 // （失败 → 撤销标记，留待下次重试）：
@@ -649,7 +680,7 @@ func (s *Server) onInboxRevert(_ context.Context, _ string, v *mq.Value) error {
 // flushInsertIntents 把握手会话的全部 pending `insert` 意向一次性投递给运行轮（2026-11-01 批量插话）：
 //   - 相位不可插入 / 无运行轮 → 不动（等下一次相位事件或轮末降级为 next_turn）；
 //   - 已投递过的项（`inboxQueued`）跳过，避免同一相位内重复投递；
-//   - 引擎侧按 FIFO 连续消费 → 同一插入帧内逐条落 messages、一次 LLM 请求（见 agent chat engine）。
+//   - 运行轮侧按 FIFO 连续消费 → 同一插入帧内逐条落 messages、一次 LLM 请求（见 agent Chat 消息 loop）。
 //
 // 触发点 = 相位事件（工具派发 / 回执清空 / inbox-add·promote），**无定时轮询**。
 func (s *Server) flushInsertIntents(tc *turnCtx) {
@@ -739,15 +770,47 @@ func (s *Server) turnBySessionForAdd(instanceID, sessionID string) *turnCtx {
 // 单会话串行：同一会话同时只允许一个消费者（否则两个 goroutine 会各起一轮、重复携带同一批
 // 输入 → 「两条 next_turn 合并为两次请求」）。消费期间新到的 pending 由 pass 收尾交接。
 func (s *Server) consumeNextTurn(instanceID, sessionID string) {
+	s.consumeNextTurnLoop(instanceID, sessionID, "")
+}
+
+// consumeQueuedSends 只消费 `source=queuedSendSource`（`session_send(queue=true)`）的排队项。
+// 用于非正常终态（error / interrupted）：外部续推意图仍应执行，但不能顺带把用户排队项
+// 在失败轮后提前启动（用户项沿用既有语义，等下一次正常收尾）。
+func (s *Server) consumeQueuedSends(instanceID, sessionID string) {
+	s.consumeNextTurnLoop(instanceID, sessionID, queuedSendSource)
+}
+
+// discardQueuedSends 丢弃针对某轮的外部续推排队项（用户显式取消 → 不再自动续跑）。
+func (s *Server) discardQueuedSends(instanceID, sessionID, turnID string) {
+	items, err := s.inboxList(instanceID, sessionID, sessioninbox.StatusPending)
+	if err != nil {
+		logf("[chonkpilot-server] discardQueuedSends(%s): %v\n", sessionID, err)
+		return
+	}
+	for _, it := range items {
+		if it.Source != queuedSendSource || it.TurnID != turnID {
+			continue
+		}
+		if err := s.inboxUpdate(instanceID, it.ID, sessioninbox.StatusDiscarded, "", ""); err != nil {
+			logf("[chonkpilot-server] discardQueuedSends 丢弃失败（id=%s）: %v\n", it.ID, err)
+			continue
+		}
+		s.inboxSetStatus(it.ID, sessioninbox.StatusDiscarded)
+	}
+}
+
+// consumeNextTurnLoop 串行消费指定来源（source="" = 全部 durable pending）。
+func (s *Server) consumeNextTurnLoop(instanceID, sessionID, source string) {
 	for pass := 0; pass < 4; pass++ {
-		if !s.consumeNextTurnPass(instanceID, sessionID) {
+		if !s.consumeNextTurnPass(instanceID, sessionID, source) {
 			return
 		}
 	}
 }
 
-// consumeNextTurnPass 执行一次消费；返回 true = 消费期间又有新 pending 且会话已空闲，需要再跑一轮。
-func (s *Server) consumeNextTurnPass(instanceID, sessionID string) (again bool) {
+// consumeNextTurnPass 执行一次消费；返回 true = 消费期间又有**同来源**的新 pending 且会话已空闲，
+// 需要再跑一轮。
+func (s *Server) consumeNextTurnPass(instanceID, sessionID, source string) (again bool) {
 	if sessionID == "" {
 		return false
 	}
@@ -773,7 +836,7 @@ func (s *Server) consumeNextTurnPass(instanceID, sessionID string) (again bool) 
 		s.inboxMu.Lock()
 		delete(s.inboxConsuming, sessionID)
 		s.inboxMu.Unlock()
-		again = progress && s.inboxHasPending(instanceID, sessionID) && !s.sessionBusy(instanceID, sessionID)
+		again = progress && s.inboxHasPendingSource(instanceID, sessionID, source) && !s.sessionBusy(instanceID, sessionID)
 	}()
 	// 重启后内存索引为空：先做一次按会话懒恢复（只装载 durable pending），再判是否有待消费项。
 	// 否则 `inboxHasPending` 会把「库里有用户消息」误判为「无 pending」而搁死。
@@ -796,6 +859,10 @@ func (s *Server) consumeNextTurnPass(instanceID, sessionID string) (again bool) 
 	}
 	batch := make([]facade.InboxItem, 0, len(items))
 	for _, it := range items {
+		// 来源过滤（source=="" = 全部）：非正常终态后只消费外部续推排队项。
+		if source != "" && it.Source != source {
+			continue
+		}
 		// insert 项的目标轮已结束 → 降级为 next_turn（设计 §3.3「类型互转」）。
 		if it.Type == string(sessioninbox.Insert) {
 			_ = s.inboxUpdate(instanceID, it.ID, "", string(sessioninbox.Degrade(sessioninbox.Insert)), "")
@@ -823,6 +890,25 @@ func (s *Server) consumeNextTurnPass(instanceID, sessionID string) (again bool) 
 	// 失效判定（NEXTRUN-1 §4）：LLM 登记项的 `turn_id` 必须等于会话**最新 turn**，否则丢弃
 	// （崩溃 / 被用户新轮抢占后不复活）。用户项不受此约束（沿用既有语义）。
 	latestTurn := s.sessionStoreFor(instanceID, sessionID).LatestTurnID(sessionID)
+	// 外部续推排队项（session_send(queue=true)）与 LLM next_run 同口径：只对登记时的目标轮
+	// 生效；目标轮已被新轮取代 / 会话被用户抢占 → discarded，绝不把过期指令跑起来。
+	valid := batch[:0]
+	for _, it := range batch {
+		if it.Source == queuedSendSource && it.TurnID != "" && latestTurn != "" && it.TurnID != latestTurn {
+			if err := s.inboxUpdate(instanceID, it.ID, sessioninbox.StatusDiscarded, "", ""); err != nil {
+				logf("[chonkpilot-server] queued send 过期丢弃失败（id=%s）: %v\n", it.ID, err)
+			} else {
+				s.inboxSetStatus(it.ID, sessioninbox.StatusDiscarded)
+			}
+			progress = true
+			continue
+		}
+		valid = append(valid, it)
+	}
+	batch = valid
+	if len(batch) == 0 {
+		return false
+	}
 	req := StartReq{InstanceID: instanceID, Session: sessionID, Turn: newID()}
 	s.applySessionScope(&req, instanceID, sessionID)
 	if llm := batch[0].LLM; llm != "" {
@@ -874,17 +960,17 @@ func (s *Server) consumeNextTurnPass(instanceID, sessionID string) (again bool) 
 			continue
 		}
 		s.inboxSetStatus(it.ID, sessioninbox.StatusConsumed)
-		// 消费即落 messages → 广播 inbox 变更，两端刷新（2026-11-01；逐条 = 与引擎内插入
-		// 消费 `engine_turn.go` commitInbox 的广播同形）。缺此广播时前端镜像只在 `turn-start`
+		// 消费即落 messages → 广播 inbox 变更，两端刷新（2026-11-01；逐条 = 与运行轮内插入
+		// 消费的广播同形）。缺此广播时前端镜像只在 `turn-start`
 		// 刷新，且那里读到的可能仍是 pending → 已消费项残留成幽灵待发项。
 		s.publishInboxChanged(instanceID, sessionID, "consumed", []string{it.ID})
 		progress = true
 	}
 	s.mu.Lock()
-	sess := s.lookupTurnSessionLocked(instanceID, turnID)
+	sess := s.lookupTurnLocked(instanceID, turnID)
 	s.mu.Unlock()
-	if in, ok := sess.(turnInput); ok {
-		in.Kick() // 以库内既有上下文跑一次 LLM 循环（无新输入、不重复落库）
+	if sess != nil {
+		sess.Kick() // 以库内既有上下文跑一次 LLM 循环（无新输入、不重复落库）
 	}
 	return false
 }

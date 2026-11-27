@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -21,9 +22,12 @@ func fakeEmbeddingServer(t *testing.T) (*httptest.Server, *int) {
 		"登录模块报错":    {0, 1, 0},
 		"交付时间改到下周一": {0.9, 0.1, 0},
 	}
+	var reqMu sync.Mutex
 	requests := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqMu.Lock()
 		requests++
+		reqMu.Unlock()
 		var body struct {
 			Input any `json:"input"`
 		}

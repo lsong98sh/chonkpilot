@@ -19,13 +19,16 @@ import (
 
 const inboxTable = "inbox_items"
 
-// inboxSourceLLM / inboxSourceMobile 是 `source` 的合法取值：
+// inboxSourceLLM / inboxSourceMobile / inboxSourceSessionSend 是 `source` 的合法取值：
 //   - `llm`（NEXTRUN-1 §3.4：模型经 `next_run` 登记）；
 //   - `mobile`（2026-11-01：H5 / 远程接入发送，永不插话、只排队 next_turn）；
+//   - `session_send`（SESSION-REVIEW-1：`session_send(queue=true)` 的外部续推排队项；
+//     目标轮结束（含 error / interrupted）后执行，目标轮被取代则丢弃）；
 //   - 空 = 桌面用户输入。
 const (
-	inboxSourceLLM    = "llm"
-	inboxSourceMobile = "mobile"
+	inboxSourceLLM         = "llm"
+	inboxSourceMobile      = "mobile"
+	inboxSourceSessionSend = "session_send"
 )
 
 // 收件箱的存储语义（幂等键扫描 / pending 上限 / 消费事务 / 终态 TTL）实现唯一 = 会话组件
@@ -44,7 +47,7 @@ func (s *Service) InboxAppend(req facade.InboxAppendRequest) (facade.InboxAppend
 		return facade.InboxAppendResponse{}, errors.New("inbox: content required")
 	}
 	// 来源标识（NEXTRUN-1 §3.4 / 2026-11-01 H5）：`llm` / `mobile`；空 = 桌面用户输入。
-	if req.Source != "" && req.Source != inboxSourceLLM && req.Source != inboxSourceMobile {
+	if req.Source != "" && req.Source != inboxSourceLLM && req.Source != inboxSourceMobile && req.Source != inboxSourceSessionSend {
 		return facade.InboxAppendResponse{}, errors.New("inbox: source must be llm|mobile")
 	}
 	if req.DialogID == "" {

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """L4 套件：插件桥 GUI 动作面逐项验收（BRIDGE-2 ⑤）。
 
-链路：测试插件（UDS 帧客户端）→ `plugin/v1/gui.list` / `plugin/v1/gui.apply`（宿主
+链路：测试插件（WebSocket 帧客户端）→ `plugin/v1/gui.list` / `plugin/v1/gui.apply`（宿主
 `pluginGUIController`）→ 目标窗口（backend action = PublishEvent / 窗口面直调 /
 纯前端事件 = EmitFrontend）。
 
@@ -51,7 +51,7 @@ def main():
                       work_dir=_h.tmp_dir("ck-plugui-ws-"),
                       data_dir=_h.tmp_dir("ck-plugui-dd-"),
                       home=_h.tmp_home(),
-                      plugin_addr="tcp://127.0.0.1:%d" % _h.free_port())
+                      plugin_addr="ws://127.0.0.1:%d/ws" % _h.free_port())
     c = _g.client
     _h.suite_config_guard(c)
     _h.ensure_locale(c, "zh-CN")

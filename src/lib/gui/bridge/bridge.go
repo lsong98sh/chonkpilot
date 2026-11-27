@@ -85,6 +85,10 @@ type Bridge struct {
 	// nil = 无总线（`New(..., nil)`，纯本地桥：compatEmit 等直接用 eval 的场景）。
 	hub *mqpolicy.Hub
 
+	// eventSink 是**前端事件出口**（S3：WS 通道）。nil / 返回 false → 回落 WebView Eval。
+	sinkMu    sync.Mutex
+	eventSink func(typ, payloadJSON, src string) bool
+
 	// eventWaiters 供测试脚本阻塞等待特定事件（--test-port /wait-event 端点）。
 	// 按 type → (waiter id → chan) 组织：超时时**按 id 精确自摘**，不误删并发等待同类型的
 	// 其它 waiter（原实现超时/通知都整桶删除，会连带清掉他人 waiter）。
@@ -394,8 +398,26 @@ func (b *Bridge) eventType(subject string) string {
 }
 
 func (b *Bridge) evalEmit(typ, payloadJSON, src string) {
+	// S3（2026-11-27）：优先经前端 WS 通道；无客户端 → 回落 WebView Eval（行为与改造前一致）。
+	if sink := b.eventSinkFn(); sink != nil && sink(typ, payloadJSON, src) {
+		return
+	}
 	env, _ := json.Marshal(envelope{Type: typ, Payload: payloadJSON, Source: src})
 	b.eval("window.mq.emitRemote(" + string(env) + ")")
+}
+
+// SetEventSink 注入前端事件出口（nil = 复位）。窗口建 WS 通道后调用；无客户端时 sink 返回 false，
+// 事件仍走 Eval，故「注入 / 未注入」两个世界可并存（回滚只需不注入）。
+func (b *Bridge) SetEventSink(fn func(typ, payloadJSON, src string) bool) {
+	b.sinkMu.Lock()
+	b.eventSink = fn
+	b.sinkMu.Unlock()
+}
+
+func (b *Bridge) eventSinkFn() func(typ, payloadJSON, src string) bool {
+	b.sinkMu.Lock()
+	defer b.sinkMu.Unlock()
+	return b.eventSink
 }
 
 // EmitFrontend 把事件广播给前端（main 等外部包调用；如窗口最大化状态同步）。

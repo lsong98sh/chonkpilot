@@ -302,11 +302,23 @@ const specialComponents = {
   // 长任务详情页（STB-1）：状态栏条目 → open-view{status-*} → 预览区功能页
   'status-memory': defineAsyncComponent(() => import('../status/MemoryStatusDetail.vue')),
   'status-compress': defineAsyncComponent(() => import('../status/CompressStatusDetail.vue')),
-  // 注：索引进度详情页已归插件（PLUGIN-UI-2）→ `status-index` 不再存在。
+  // 注：索引进度详情页已归插件（PLUGIN-UI-2）→ `status-index` 不再存在；
+  //     待办（Todo）已迁为插件（todo）→ `todo` 不再是内置功能页。
   // 插件管理页（PLUGIN-1）
   'plugin-manager': defineAsyncComponent(() => import('../../../packages/plugin-ui/src/PluginManagerPage.vue')),
 }
 const PLUGIN_PAGE_PREFIX = 'plugin-page:'
+/**
+ * 旧内置功能页 kind → 插件页（迁移期兼容）。
+ *
+ * framework 的顶栏菜单（`persist.js` 的 `tb_todo`）**不感知插件 id**，只发中性的
+ * `preview-tab-open{kind:'todo'}`；由主仓宿主适配层（本文件）翻译成插件页 key
+ * `plugin-page:<pluginId>:<page>`（与 manifest `ui.views` 的 id 对应）。
+ * 以后某个内置功能页再迁为插件时，在此登记即可，framework 无需改动。
+ */
+const LEGACY_PLUGIN_PAGES = {
+  todo: { plugin: 'todo', page: 'main', title: '待办' },
+}
 function pluginPageKeyOf(kind) {
   if (!String(kind || '').startsWith(PLUGIN_PAGE_PREFIX)) return null
   const rest = String(kind).slice(PLUGIN_PAGE_PREFIX.length)
@@ -573,6 +585,12 @@ function handleTabOpen(event) {
   if (kind === 'plugin-page') {
     if (!event.plugin || !event.page) return
     openSpecialTab(`plugin-page:${event.plugin}:${event.page}`, event.title, null)
+    return
+  }
+  // 旧内置功能页 kind → 插件页（framework 菜单只发中性 kind，翻译在主仓完成）。
+  const legacy = LEGACY_PLUGIN_PAGES[kind]
+  if (legacy) {
+    openSpecialTab(`plugin-page:${legacy.plugin}:${legacy.page}`, event.title || legacy.title, null)
     return
   }
   openSpecialTab(kind, event.title, event.tab, event.llm)

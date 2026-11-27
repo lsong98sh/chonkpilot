@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chonkpilot/chonkpilot-assembly"
@@ -11,7 +12,6 @@ import (
 	"github.com/chonkpilot/chonkpilot-llm/plugindata"
 	mcpms "github.com/chonkpilot/chonkpilot-mcp-server/server"
 	tasklayer "github.com/chonkpilot/chonkpilot-task"
-	"github.com/lsong98sh/chonkpilot-agent/chat"
 	mcpgateway "github.com/lsong98sh/chonkpilot-agent/gateway"
 	"github.com/lsong98sh/chonkpilot-agent/router"
 	"github.com/lsong98sh/chonkpilot-agent/session/runner"
@@ -121,7 +121,11 @@ type Server struct {
 	mcpCfg    *mcpms.Config   // 内嵌 mcp-server 执行配置（instance-register 后注入 usr/prj 配置）
 	stack     *assembly.Stack // 入口装配器产物（RB-5 L5：能力源 + 执行配置 + gateway 的持有者）
 	gw        gwRuntime       // 内嵌 gateway（RB-5 L1：窄接口，不持具体类型；nil = DisableMCP）
-	mu        sync.Mutex
+	// toolHot 是 usr `tool_hot` 的**不可变快照**（暴露名 → 是否常驻下发）；nil = 未配置，
+	// 逐工具回落 tools/list 的 `_meta.hot`。只影响 LLM 缺省下发面（toolsForLLM），
+	// 不改注册、不改渐进式检索（mcp_find 仍覆盖全部已注册工具）。
+	toolHot atomic.Pointer[map[string]bool]
+	mu      sync.Mutex
 	// stopped = Stop 已开始关停：拒绝新建轮次 / inbox 兜底消费，保证 turnWG 收口后不再有
 	// 后台写库（与 s.mu 同锁）。
 	stopped  bool
@@ -134,11 +138,10 @@ type Server struct {
 	// （`prompts/register asset_kind=agent` 已撤）；25 §8.1 #8 / T6：来源 = app 级场景（非代码 embed）。
 	// 运行态 map 一律以 **instKey(instance, id)** 为键（2026-09-19 缺口 5：按 instance 分桶，
 	// 同进程多 instance 互不可见/互不取消；instance 为空 → 原键，旧语义等价，见 instancescope.go）：
-	turns runner.Registry[turnSession] // Key(instance, turn) → 会话状态机（A4-P3a-0：接口容器；TURNRUN-1 批次 5 迁入 session/runner）
+	turns runner.Registry[*turnCtx] // Key(instance, turn) → 会话状态机（TURNRUN-1 批次 5 迁入 session/runner）
 	// turnWG 跟踪全部轮次 loop goroutine：Stop 关闭轮次后**等待其收尾**（收尾仍需写库），
 	// 再停数据服务——避免关停后后台写库/库句柄未释放（Windows TempDir 清理失败即此现象）。
 	turnWG          sync.WaitGroup
-	engine          *chat.Engine            // chat 无状态单例（TURNRUN-1 批次 6：端口按轮传入）
 	busy            runner.Registry[string] // Key(instance, session) → running turn（同 instance 同 session 互斥）
 	continuePending map[string]bool         // instKey(instance, turn) → 下一个 text-user 以 Kind=continue 注入
 	// scopeBySession / scopeByTurn：显式项目作用域（一个窗口多个 workdir 时，运行态键必须带项目，
@@ -167,7 +170,7 @@ type Server struct {
 	// inboxConsuming：正在消费 next_turn 的会话（单会话单消费者；防两个 goroutine 各起一轮、
 	// 重复携带同一批输入）。与 inboxIndex 同锁（inboxMu）。
 	inboxConsuming map[string]bool
-	// inboxQueued：已投递到某运行轮 `inboxCh`、等引擎消费的插话项（id → true）。
+	// inboxQueued：已投递到某运行轮 `inboxCh`、等运行轮消费的插话项（id → true）。
 	// 批量插话（2026-11-01）：相位满足时把该会话全部 pending insert 一次性投递；本表防重复投递
 	// （消费 / 撤回 / 相位退回时摘除）。与 inboxIndex 同锁（inboxMu）。
 	inboxQueued map[string]bool

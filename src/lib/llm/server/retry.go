@@ -397,10 +397,9 @@ func (s *Server) recoverTurnCtx(instanceID, session, turn string, scopes ...faca
 		compressTrigger:   compressTriggerTokensOf(s.prjConfigValues(instanceID, compressTriggerTokensKey)),
 		// 重试/恢复的 turn 强制全量拼接（即使落在"非完整区"范围）。
 		forceFull: true,
-		// 恢复轮标记（A4-P4b-0：恢复轮由引擎执行；断链由
-		// `engineSynthesizeDanglingToolResults` 在 RunTurn 前补齐）。
-		isRecovery:  true,
-		engineInbox: newChatInbox(),
+		// 恢复轮标记（A4-P4b-0：恢复轮走消息 loop；断链由
+		// `synthesizeDanglingToolResults` 在 RunTurn 前补齐）。
+		isRecovery: true,
 		// 系统提示词层（组装结果 Usage.Fixed 的固定开销来源；与 hist 首位同源）。
 		sysPromptText: sc.sysPrompt,
 	}
@@ -409,7 +408,7 @@ func (s *Server) recoverTurnCtx(instanceID, session, turn string, scopes ...faca
 	if nextRunMax > 0 && len(req.Parents) == 0 && sc.kind == "" {
 		tc.nextRunItemID = s.nextRunItemForTurn(instanceID, session, turn)
 	}
-	// 子轮次（父链非空 / 子会话 / 干活子会话）不做自动续写（见 engineRuntimeConfig）。
+	// 子轮次（父链非空 / 子会话 / 干活子会话）不做自动续写（见 autoContinueParams）。
 	tc.autoContinueOff = subTurnNoAutoContinue(req, sc)
 	s.launchTurnLoop(tc)
 	s.mu.Lock()

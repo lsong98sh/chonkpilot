@@ -99,6 +99,35 @@ type sessionStatusCapIn struct {
 	TopSession string   `json:"top_session"`
 }
 
+// sessionPendingOut 是「还有活没跑完」的计数视图（随 session.status 返回）。
+// Known=false → 宿主无法可靠判定（实例未登记 / inbox 读取失败 / 跨用户），此时 idle 恒 false。
+type sessionPendingOut struct {
+	Inbox int  `json:"inbox"` // durable pending（用户排队 / next_run / session_send(queue=true)）
+	Asks  int  `json:"asks"`  // 未答 ask
+	Known bool `json:"known"`
+}
+
+type sessionStatusCapOut struct {
+	plugindata.SessionStatusResult
+	Idle    bool              `json:"idle"`
+	Busy    bool              `json:"busy"`
+	Pending sessionPendingOut `json:"pending"`
+}
+
+// sessionIdle 是严格空闲判定：不忙、无待消费输入、无未答 ask，且最新轮不是 running/unknown。
+// not_started 视为空闲（没有在跑的东西）；unknown 保守视为非空闲。
+// 自动巡检（「idle 才发下一轮」）只应以本字段为准，不要自己拼 state/pending。
+func sessionIdle(state string, busy, pendingKnown bool, inbox, asks int) bool {
+	if !pendingKnown || busy || inbox > 0 || asks > 0 {
+		return false
+	}
+	switch state {
+	case "running", "unknown":
+		return false
+	}
+	return true
+}
+
 func (s *Server) sessionBrowseCap(ctx context.Context, sess *pluginbridge.Session, args json.RawMessage) (any, error) {
 	if s.pluginData == nil {
 		return nil, &pluginbridge.Error{Code: pluginbridge.CodeMethodNotFound, Msg: "会话查询能力未装配"}
@@ -158,7 +187,7 @@ func (s *Server) sessionStatusCap(ctx context.Context, sess *pluginbridge.Sessio
 		wait = 600
 	}
 	mode := s.sessionCrossUserMode(in.InstanceID)
-	return s.pluginData.SessionStatus(ctx, plugindata.SessionStatusRequest{
+	res, err := s.pluginData.SessionStatus(ctx, plugindata.SessionStatusRequest{
 		PluginID:    sessionCapPluginID(sess),
 		WorkDir:     workDir,
 		Targets:     in.Targets,
@@ -169,6 +198,27 @@ func (s *Server) sessionStatusCap(ctx context.Context, sess *pluginbridge.Sessio
 		SelfSession: strings.TrimSpace(in.Session),
 		TopSession:  strings.TrimSpace(in.TopSession),
 	})
+	if err != nil {
+		return nil, err
+	}
+	// idle 需要宿主内存态（running 注册表 / durable 排队 / 未答 ask），数据面查不到。
+	out := sessionStatusCapOut{
+		SessionStatusResult: res,
+		Pending:             sessionPendingOut{Inbox: -1, Asks: -1},
+	}
+	if res.Session.CrossUser {
+		return out, nil // 跨用户：运行态/排队不在本实例，无法判定 idle
+	}
+	instanceID := s.resolveInstanceForWorkDir(in.InstanceID, workDir)
+	if instanceID == "" {
+		return out, nil // 实例未登记 → 保守非 idle
+	}
+	out.Busy = s.sessionBusy(instanceID, sessionID)
+	inbox, known := s.pendingInboxCount(instanceID, sessionID)
+	asks := s.pendingAskCountForSession(instanceID, sessionID)
+	out.Pending = sessionPendingOut{Inbox: inbox, Asks: asks, Known: known}
+	out.Idle = sessionIdle(res.State, out.Busy, known, inbox, asks)
+	return out, nil
 }
 
 func (s *Server) sessionReadCap(ctx context.Context, sess *pluginbridge.Session, args json.RawMessage) (any, error) {

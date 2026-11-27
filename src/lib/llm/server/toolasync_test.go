@@ -1,5 +1,5 @@
 // 工具级异步配置（usr 键 `tool_async`）端到端白盒（64 §3 · 36-配置）：
-// 保存/删除 usr 配置 → data-user-config-refresh（既有主题）→ loadExecConfig/reloadToolAsyncOverrides
+// 保存/删除 usr 配置 → data-user-config-refresh（既有主题）→ loadExecConfig/reloadToolOverrides
 // → Config.SetToolAsync → reloadAppContracts（契约重注册 + 既有 gateway/reload）→ tools/list 的
 // _meta.async / _meta.async-threshold **秒级**变化（无需重启）。零新增主题。
 package server

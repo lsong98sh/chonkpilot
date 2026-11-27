@@ -570,7 +570,7 @@ func regInstance(s *Server, id, sessionID string) {
 	_ = s.bus.Publish("instance-register", jb(body))
 }
 
-// putRunningTurn 直接放一条运行 turn（仅 `turnSession` 读 req.Session；不启 LLM 循环）。
+// putRunningTurn 直接放一条运行 turn（仅 `turnCtx` 读 req.Session；不启 LLM 循环）。
 // 构造须带 ctx/life —— `s.Stop` 会 Close 全部登记 turn（生命周期闸门须可关闭）。
 func putRunningTurn(s *Server, turnID, session string) {
 	ctx, cancel := context.WithCancel(context.Background())

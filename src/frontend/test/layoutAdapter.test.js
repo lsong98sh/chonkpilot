@@ -41,6 +41,7 @@ const {
   createLayoutPersist,
   defaultLayoutDoc,
   extractFreeDoc,
+  migrateDoc,
   parseFreeDoc,
   toFreeString,
 } = await import('../../../../chonkpilot-framework/host/web/src/layout/persist.js')
@@ -177,6 +178,30 @@ test('② 零新增主题：openView.js 只用既有 EventNames（无裸 kebab �
   assert.doesNotMatch(src, /from '\.\.\/layout-free\/(stores|config)\//, '适配层不依赖机制层状态')
 })
 
+// 待办已迁为插件（TODO-PLUGIN-1）：framework 顶栏菜单仍只发中性 `kind:'todo'`（不感知插件 id），
+// 由主仓 CodeView 宿主适配层翻译成 `plugin-page:todo:main`；核心内置实现必须已删除。
+test('② 顶栏「待办」= 中性 kind → 插件页（framework 不感知插件 id）', () => {
+  const codeview = CODE('views/codeview/CodeView.vue')
+  assert.match(codeview, /LEGACY_PLUGIN_PAGES/, '须有旧 kind → 插件页的宿主侧映射')
+  assert.match(codeview, /todo:\s*\{\s*plugin:\s*'todo',\s*page:\s*'main'/, '待办菜单应解析为 todo 插件 main 页')
+  assert.match(
+    codeview,
+    /openSpecialTab\(`plugin-page:\$\{legacy\.plugin\}:\$\{legacy\.page\}`/,
+    '映射结果须走既有插件页承载路径（plugin-page:<id>:<page>）',
+  )
+  // framework 菜单仍发中性主题（保持「配置」右侧位置 + v8 迁移不动）。
+  const persist = readFileSync(
+    join(HERE, '../../../../chonkpilot-framework/host/web/src/layout/persist.js'),
+    'utf8',
+  )
+  assert.match(persist, /pmq\('preview-tab-open',\s*\{\s*kind:\s*'todo'\s*\}\)/, 'framework 菜单只发 kind:todo')
+  // 核心实现（view 定义 / 组件 / 数据逻辑 / 文案 / 单测）已迁出主仓。
+  for (const rel of ['views/todo', 'utils/todo.js', 'api/todo.js', 'locales/zh-CN/todo.json', 'locales/en-US/todo.json']) {
+    assert.equal(existsSync(join(HERE, '..', 'src', rel)), false, `${rel} 应已迁到插件仓`)
+  }
+  assert.equal(definitionOf('todo'), null, 'todo 不再是内置 view')
+})
+
 /* ═══════════════ ③ 持久化（§3.9 · P3③） ═══════════════ */
 
 test('③ 默认文档 = 现布局等价结构（row[column[row[explorer|preview], row[session-tree|session-chat]] | chat]）', () => {
@@ -264,6 +289,37 @@ test('③ 默认文档：五区结构 + 默认栏 / 抽屉（legacy 迁移已删
   assert.ok(doc.statusbar.items.length > 0, '默认状态栏条目')
   assert.ok(doc.drawers.length > 0, '默认抽屉示例')
   assert.equal(doc.version, DOC_VERSION)
+})
+
+// v8（2026-11-24）：旧存档只缺「待办」菜单 → 逐项插入（不整体替换，保住用户栏定制）。
+test('③ v8 迁移：在「配置」后插入「待办」，保留用户自定义条目且幂等', () => {
+  const doc = defaultLayoutDoc()
+  doc.version = 7 // 模拟 v7 存档
+  const items = doc.topToolbar.items
+  const todoIdx = items.findIndex((it) => it.id === 'tb_todo')
+  assert.ok(todoIdx >= 0, '默认栏必须含待办菜单')
+  items.splice(todoIdx, 1)
+  items.push({
+    id: 'user_custom', kind: 'button', zone: 'left', label: '自定', icon: 'star-filled',
+    style: 'icon', visible: true, command: { type: 'publish-mq', topic: 'theme-select', payload: {} },
+  })
+
+  const migrated = migrateDoc(doc)
+  assert.equal(migrated.version, DOC_VERSION)
+  const ids = migrated.topToolbar.items.map((it) => it.id)
+  assert.equal(ids[ids.indexOf('tb_settings') + 1], 'tb_todo', '待办应紧跟配置')
+  assert.ok(ids.includes('user_custom'), '用户自定义条目必须保留')
+
+  // 幂等：再迁一次不重复插入
+  const again = migrateDoc(migrated)
+  assert.deepEqual(again.topToolbar.items.map((it) => it.id), ids)
+
+  // 找不到配置菜单（用户删过）→ 追加到栏尾，不丢条目
+  const noSettings = defaultLayoutDoc()
+  noSettings.version = 7
+  noSettings.topToolbar.items = noSettings.topToolbar.items.filter((it) => it.id !== 'tb_todo' && it.id !== 'tb_settings')
+  const appended = migrateDoc(noSettings)
+  assert.equal(appended.topToolbar.items.at(-1).id, 'tb_todo')
 })
 
 test('③ parseFreeDoc / extractFreeDoc：合法解析、非法回落 null（§6 不静默丢库）', () => {

@@ -445,7 +445,7 @@ p.MCPHot("codegraph_symbol_search", "vfts_query")
 | `llm.before_start` | `plugin.filter.register` | 可 replace/drop |
 | `llm.before_send` | 同上 | 可改写消息 |
 | `llm.before_simple` | 同上 | `llm-simple` 前 |
-| `tool.before_call` | 同上 / 工具 `pre_hook_subject` | 失败 = 拒绝调用 |
+| `tool.before_call` | 同上 / 工具 `pre_hook_subject` / **server 级** `mcp.pre_hook_subject`（manifest） | 失败 = 拒绝调用 |
 | 事件 | `plugin.subscribe` | 异步观察 |
 
 ### 6.3 LLM

@@ -75,7 +75,7 @@ func TestOnSessionRunningList(t *testing.T) {
 func TestOnSessionRunningListToolNames(t *testing.T) {
 	s := &Server{
 		busy:  runner.NewRegistry[string](),
-		turns: runner.NewRegistry[turnSession](),
+		turns: runner.NewRegistry[*turnCtx](),
 		asks:  runner.NewRegistry[*askWaiter](),
 	}
 	key := instKey("ins-a", "sess-1")

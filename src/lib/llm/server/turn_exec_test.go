@@ -1,4 +1,4 @@
-// chat 引擎执行一整轮 turn（MOD-1 A4-P4b：引擎为唯一执行路径）：行为用例。
+// Chat 消息 loop 执行一整轮 turn（唯一执行路径）：行为用例。
 //
 // 全部用例 mq 驱动（session-send / session-cancel / inbox-add / session-ask-reply /
 // mcp-tasks-report）+ 监听断言（session-receive / session-complete / task-*）。
@@ -27,8 +27,8 @@ import (
 	"github.com/lsong98sh/chonkpilot-agent/chat"
 )
 
-// engineReceiveText 拼接一次轮次内 `llm-receive` 的文本增量（type=text；忽略 complete / retry）。
-func engineReceiveText(evs []map[string]any) string {
+// receiveText 拼接一次轮次内 `llm-receive` 的文本增量（type=text；忽略 complete / retry）。
+func receiveText(evs []map[string]any) string {
 	var b strings.Builder
 	for _, e := range evs {
 		if _, isComplete := e["status"]; isComplete {
@@ -46,8 +46,8 @@ func engineReceiveText(evs []map[string]any) string {
 	return b.String()
 }
 
-// engineCompleteView 取 `llm-complete` 的比对口径（status / finish_reason / text / code / message）。
-func engineCompleteView(c map[string]any) string {
+// completeView 取 `llm-complete` 的比对口径（status / finish_reason / text / code / message）。
+func completeView(c map[string]any) string {
 	if c == nil {
 		return "<nil>"
 	}
@@ -55,8 +55,8 @@ func engineCompleteView(c map[string]any) string {
 		c["status"], c["finish_reason"], str(c["text"]), c["code"], c["message"], c["retryable"])
 }
 
-// engineTurnRecord 是一次「一轮 turn」的等价口径快照。
-type engineTurnRecord struct {
+// turnRecord 是一次「一轮 turn」的等价口径快照。
+type turnRecord struct {
 	msgs     []string
 	toolRows []string
 	tasks    []string
@@ -65,8 +65,8 @@ type engineTurnRecord struct {
 	events   []map[string]any
 }
 
-// engineTurnMsgDigest 取落库消息序列的比对口径（读侧归一后的 role / kind / content / 工具调用）。
-func engineTurnMsgDigest(t *testing.T, s *Server, turn string) []string {
+// turnMsgDigest 取落库消息序列的比对口径（读侧归一后的 role / kind / content / 工具调用）。
+func turnMsgDigest(t *testing.T, s *Server, turn string) []string {
 	t.Helper()
 	msgs := newSessionStore(s.bus, "ins-test").LoadMessages(turn)
 	out := make([]string, 0, len(msgs))
@@ -81,8 +81,8 @@ func engineTurnMsgDigest(t *testing.T, s *Server, turn string) []string {
 	return out
 }
 
-// engineTurnToolRows 取 role=tool 行的「主键形状 + 终态」（同一行断言：行数 + tool_call_status）。
-func engineTurnToolRows(t *testing.T, turn string) []string {
+// turnToolRows 取 role=tool 行的「主键形状 + 终态」（同一行断言：行数 + tool_call_status）。
+func turnToolRows(t *testing.T, turn string) []string {
 	t.Helper()
 	out := make([]string, 0, 2)
 	for _, r := range toolRowsOf(t, turn) {
@@ -91,9 +91,9 @@ func engineTurnToolRows(t *testing.T, turn string) []string {
 	return out
 }
 
-// engineTurnTaskDigest 取任务树事件的比对口径（started / done 的 tool + kind + 终态，排序后）。
+// turnTaskDigest 取任务树事件的比对口径（started / done 的 tool + kind + 终态，排序后）。
 // 任务 id / started_at 随运行变化，不进比对。
-func engineTurnTaskDigest(te *taskEvents) []string {
+func turnTaskDigest(te *taskEvents) []string {
 	te.mu.Lock()
 	defer te.mu.Unlock()
 	out := make([]string, 0, len(te.started)+len(te.done))
@@ -117,7 +117,7 @@ func resetTaskManagerForEngineTest(t *testing.T, s *Server) {
 
 // runEngineTurnCase 跑一轮并返回口径快照。drive 负责发送首条输入与后续回执。
 func runEngineTurnCase(t *testing.T, s *Server, session, turn string,
-	drive func(session, turn string, log *eventLog)) engineTurnRecord {
+	drive func(session, turn string, log *eventLog)) turnRecord {
 	t.Helper()
 	resetTaskManagerForEngineTest(t, s)
 	te := watchTasks(t, s.bus)
@@ -140,26 +140,26 @@ func runEngineTurnCase(t *testing.T, s *Server, session, turn string,
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return engineTurnRecord{
-		msgs:     engineTurnMsgDigest(t, s, turn),
-		toolRows: engineTurnToolRows(t, turn),
-		tasks:    engineTurnTaskDigest(te),
-		recv:     engineReceiveText(evs),
-		complete: engineCompleteView(lastComplete(evs)),
+	return turnRecord{
+		msgs:     turnMsgDigest(t, s, turn),
+		toolRows: turnToolRows(t, turn),
+		tasks:    turnTaskDigest(te),
+		recv:     receiveText(evs),
+		complete: completeView(lastComplete(evs)),
 		events:   evs,
 	}
 }
 
-// engineTextTurn 发送一条用户消息（普通文本轮 / 工具轮的首条输入）。
-func engineTextTurn(s *Server, session, turn, content string) {
+// sendTextTurn 发送一条用户消息（普通文本轮 / 工具轮的首条输入）。
+func sendTextTurn(s *Server, session, turn, content string) {
 	s.bus.Publish("session-send", jb(map[string]any{
 		"instance_id": "ins-test", "session": session, "turn": turn,
 		"type": "text-user", "content": content,
 	}))
 }
 
-// engineWaitEvent 轮询事件日志直到 cond 命中（兜底超时失败）。
-func engineWaitEvent(t *testing.T, log *eventLog, what string, cond func(map[string]any) bool) map[string]any {
+// waitEvent 轮询事件日志直到 cond 命中（兜底超时失败）。
+func waitEvent(t *testing.T, log *eventLog, what string, cond func(map[string]any) bool) map[string]any {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
@@ -174,18 +174,14 @@ func engineWaitEvent(t *testing.T, log *eventLog, what string, cond func(map[str
 	return nil
 }
 
-// TestEngineTurnText：纯文本轮（user → assistant）由引擎执行：落库两条、终态 complete。
-func TestEngineTurnText(t *testing.T) {
+// TestTurnText：纯文本轮（user → assistant）由消息 loop 执行：落库两条、终态 complete。
+func TestTurnText(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
 
-	before := engineTurnCalls.Load()
 	rec := runEngineTurnCase(t, s, "s-et-text", "t-et-text",
-		func(session, turn string, _ *eventLog) { engineTextTurn(s, session, turn, "hello") })
-	if got := engineTurnCalls.Load() - before; got != 1 {
-		t.Fatalf("应恰好由引擎执行 1 轮（calls=%d）", got)
-	}
+		func(session, turn string, _ *eventLog) { sendTextTurn(s, session, turn, "hello") })
 
 	if len(rec.msgs) != 2 {
 		t.Fatalf("纯文本轮落库消息数=%d want 2：%v", len(rec.msgs), rec.msgs)
@@ -195,14 +191,14 @@ func TestEngineTurnText(t *testing.T) {
 	}
 }
 
-// TestEngineTurnSyncTool：同步工具轮（tool_call → 同步结果 → 文本）。
+// TestTurnSyncTool：同步工具轮（tool_call → 同步结果 → 文本）。
 // 断言：任务树 started/completed、running+result 同一行、聚合回喂、终态。
-func TestEngineTurnSyncTool(t *testing.T) {
+func TestTurnSyncTool(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
 
-	drive := func(session, turn string, _ *eventLog) { engineTextTurn(s, session, turn, "sync tool please") }
+	drive := func(session, turn string, _ *eventLog) { sendTextTurn(s, session, turn, "sync tool please") }
 	rec := runEngineTurnCase(t, s, "s-et-sync", "t-et-sync", drive)
 
 	if len(rec.toolRows) != 1 || rec.toolRows[0] != "tc-sync|completed" {
@@ -220,13 +216,13 @@ func TestEngineTurnSyncTool(t *testing.T) {
 	}
 }
 
-// TestEngineTurnAsyncTool：异步工具轮（gateway 返回 pending → 轮内等待 → 生产回执路径投递 → 续轮）。
-func TestEngineTurnAsyncTool(t *testing.T) {
+// TestTurnAsyncTool：异步工具轮（gateway 返回 pending → 轮内等待 → 生产回执路径投递 → 续轮）。
+func TestTurnAsyncTool(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
 
-	drive := func(session, turn string, _ *eventLog) { engineTextTurn(s, session, turn, "async tool please") }
+	drive := func(session, turn string, _ *eventLog) { sendTextTurn(s, session, turn, "async tool please") }
 	rec := runEngineTurnCase(t, s, "s-et-async", "t-et-async", drive)
 
 	if len(rec.toolRows) != 1 || rec.toolRows[0] != "tc-1|completed" {
@@ -255,16 +251,16 @@ func waitAskPlaceholder(t *testing.T, turn string) {
 	t.Fatalf("ask 占位 tool-result 未落库：%v", toolRowsOf(t, turn))
 }
 
-// TestEngineTurnAskArgError：ask_user 参数错误（空 question）必须落 failed + 任务节点 error，
+// TestTurnAskArgError：ask_user 参数错误（空 question）必须落 failed + 任务节点 error，
 // 不能因为「ask 占位跳过落库/done」而永久停在 running（MCP isError 路径）。
-func TestEngineTurnAskArgError(t *testing.T) {
+func TestTurnAskArgError(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
 
 	const session, turn = "s-et-askerr", "t-et-askerr"
 	rec := runEngineTurnCase(t, s, session, turn,
-		func(session, turn string, _ *eventLog) { engineTextTurn(s, session, turn, "ask error please") })
+		func(session, turn string, _ *eventLog) { sendTextTurn(s, session, turn, "ask error please") })
 
 	if len(rec.toolRows) != 1 || rec.toolRows[0] != "tc-askerr|failed" {
 		t.Fatalf("参数错误应恰一行且终态 failed：%v", rec.toolRows)
@@ -284,17 +280,17 @@ func TestEngineTurnAskArgError(t *testing.T) {
 	}
 }
 
-// TestEngineTurnAskTaskStop：task_stop 命中 ask_user 任务节点 → 撤销提问（LLM 是 task_stop 的
+// TestTurnAskTaskStop：task_stop 命中 ask_user 任务节点 → 撤销提问（LLM 是 task_stop 的
 // 调用方）：tool 行 cancelled + 任务节点 cancelled + 摘除 ask/批次，且不向 LLM 投递答复消息。
-func TestEngineTurnAskTaskStop(t *testing.T) {
+func TestTurnAskTaskStop(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
 
 	const session, turn = "s-et-askstop", "t-et-askstop"
 	drive := func(session, turn string, log *eventLog) {
-		engineTextTurn(s, session, turn, "ask please")
-		engineWaitEvent(t, log, "ask-user", func(ev map[string]any) bool {
+		sendTextTurn(s, session, turn, "ask please")
+		waitEvent(t, log, "ask-user", func(ev map[string]any) bool {
 			return str(ev["ask_id"]) != ""
 		})
 		waitAskPlaceholder(t, turn)
@@ -336,17 +332,17 @@ func TestEngineTurnAskTaskStop(t *testing.T) {
 	}
 }
 
-// TestEngineTurnAsk：ask 轮（AskUser S4：ask_user 立即返回占位结果，本轮不阻塞；
+// TestTurnAsk：ask 轮（AskUser S4：ask_user 立即返回占位结果，本轮不阻塞；
 // 答复在轮后作为用户消息投递；任务节点在答复到达时 done；tool-result 只写“已回复”标记）。
-func TestEngineTurnAsk(t *testing.T) {
+func TestTurnAsk(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
 
 	const session, turn = "s-et-ask", "t-et-ask"
 	drive := func(session, turn string, log *eventLog) {
-		engineTextTurn(s, session, turn, "ask please")
-		ask := engineWaitEvent(t, log, "ask-user", func(ev map[string]any) bool {
+		sendTextTurn(s, session, turn, "ask please")
+		ask := waitEvent(t, log, "ask-user", func(ev map[string]any) bool {
 			return str(ev["ask_id"]) != ""
 		})
 		// 未答复前：DB tool 行是「等待回复」占位（快速转异步）。
@@ -409,17 +405,17 @@ func waitAskAnswerDelivered(t *testing.T, s *Server, session, skipTurn, want str
 	return ""
 }
 
-// TestEngineTurnAskResolve：「聊一聊」后点「完成」——原 ask_user 的 tool-result 就地更新为
+// TestTurnAskResolve：「聊一聊」后点「完成」——原 ask_user 的 tool-result 就地更新为
 // 「参考后续的聊天记录」，任务节点 done，ask 摘除；**不向 LLM 投递任何消息**（不新起轮）。
-func TestEngineTurnAskResolve(t *testing.T) {
+func TestTurnAskResolve(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
 
 	const session, turn = "s-et-resolve", "t-et-resolve"
 	drive := func(session, turn string, log *eventLog) {
-		engineTextTurn(s, session, turn, "ask please")
-		ask := engineWaitEvent(t, log, "ask-user", func(ev map[string]any) bool {
+		sendTextTurn(s, session, turn, "ask please")
+		ask := waitEvent(t, log, "ask-user", func(ev map[string]any) bool {
 			return str(ev["ask_id"]) != ""
 		})
 		// 完成前：tool 行是「等待回复」占位。
@@ -470,8 +466,8 @@ func TestEngineTurnAskResolve(t *testing.T) {
 	}
 }
 
-// engineInsertLLM 是插话用例的确定性 LLM 桩：慢工具（手动 pending）/ 插话回答 / 收尾回答。
-func engineInsertLLM(t *testing.T) *httptest.Server {
+// insertLLMStub 是插话用例的确定性 LLM 桩：慢工具（手动 pending）/ 插话回答 / 收尾回答。
+func insertLLMStub(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -499,13 +495,13 @@ func engineInsertLLM(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// TestEngineTurnInsert：工具等待期间插话（insert → 插入帧执行 → 恢复等回执 → 续轮）。
-func TestEngineTurnInsert(t *testing.T) {
-	llm := engineInsertLLM(t)
+// TestTurnInsert：工具等待期间插话（insert → 插入帧执行 → 恢复等回执 → 续轮）。
+func TestTurnInsert(t *testing.T) {
+	llm := insertLLMStub(t)
 	s := newTestServer(t, llm)
 
 	drive := func(session, turn string, log *eventLog) {
-		engineTextTurn(s, session, turn, "请用慢工具")
+		sendTextTurn(s, session, turn, "请用慢工具")
 		waitInsertable(t, s, session) // 工具等待期（pending 已登记）
 		// 2026-11-01 语义：插话是用户显式动作（insert=true），不再按相位自动插话。
 		// 依据 docs/spec/60-reference/61-消息一览.md `llm-inbox-add`。
@@ -514,7 +510,7 @@ func TestEngineTurnInsert(t *testing.T) {
 			t.Fatalf("工具等待期应分类为 insert：%+v", res)
 		}
 		// 插入帧跑完（广播插话回答）后再投递工具回执。
-		engineWaitEvent(t, log, "insert answer", func(ev map[string]any) bool {
+		waitEvent(t, log, "insert answer", func(ev map[string]any) bool {
 			if str(ev["type"]) != NotifyTypeText {
 				return false
 			}
@@ -538,8 +534,8 @@ func TestEngineTurnInsert(t *testing.T) {
 	}
 }
 
-// TestEngineTurnLength：length 截断（关闭自动续写）→ incomplete + 中断提示；半截正文落库。
-func TestEngineTurnLength(t *testing.T) {
+// TestTurnLength：length 截断（关闭自动续写）→ incomplete + 中断提示；半截正文落库。
+func TestTurnLength(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
@@ -557,7 +553,7 @@ func TestEngineTurnLength(t *testing.T) {
 		t.Fatalf("前置条件不成立：usr autoContinue 未关闭（%v）", cfg["autoContinue"])
 	}
 
-	drive := func(session, turn string, _ *eventLog) { engineTextTurn(s, session, turn, "length please") }
+	drive := func(session, turn string, _ *eventLog) { sendTextTurn(s, session, turn, "length please") }
 	rec := runEngineTurnCase(t, s, "s-et-len", "t-et-len", drive)
 
 	if !strings.Contains(rec.complete, "status=incomplete") || !strings.Contains(rec.complete, "finish=length") {
@@ -590,8 +586,8 @@ func TestEngineTurnLength(t *testing.T) {
 	}
 }
 
-// TestEngineTurnCancel：llm-cancel → interrupted。
-func TestEngineTurnCancel(t *testing.T) {
+// TestTurnCancel：llm-cancel → interrupted。
+func TestTurnCancel(t *testing.T) {
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			w.WriteHeader(http.StatusOK)
@@ -605,26 +601,22 @@ func TestEngineTurnCancel(t *testing.T) {
 	defer llm.Close()
 	s := newTestServer(t, llm)
 
-	before := engineTurnCalls.Load()
 	startTurn(t, s, "s-et-cancel", "t-et-cancel")
 	log := watchSessionEvents(t, s.bus, "t-et-cancel")
-	engineTextTurn(s, "s-et-cancel", "t-et-cancel", "slow stream")
+	sendTextTurn(s, "s-et-cancel", "t-et-cancel", "slow stream")
 	time.Sleep(300 * time.Millisecond) // 进入挂起的 LLM 请求
 	s.bus.Publish("session-cancel", jb(map[string]any{
 		"instance_id": "ins-test", "session": "s-et-cancel", "turn": "t-et-cancel",
 	}))
 	evs := waitComplete(t, log, 8*time.Second)
-	complete := engineCompleteView(lastComplete(evs))
-	if got := engineTurnCalls.Load() - before; got != 1 {
-		t.Fatalf("应恰好由引擎执行 1 轮（calls=%d）", got)
-	}
+	complete := completeView(lastComplete(evs))
 	if !strings.Contains(complete, "status=interrupted") {
 		t.Fatalf("取消应收敛到 interrupted：%s", complete)
 	}
 }
 
-// TestEngineTurnSubChat：子会话（kind=sub_chat）由引擎执行：落库消息 / 终态正常。
-func TestEngineTurnSubChat(t *testing.T) {
+// TestTurnSubChat：子会话（kind=sub_chat）由消息 loop 执行：落库消息 / 终态正常。
+func TestTurnSubChat(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
@@ -639,27 +631,23 @@ func TestEngineTurnSubChat(t *testing.T) {
 	// 一树一库：子会话沿用父会话的对话 → 先建父会话（主会话，自举回带 dialog_id）。
 	ensureTestSession(t, s, "s-et-top", facade.SessionEnsureRequest{})
 	ensure("s-et-sub")
-	drive := func(session, turn string, _ *eventLog) { engineTextTurn(s, session, turn, "hello") }
+	drive := func(session, turn string, _ *eventLog) { sendTextTurn(s, session, turn, "hello") }
 
-	before := engineTurnCalls.Load()
 	rec := runEngineTurnCase(t, s, "s-et-sub", "t-et-sub", drive)
-	if got := engineTurnCalls.Load() - before; got != 1 {
-		t.Fatalf("子聊天应由引擎执行（calls=%d）", got)
-	}
 	if !strings.Contains(rec.complete, "status=complete") {
 		t.Fatalf("子聊天轮应正常完成：%s", rec.complete)
 	}
 }
 
-// TestEngineTurnRecoveryAlwaysEngine：恢复轮（recoverTurnCtx）**始终**由引擎执行 ——
-// ① 只有 user 消息 → 引擎；② 已存在 assistant（半途中断）→ **同样**引擎（不按消息形态分流）。
-func TestEngineTurnRecoveryAlwaysEngine(t *testing.T) {
+// TestRecoveryAlwaysAgentRuntime：恢复轮（recoverTurnCtx）**始终**走消息 loop ——
+// ① 只有 user 消息 → loop；② 已存在 assistant（半途中断）→ **同样** loop（不按消息形态分流）。
+func TestRecoveryAlwaysAgentRuntime(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
 	registerTestInstance(t, s)
 
-	// ① 只有 user 消息 → 引擎（等首输入，不产生终态；Close 收尾）。
+	// ① 只有 user 消息 → loop（等首输入，不产生终态；Close 收尾）。
 	st := newSessionStore(s.bus, "ins-test")
 	// 一树一库：先幂等建会话（自举拿 dialog_id），轮次/消息才能按对话落库。
 	if err := st.EnsureSession("s-rec-user"); err != nil {
@@ -671,24 +659,15 @@ func TestEngineTurnRecoveryAlwaysEngine(t *testing.T) {
 	if _, err := st.AppendFullKeyed("t-rec-user", ChatMsg{Role: "user", Kind: "text", Content: "hi"}, ""); err != nil {
 		t.Fatalf("AppendFullKeyed: %v", err)
 	}
-	before := engineTurnCalls.Load()
 	tc := s.recoverTurnCtx("ins-test", "s-rec-user", "t-rec-user")
 	if !tc.isRecovery {
 		tc.Close()
 		t.Fatalf("恢复轮应标记 isRecovery（isRecovery=%v）", tc.isRecovery)
 	}
-	// 引擎已进入（runEngineLoop 计数 +1，等待首输入）。
-	deadline := time.Now().Add(2 * time.Second)
-	for engineTurnCalls.Load()-before == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := engineTurnCalls.Load() - before; got != 1 {
-		tc.Close()
-		t.Fatalf("恢复轮应进入引擎（calls=%d）", got)
-	}
+	// loop 已起（等待首输入，不产生终态）。
 	tc.Close()
 
-	// ② 已有 assistant（半途中断）→ 恢复轮**仍由引擎执行**。
+	// ② 已有 assistant（半途中断）→ 恢复轮**仍走消息 loop**。
 	if err := st.EnsureSession("s-rec-asst"); err != nil {
 		t.Fatalf("EnsureSession: %v", err)
 	}
@@ -703,19 +682,10 @@ func TestEngineTurnRecoveryAlwaysEngine(t *testing.T) {
 			t.Fatalf("AppendFullKeyed: %v", err)
 		}
 	}
-	before = engineTurnCalls.Load()
 	tc2 := s.recoverTurnCtx("ins-test", "s-rec-asst", "t-rec-asst")
 	if !tc2.isRecovery {
 		tc2.Close()
 		t.Fatalf("含 assistant 的恢复轮也应标记 isRecovery（isRecovery=%v）", tc2.isRecovery)
-	}
-	deadline = time.Now().Add(2 * time.Second)
-	for engineTurnCalls.Load()-before == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := engineTurnCalls.Load() - before; got != 1 {
-		tc2.Close()
-		t.Fatalf("半途恢复轮应由引擎执行（calls=%d）", got)
 	}
 	tc2.Close()
 }
@@ -799,10 +769,10 @@ func llmRequestToolMsg(msgs []ChatMsg, callID string) *ChatMsg {
 	return nil
 }
 
-// TestEngineTurnRecoveryMidTurn：半途恢复（已落库 user + assistant(tool_calls) + tool(completed)）——
-// 恢复轮由引擎执行：上下文种子含**这三条** → 只从历史继续下一次 LLM 调用，**不重复派发**已完成工具
+// TestTurnRecoveryMidTurn：半途恢复（已落库 user + assistant(tool_calls) + tool(completed)）——
+// 恢复轮走消息 loop：上下文种子含**这三条** → 只从历史继续下一次 LLM 调用，**不重复派发**已完成工具
 // → 终态 / 落库与「同一历史 + 同一『继续』输入」的新建轮逐项一致。
-func TestEngineTurnRecoveryMidTurn(t *testing.T) {
+func TestTurnRecoveryMidTurn(t *testing.T) {
 	rec := &llmRecorder{}
 	llm := httptest.NewServer(http.HandlerFunc(rec.handler))
 	defer llm.Close()
@@ -814,7 +784,6 @@ func TestEngineTurnRecoveryMidTurn(t *testing.T) {
 	appendRecoveryMidTurnHistory(t, st, "t-rec-mid", "读取 a.txt", "tc-rec-mid", true)
 
 	// ① 恢复轮：落库历史 → recoverTurnCtx → 「继续」 → 终态。
-	before := engineTurnCalls.Load()
 	recLog := watchSessionEvents(t, s.bus, "t-rec-mid")
 	tc := s.recoverTurnCtx("ins-test", "s-rec-mid", "t-rec-mid")
 	t.Cleanup(tc.Close)
@@ -823,9 +792,6 @@ func TestEngineTurnRecoveryMidTurn(t *testing.T) {
 	}
 	tc.FeedContinue("继续")
 	recEvs := waitComplete(t, recLog, 15*time.Second)
-	if got := engineTurnCalls.Load() - before; got != 1 {
-		t.Fatalf("恢复轮应恰好由引擎执行 1 次（calls=%d）", got)
-	}
 	if c := lastComplete(recEvs); c == nil || c["status"] != "complete" {
 		t.Fatalf("恢复轮应正常完成：%+v", recEvs)
 	}
@@ -841,7 +807,7 @@ func TestEngineTurnRecoveryMidTurn(t *testing.T) {
 	if tm := llmRequestToolMsg(reqs[0], "tc-rec-mid"); tm == nil || tm.Content != "file content" {
 		t.Fatalf("tool 结果应原样进入上下文：%+v", tm)
 	}
-	// 不重复派发已完成工具（引擎只从历史继续；派发会经 gateway 的 mcp-tools-call）。
+	// 不重复派发已完成工具（运行轮只从历史继续；派发会经 gateway 的 mcp-tools-call）。
 	if n := len(tcalls.callsOf("core_file_read")); n != 0 {
 		t.Fatalf("恢复轮不得重复派发已完成工具（gateway calls=%d）", n)
 	}
@@ -856,22 +822,22 @@ func TestEngineTurnRecoveryMidTurn(t *testing.T) {
 	tcManual.FeedContinue("继续")
 	manualEvs := waitComplete(t, manualLog, 15*time.Second)
 
-	if got, want := strings.Join(engineTurnMsgDigest(t, s, "t-rec-mid"), "\n"),
-		strings.Join(engineTurnMsgDigest(t, s, "t-rec-manual"), "\n"); got != want {
+	if got, want := strings.Join(turnMsgDigest(t, s, "t-rec-mid"), "\n"),
+		strings.Join(turnMsgDigest(t, s, "t-rec-manual"), "\n"); got != want {
 		t.Fatalf("恢复轮落库应与新建轮「继续」一致\n恢复=%v\n新建=%v", got, want)
 	}
-	if got, want := engineCompleteView(lastComplete(recEvs)), engineCompleteView(lastComplete(manualEvs)); got != want {
+	if got, want := completeView(lastComplete(recEvs)), completeView(lastComplete(manualEvs)); got != want {
 		t.Fatalf("恢复轮终态应与新建轮「继续」一致\n恢复=%s\n新建=%s", got, want)
 	}
-	if rows := engineTurnToolRows(t, "t-rec-mid"); len(rows) != 1 || rows[0] != "tc-rec-mid|completed" {
+	if rows := turnToolRows(t, "t-rec-mid"); len(rows) != 1 || rows[0] != "tc-rec-mid|completed" {
 		t.Fatalf("恢复轮 tool 行应保持既有 completed 单行：%v", rows)
 	}
 }
 
-// TestEngineTurnRecoveryDanglingCall：断链恢复（assistant tool_calls **无** tool 行，模拟清理未覆盖）——
-// 引擎在 RunTurn 前显式合成一条 `role=tool` / `tool_call_status=interrupted`（文案同生产 cleanup 占位）
+// TestTurnRecoveryDanglingCall：断链恢复（assistant tool_calls **无** tool 行，模拟清理未覆盖）——
+// 运行轮在 runAgentLoop 前显式合成一条 `role=tool` / `tool_call_status=interrupted`（文案同生产 cleanup 占位）
 // 并落库，随后正常续跑；不得 panic / 死循环、不得把断链直接发给 LLM。
-func TestEngineTurnRecoveryDanglingCall(t *testing.T) {
+func TestTurnRecoveryDanglingCall(t *testing.T) {
 	rec := &llmRecorder{}
 	llm := httptest.NewServer(http.HandlerFunc(rec.handler))
 	defer llm.Close()
@@ -882,16 +848,12 @@ func TestEngineTurnRecoveryDanglingCall(t *testing.T) {
 	st := newSessionStore(s.bus, "ins-test")
 	appendRecoveryMidTurnHistory(t, st, "t-rec-dang", "读取 b.txt", "tc-rec-dang", false)
 
-	before := engineTurnCalls.Load()
 	log := watchSessionEvents(t, s.bus, "t-rec-dang")
 	tc := s.recoverTurnCtx("ins-test", "s-rec-dang", "t-rec-dang")
 	t.Cleanup(tc.Close)
 	tc.FeedContinue("继续")
 	evs := waitComplete(t, log, 15*time.Second)
 
-	if got := engineTurnCalls.Load() - before; got != 1 {
-		t.Fatalf("断链恢复轮应由引擎执行（calls=%d）", got)
-	}
 	if c := lastComplete(evs); c == nil || c["status"] != "complete" {
 		t.Fatalf("断链恢复轮应正常完成（不 panic / 不死循环）：%+v", evs)
 	}
@@ -904,7 +866,7 @@ func TestEngineTurnRecoveryDanglingCall(t *testing.T) {
 	if got := persist.Sval(rows[0]["tool_call_status"]); got != persist.ToolStatusInterrupted {
 		t.Fatalf("合成 tool 行状态=%q want %q", got, persist.ToolStatusInterrupted)
 	}
-	if !strings.Contains(persist.Sval(rows[0]["content"]), engineInterruptedToolText) {
+	if !strings.Contains(persist.Sval(rows[0]["content"]), interruptedToolText) {
 		t.Fatalf("合成 tool 行内容应含生产占位文案：%q", persist.Sval(rows[0]["content"]))
 	}
 
@@ -924,20 +886,20 @@ func TestEngineTurnRecoveryDanglingCall(t *testing.T) {
 	}
 }
 
-// TestEngineTurnSameTurnContinue：同轮次继续（llm-start{continue:true} + text-user）——首输入以
+// TestTurnSameTurnContinue：同轮次继续（llm-start{continue:true} + text-user）——首输入以
 // Kind=continue 落库、上下文 = 本轮既有消息 + 全部历史。
-func TestEngineTurnSameTurnContinue(t *testing.T) {
+func TestTurnSameTurnContinue(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
 
-	run := func(session, turn string) engineTurnRecord {
+	run := func(session, turn string) turnRecord {
 		t.Helper()
 		resetTaskManagerForEngineTest(t, s)
 		te := watchTasks(t, s.bus)
 		startTurn(t, s, session, turn)
 		log := watchSessionEvents(t, s.bus, turn)
-		engineTextTurn(s, session, turn, "hello")
+		sendTextTurn(s, session, turn, "hello")
 		waitComplete(t, log, 15*time.Second)
 		waitTurnIdle(t, s, session)
 
@@ -949,14 +911,14 @@ func TestEngineTurnSameTurnContinue(t *testing.T) {
 			t.Fatalf("continue llm-start rejected: %+v", res)
 		}
 		log2 := watchSessionEvents(t, s.bus, turn)
-		engineTextTurn(s, session, turn, "again")
+		sendTextTurn(s, session, turn, "again")
 		evs := waitComplete(t, log2, 15*time.Second)
-		return engineTurnRecord{
-			msgs:     engineTurnMsgDigest(t, s, turn),
-			toolRows: engineTurnToolRows(t, turn),
-			tasks:    engineTurnTaskDigest(te),
-			recv:     engineReceiveText(evs),
-			complete: engineCompleteView(lastComplete(evs)),
+		return turnRecord{
+			msgs:     turnMsgDigest(t, s, turn),
+			toolRows: turnToolRows(t, turn),
+			tasks:    turnTaskDigest(te),
+			recv:     receiveText(evs),
+			complete: completeView(lastComplete(evs)),
 		}
 	}
 	rec := run("s-et-cont", "t-et-cont")
@@ -975,9 +937,9 @@ func TestEngineTurnSameTurnContinue(t *testing.T) {
 	}
 }
 
-// TestEngineTurnImage：msgs 含图片引用 `![a](x.png)` → 图片展开在宿主 ChatOptions（与引擎无关），
+// TestTurnImage：msgs 含图片引用 `![a](x.png)` → 图片展开在宿主 ChatOptions（与运行轮无关），
 // 整轮正常完成且不写 turn_events。
-func TestEngineTurnImage(t *testing.T) {
+func TestTurnImage(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
@@ -996,7 +958,7 @@ func TestEngineTurnImage(t *testing.T) {
 		t.Fatalf("write png: %v", err)
 	}
 
-	drive := func(session, turn string, _ *eventLog) { engineTextTurn(s, session, turn, "look ![a](tmp/up/x.png)") }
+	drive := func(session, turn string, _ *eventLog) { sendTextTurn(s, session, turn, "look ![a](tmp/up/x.png)") }
 	rec := runEngineTurnCase(t, s, "s-et-img", "t-et-img", drive)
 
 	if !strings.Contains(rec.complete, "status=complete") {
@@ -1007,13 +969,13 @@ func TestEngineTurnImage(t *testing.T) {
 	}
 }
 
-// TestEngineTurnEmptyReply：LLM 返回空内容 → 错误终态 EMPTY_REPLY，且不落 assistant。
-func TestEngineTurnEmptyReply(t *testing.T) {
+// TestTurnEmptyReply：LLM 返回空内容 → 错误终态 EMPTY_REPLY，且不落 assistant。
+func TestTurnExecEmptyReply(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
 
-	drive := func(session, turn string, _ *eventLog) { engineTextTurn(s, session, turn, "empty please") }
+	drive := func(session, turn string, _ *eventLog) { sendTextTurn(s, session, turn, "empty please") }
 	rec := runEngineTurnCase(t, s, "s-et-empty", "t-et-empty", drive)
 
 	if !strings.Contains(rec.complete, "status=error") || !strings.Contains(rec.complete, "code=EMPTY_REPLY") ||
@@ -1027,102 +989,14 @@ func TestEngineTurnEmptyReply(t *testing.T) {
 	}
 }
 
-// TestEngineTurnStoreSavePendingToolIdempotent：可选端口 `SavePendingTool` 在**未登记映射**的
-// 独立路径补一行 running；第二次调用不新增行（幂等），行内容 = `{call}` + status=running。
-func TestEngineTurnStoreSavePendingToolIdempotent(t *testing.T) {
-	llm := mockLLMServer()
-	defer llm.Close()
-	s := newTestServer(t, llm)
-
-	const session, turn = "s-et-savepending", "t-et-savepending"
-	startTurn(t, s, session, turn)
-	tc := s.lookupTurn(turn)
-	if tc == nil {
-		t.Fatal("turn ctx not found")
-	}
-	store := &engineTurnStore{tc: tc}
-	call := chat.ToolCall{ID: "tc-savepending", Name: "core_file_read", Arguments: `{"path":"a.txt"}`}
-
-	if err := store.SavePendingTool(context.Background(), call, enginePendingPlaceholder); err != nil {
-		t.Fatalf("SavePendingTool: %v", err)
-	}
-	rows := toolRowsOf(t, turn)
-	if len(rows) != 1 {
-		t.Fatalf("补行后 role=tool 行数=%d want 1：%+v", len(rows), rows)
-	}
-	if st := persist.Sval(rows[0]["tool_call_status"]); st != persist.ToolStatusRunning {
-		t.Fatalf("补行状态=%q want running", st)
-	}
-	content := persist.Sval(rows[0]["content"])
-	if !strings.Contains(content, `"tool_call_id":"tc-savepending"`) ||
-		!strings.Contains(content, `"name":"core_file_read"`) ||
-		!strings.Contains(content, `"path":"a.txt"`) {
-		t.Fatalf("补行 content 应为 call 段（tool_call_id/name/arguments）：%s", content)
-	}
-	if !strings.Contains(content, `"call"`) {
-		t.Fatalf("补行 content 应含 call 段：%s", content)
-	}
-	createdAt := persist.Sval(rows[0]["created_at"])
-
-	// 第二次（映射已登记）→ no-op：不新增行、原行不动。
-	if err := store.SavePendingTool(context.Background(), call, "另一段占位"); err != nil {
-		t.Fatalf("SavePendingTool(second): %v", err)
-	}
-	rows = toolRowsOf(t, turn)
-	if len(rows) != 1 {
-		t.Fatalf("幂等失败：第二次调用后行数=%d want 1：%+v", len(rows), rows)
-	}
-	if got := persist.Sval(rows[0]["created_at"]); got != createdAt {
-		t.Fatalf("幂等失败：原行 created_at 被改 %q → %q", createdAt, got)
-	}
-	if st := persist.Sval(rows[0]["tool_call_status"]); st != persist.ToolStatusRunning {
-		t.Fatalf("幂等失败：状态被改为 %q", st)
-	}
-}
-
-// TestEngineTurnStoreSavePendingToolNoopAfterProductionRunning：生产链路已 `persistToolRunning`
-// （Dispatcher 派发前落 running + 登记映射）→ `SavePendingTool` 必须 no-op（不重复插行）。
-func TestEngineTurnStoreSavePendingToolNoopAfterProductionRunning(t *testing.T) {
-	llm := mockLLMServer()
-	defer llm.Close()
-	s := newTestServer(t, llm)
-
-	const session, turn = "s-et-savepending-noop", "t-et-savepending-noop"
-	startTurn(t, s, session, turn)
-	tc := s.lookupTurn(turn)
-	if tc == nil {
-		t.Fatal("turn ctx not found")
-	}
-	call := chat.ToolCall{ID: "tc-pending-pre", Name: "core_file_read", Arguments: `{"path":"a.txt"}`}
-	tc.persistToolRunning(call.ID, call.Name, parseArgs(call.Arguments), "")
-
-	rows := toolRowsOf(t, turn)
-	if len(rows) != 1 {
-		t.Fatalf("生产 running 先行落库后行数=%d want 1", len(rows))
-	}
-	createdAt := persist.Sval(rows[0]["created_at"])
-
-	store := &engineTurnStore{tc: tc}
-	if err := store.SavePendingTool(context.Background(), call, enginePendingPlaceholder); err != nil {
-		t.Fatalf("SavePendingTool: %v", err)
-	}
-	rows = toolRowsOf(t, turn)
-	if len(rows) != 1 {
-		t.Fatalf("已有 running 行时不得重复插行：行数=%d：%+v", len(rows), rows)
-	}
-	if got := persist.Sval(rows[0]["created_at"]); got != createdAt {
-		t.Fatalf("已有 running 行应保持原行：created_at %q → %q", createdAt, got)
-	}
-}
-
-// TestEngineTurnToolsCancelForwardsToExecSink：`engineTurnTools.Cancel` 转调执行池
+// TestTurnToolsCancelForwardsToExecSink：`turnTools.Cancel` 转调执行池
 // `ExecSink.CancelExec(instanceID, opID)`（opID = Pending 时返回的 tool_call_id）。
-func TestEngineTurnToolsCancelForwardsToExecSink(t *testing.T) {
+func TestTurnToolsCancelForwardsToExecSink(t *testing.T) {
 	testExecSink.reset()
 	t.Cleanup(testExecSink.reset)
 
 	srv := &Server{execSink: testExecSink}
-	tools := engineTurnTools{tc: &turnCtx{server: srv}}
+	tools := &agentRuntimeChatInvoker{tc: &turnCtx{server: srv}}
 	ok, err := tools.Cancel(context.Background(), "ins-cancel", "tc-cancel")
 	if err != nil || !ok {
 		t.Fatalf("Cancel=(%v,%v) want (true,nil)", ok, err)
@@ -1138,7 +1012,7 @@ func TestEngineTurnToolsCancelForwardsToExecSink(t *testing.T) {
 	if ok, err := tools.Cancel(context.Background(), "ins-cancel", ""); ok || err != nil {
 		t.Fatalf("空 opID 应 no-op：(%v,%v)", ok, err)
 	}
-	if ok, err := (engineTurnTools{}).Cancel(context.Background(), "ins-cancel", "tc-x"); ok || err != nil {
+	if ok, err := (&agentRuntimeChatInvoker{}).Cancel(context.Background(), "ins-cancel", "tc-x"); ok || err != nil {
 		t.Fatalf("nil tc 应 no-op：(%v,%v)", ok, err)
 	}
 	srv.execSink = nil
@@ -1150,9 +1024,9 @@ func TestEngineTurnToolsCancelForwardsToExecSink(t *testing.T) {
 	}
 }
 
-// TestEngineTurnToolsDispatchPending：Pending 只返回 `Pending=true`（chat 层已无 OpID 消费者），
+// TestTurnToolsDispatchPending：Pending 只返回 `Pending=true`（chat 层已无 OpID 消费者），
 // 且派发前已落 running 行（与生产 `dispatchToolCall` 同步落库一致）。
-func TestEngineTurnToolsDispatchPending(t *testing.T) {
+func TestTurnToolsDispatchPending(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
@@ -1165,7 +1039,7 @@ func TestEngineTurnToolsDispatchPending(t *testing.T) {
 	}
 
 	call := chat.ToolCall{ID: "tc-opid", Name: "core_file_read", Arguments: `{"_inbox_manual":true}`}
-	out, err := engineTurnTools{tc: tc}.Dispatch(context.Background(), call)
+	out, err := (&agentRuntimeChatInvoker{tc: tc}).Dispatch(context.Background(), call)
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
 	}
@@ -1208,11 +1082,9 @@ func TestEngineTurnToolsDispatchPending(t *testing.T) {
 	}
 }
 
-// TestEngineTurnToolsDispatchRejectViaInbox：派发前拒绝 / 建节点失败这类**直接 Result** 也必须
-// 经 engineInbox 的易失 tool_result lane 回喂（不再绕过 inbox 直接返回 Result）：
-//   - 先落事实：dispatchToolCall 已把 failed 结果写进 tool 行；
-//   - 再投递：Dispatch 返回 Pending=true，engineInbox 里恰有一条匹配 callID 的 tool_result（isError）。
-func TestEngineTurnToolsDispatchRejectViaInbox(t *testing.T) {
+// TestAgentRuntimeInvokerRejectSync：白名单拒绝等**调用处硬拒** → dispatchToolCall 已把
+// failed 事实写进 tool 行，invoker 以同步 IsError 回执返回（不再经易失 tool_result lane）。
+func TestAgentRuntimeInvokerRejectSync(t *testing.T) {
 	llm := mockLLMServer()
 	defer llm.Close()
 	s := newTestServer(t, llm)
@@ -1227,23 +1099,13 @@ func TestEngineTurnToolsDispatchRejectViaInbox(t *testing.T) {
 	tc.allowedTools = map[string]struct{}{"other_tool": {}}
 
 	const callID = "tc-reject"
-	out, err := engineTurnTools{tc: tc}.Dispatch(context.Background(),
+	out, err := (&agentRuntimeChatInvoker{tc: tc}).Dispatch(context.Background(),
 		chat.ToolCall{ID: callID, Name: "core_file_read", Arguments: `{}`})
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
 	}
-	if !out.Pending {
-		t.Fatalf("直接拒绝结果应经 inbox 投递（Pending=true）：%+v", out)
-	}
-	if got := tc.engineInbox.Len(); got != 1 {
-		t.Fatalf("engineInbox 应恰有 1 条 tool_result（got %d）", got)
-	}
-	item, ok, err := tc.engineInbox.Poll(context.Background())
-	if err != nil || !ok || item.Result == nil {
-		t.Fatalf("engineInbox 取件失败：ok=%v err=%v item=%+v", ok, err, item)
-	}
-	if item.Type != chat.InboxTypeToolResult || item.Result.CallID != callID || !item.Result.IsError {
-		t.Fatalf("应为匹配 callID 的错误 tool_result：%+v", item.Result)
+	if out.Pending || !out.Result.IsError || out.Result.CallID != callID {
+		t.Fatalf("硬拒应以同步错误回执返回：%+v", out)
 	}
 
 	// 事实已落库（同一 tool 行 failed）。

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -21,7 +20,7 @@ import (
 //   - 事件订阅（plugin.register subscriptions）仍为异步单向。
 func TestPluginSDKBindSubjectRoundTrip(t *testing.T) {
 	bus := newBus(t)
-	addr := filepath.Join(t.TempDir(), "plugin.sock")
+	addr := "127.0.0.1:0"
 	pb := pluginbridge.New(pluginbridge.Options{Bus: bus, Addr: addr, Version: "test"})
 	if err := pb.Start(); err != nil {
 		t.Fatalf("pluginbridge start: %v", err)

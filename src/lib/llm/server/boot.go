@@ -10,7 +10,6 @@ import (
 	"github.com/chonkpilot/chonkpilot-data/facade"
 	"github.com/chonkpilot/chonkpilot-data/persist"
 	tasklayer "github.com/chonkpilot/chonkpilot-task"
-	"github.com/lsong98sh/chonkpilot-agent/chat"
 	mcpgateway "github.com/lsong98sh/chonkpilot-agent/gateway"
 	"github.com/lsong98sh/chonkpilot-agent/router"
 	"github.com/lsong98sh/chonkpilot-agent/session/runner"
@@ -43,8 +42,7 @@ func New(bus mq.Bus, opts Options) *Server {
 		rt:              router.New(router.Config{}),
 		gc:              newGWClient(bus),
 		im:              im,
-		engine:          chat.New(chat.Deps{}),
-		turns:           runner.NewRegistry[turnSession](),
+		turns:           runner.NewRegistry[*turnCtx](),
 		busy:            runner.NewRegistry[string](),
 		asks:            runner.NewRegistry[*askWaiter](),
 		askExpireCh:     make(chan string, 64),
@@ -257,7 +255,7 @@ func (s *Server) Stop() {
 	// （否则 connect 与 provider.Close 并发读写连接态）。
 	s.capRegisterWG.Wait()
 	// 内嵌插件 teardown（按 Start 的逆序；仅实现 hook.Stopper 的插件有资源可关——
-	// 停后台循环/关引擎子进程/退订订阅/停实例视图）。
+	// 停后台循环/关后台子进程/退订订阅/停实例视图）。
 	for i := len(s.plugins) - 1; i >= 0; i-- {
 		if st, ok := s.plugins[i].(hook.Stopper); ok {
 			st.Stop()
@@ -298,7 +296,7 @@ func (s *Server) Stop() {
 	// 锁内仅收集待关闭轮次，Close（含 session 锁释放 = 文件解锁 IO）在锁外逐个执行——
 	// 避免持 s.mu 做 IO 阻塞其他 s.mu 访问（stop 期仍需幂等：turnCtx.Close 自身 once 守卫）。
 	s.mu.Lock()
-	turns := make([]turnSession, 0, len(s.turns))
+	turns := make([]*turnCtx, 0, len(s.turns))
 	for _, sess := range s.turns {
 		turns = append(turns, sess)
 	}

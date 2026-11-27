@@ -8,7 +8,9 @@
 默认输入（各项均可经同名参数覆盖；**传入的相对路径按当前工作目录**解析）:
     --server-exe  <repo>\\dist\\other\\chonkpilot-mcp-server.exe              被测产物
     --root        <repo>\\src\\initdata\\capability                        skills/prompts/resources 契约源（扁平）
-    --tools-dir   <repo>\\src\\initdata\\capability\\tools                  `<cat>/*.tool.md` 工具契约源
+    --tools-dir   <repo>\\src\\initdata\\capability\\tools                  **可选**：内核 `<cat>/*.tool.md`
+                                                                         （D-71 后工具随插件投放，该目录
+                                                                         通常不存在 = 无内核工具契约）
     --exec-dir    <server-exe 目录>\\capability\\executors                executor 产物（**已退役，见下**）
 
 `--exec-dir` 默认 = **被测 exe 同目录**的 `capability/executors`（现行产物布局 =
@@ -33,7 +35,8 @@ executor 已全部退场，build-mcp-server.ps1 不再产出该目录** → 目�
 
 自管理两个 server 实例：
     5702 默认配置；5703 自定义 --config（skip_dirs=["vendor"]）验证默认参数注入。
---root 提供 skills/prompts/resources（capability 根，扁平）；--tools-dir 提供 tools 契约（src/initdata 唯一源）；
+--root 提供 skills/prompts/resources（capability 根，扁平）；--tools-dir 提供内核 tools 契约（可选，
+D-71 后通常为空）；
 --exec-dir 提供**构建产物的 executor exe**（`capability/executors/`，扁平命名；D-72 后为空）。
 脚本启动 server 前把三者合并到临时契约根（mcp-server 单根递归扫描四原语；tools/<cat>/*.tool.md 的
 runtime 写 `../../executors/<exe>`，故 exe 合并到 `executors/` 才可解析）。
@@ -584,7 +587,8 @@ def main():
     ap.add_argument("--root", default=str(DEFAULT_ROOT),
                     help=f"契约根（knowledge：skills/prompts/resources）（默认 {DEFAULT_ROOT}）")
     ap.add_argument("--tools-dir", default=str(DEFAULT_TOOLS_DIR),
-                    help=f"tools 契约目录（src/initdata/capability/tools）（默认 {DEFAULT_TOOLS_DIR}）")
+                    help=f"可选：内核 tools 契约目录（<cat>/*.tool.md）。目录不存在 = 无内核工具契约"
+                         f"（D-71 起工具随插件投放，内核 capability 根已无 tools/）。默认 {DEFAULT_TOOLS_DIR}")
     ap.add_argument("--exec-dir", default=None,
                     help="执行器产物目录（默认 = <server-exe 目录>/capability/executors；"
                          "D-72 后出厂不再产出，目录不存在 = 已退役，不报错）")
@@ -598,15 +602,19 @@ def main():
         _die(f"未找到被测 server exe：{args.server_exe}（--server-exe）\n       {BUILD_HINT}")
     if not os.path.isdir(args.root):
         _die(f"未找到契约根：{args.root}（--root）\n       {BUILD_HINT}")
-    if not os.path.isdir(args.tools_dir):
-        _die(f"未找到 tools 契约目录：{args.tools_dir}（--tools-dir）\n       {BUILD_HINT}")
+    # 内核 tools 契约（可选）：D-71（2026-10-26）起工具随插件投放
+    # （`capability/plugins/<id>/tools/`，由插件进程内 MCP server 注册，内核扫描跳过该子树），
+    # 内核 capability 根已无 `tools/`。目录不存在 = 无内核工具契约（本套件工具面用例已 SKIP）。
+    tools_dir_ok = bool(args.tools_dir) and os.path.isdir(args.tools_dir)
+    if not tools_dir_ok:
+        print(f"提示: 内核 tools 契约目录不存在（{args.tools_dir}）—— D-71 起工具随插件投放，"
+              "内核面已无工具契约（不是错误）")
     for prim in ("skills", "prompts", "resources"):
         if not os.path.isdir(os.path.join(args.root, prim)):
             _die(f"契约根缺少 {prim}/ 目录：{os.path.join(args.root, prim)}（--root）")
-    cat_dirs = [c for c in sorted(os.listdir(args.tools_dir))
-                if os.path.isdir(os.path.join(args.tools_dir, c))]
-    if not cat_dirs:
-        _die(f"--tools-dir={args.tools_dir} 下无分类目录 <cat>/（{BUILD_HINT}）")
+    cat_dirs = ([c for c in sorted(os.listdir(args.tools_dir))
+                 if os.path.isdir(os.path.join(args.tools_dir, c))]
+                if tools_dir_ok else [])
     # executor 目录：存在才合并；不存在 = 已退役（不是错误，也不用报错退出码）。
     exec_dir_ok = os.path.isdir(args.exec_dir)
     exe_names = ([fn for fn in os.listdir(args.exec_dir) if fn.lower().endswith(".exe")]
@@ -661,7 +669,9 @@ def main():
     if missing:
         _die("契约 runtime 指向的产物缺失：\n       " + "\n       ".join(sorted(missing)) + f"\n       {BUILD_HINT}")
     print(f"被测 server: {args.server_exe}")
-    print(f"契约源: --root={args.root} + --tools-dir={args.tools_dir}；executor 产物: {args.exec_dir}"
+    print(f"契约源: --root={args.root}"
+          f"{' + --tools-dir=' + args.tools_dir if tools_dir_ok else '（无内核 tools/）'}"
+          f"；executor 产物: {args.exec_dir}"
           f"{'' if exec_dir_ok else '（已退役/不存在）'}")
     # executor 退役的契约：逐条显式 SKIP + 计数（汇总里可见，绝不静默假通过）。
     if retired_exec:
@@ -684,7 +694,8 @@ def main():
     os.makedirs(tmp_root, exist_ok=True)
     for prim in ("skills", "prompts", "resources"):
         shutil.copytree(os.path.join(args.root, prim), os.path.join(tmp_root, prim))
-    shutil.copytree(args.tools_dir, os.path.join(tmp_root, "tools"))
+    if tools_dir_ok:
+        shutil.copytree(args.tools_dir, os.path.join(tmp_root, "tools"))
     os.makedirs(os.path.join(tmp_root, "executors"), exist_ok=True)
     n_exe = 0
     for fn in exe_names:

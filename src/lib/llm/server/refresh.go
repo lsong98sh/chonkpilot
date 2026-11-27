@@ -9,20 +9,27 @@ import (
 	"github.com/chonkpilot/chonkpilot-data/facade"
 )
 
-// reloadToolAsyncOverrides 读 usr `tool_async`（data-user-config-load，**既有主题**）并应用。
-// 订阅面 = 既有 data-user-config-refresh（见 onUserConfigRefresh），**零新增主题**。
-// 说明：本链路只碰 tool_async，**不重跑 loadExecConfig** —— 后者会连带用内置默认重写
+// reloadToolOverrides 读 usr 工具配置（`tool_async` / `tool_sandbox` / `tool_hot`，
+// data-user-config-load，**既有主题**）并应用。订阅面 = 既有 data-user-config-refresh
+// （见 onUserConfigRefresh），**零新增主题**。
+// 说明：本链路只碰工具级配置，**不重跑 loadExecConfig** —— 后者会连带用内置默认重写
 // prj 执行配置（SetRuntime timeout_sec/max_concurrency/skip_dirs），会把 prj 值误重置。
-func (s *Server) reloadToolAsyncOverrides() {
-	if s.mcpCfg == nil {
+func (s *Server) reloadToolOverrides() {
+	if s.cfg == nil {
 		return
 	}
 	res, err := s.cfg.UserConfigGet(facade.UserConfigGetRequest{})
 	if err != nil {
-		logf("[chonkpilot-server] reloadToolAsyncOverrides: UserConfigGet failed: %v\n", err)
+		logf("[chonkpilot-server] reloadToolOverrides: UserConfigGet failed: %v\n", err)
 		return
 	}
 	d := res.Config
+	// hot 只影响下发面组装（toolsForLLM），不依赖内嵌 mcp-server → 先应用（mcpCfg 为 nil 也生效）。
+	hotRaw, _ := d[toolHotUserConfigKey].(string)
+	s.applyToolHot(hotRaw)
+	if s.mcpCfg == nil {
+		return
+	}
 	raw, _ := d[toolAsyncUserConfigKey].(string)
 	s.applyToolAsync(raw)
 	// executor 级沙箱开关（usr `tool_sandbox`）同链路热生效：保存/删除即改下次 tools/call 的

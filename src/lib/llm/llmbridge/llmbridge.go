@@ -38,7 +38,7 @@ import (
 	"time"
 )
 
-// DefaultSocketName 是入口 socket 的文件名（与 `plugin.sock` 同级、独立命名）。
+// DefaultSocketName 是入口 socket 的文件名（与单例/资产服务 UDS 同目录、独立命名）。
 const DefaultSocketName = "llm.sock"
 
 // pathPrefix 是入口路由前缀：`/llm/<name>/<rest>`（设计稿 §3.2）。
