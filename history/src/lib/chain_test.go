@@ -82,12 +82,10 @@ func readFileT(t *testing.T, dir, name string) string {
 
 // ─── prj-config / gateway 桩 ───────────────────────────────
 
-// regLog 记录回写的 prj 键与工具注册载荷。
+// regLog 记录回写的 prj 键。
 type regLog struct {
 	mu   sync.Mutex
 	save map[string]string
-	regs []map[string]any
-	uns  int
 }
 
 func (r *regLog) recordSave(k, v string) {
@@ -102,27 +100,7 @@ func (r *regLog) savedVal(k string) string {
 	return r.save[k]
 }
 
-func (r *regLog) recordReg(p map[string]any) {
-	r.mu.Lock()
-	r.regs = append(r.regs, p)
-	r.mu.Unlock()
-}
-
-func (r *regLog) regPayloads() []map[string]any {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]map[string]any, len(r.regs))
-	copy(out, r.regs)
-	return out
-}
-
-func (r *regLog) unregCount() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.uns
-}
-
-// stubData 桩：data-prj-config-load / -save + gateway tools/register|unregister。
+// stubData 桩：data-prj-config-load / -save（S5 起工具走 MCP，桩不再冒充 tools/register）。
 func stubData(t *testing.T, bus mq.Bus, vals map[string]string, reg *regLog) {
 	t.Helper()
 	if _, err := bus.On(prjConfigLoadSubject, 0, func(_ context.Context, _ string, v *mq.Value) error {
@@ -156,32 +134,6 @@ func stubData(t *testing.T, bus mq.Bus, vals map[string]string, reg *regLog) {
 		reqID, _ := m["req_id"].(string)
 		b, _ := json.Marshal(map[string]any{"req_id": reqID, "ok": true, "result": map[string]any{}})
 		go bus.Publish(prjConfigSaveSubject, b)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := bus.On(subjectToolRegister, 0, func(_ context.Context, _ string, v *mq.Value) error {
-		var p map[string]any
-		_ = json.Unmarshal(v.Payload, &p)
-		if p["ok"] != nil {
-			return nil // 2026-11-19 起 v.Result 写回会以 {req_id,ok,result} 回派发 → 跳过应答信封
-		}
-		reg.recordReg(p)
-		v.Result = map[string]any{"registered": true, "name": p["name"]}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := bus.On(subjectToolUnregister, 0, func(_ context.Context, _ string, v *mq.Value) error {
-		var p map[string]any
-		_ = json.Unmarshal(v.Payload, &p)
-		if p["ok"] != nil {
-			return nil // 同上：跳过自动回执信封（否则注销计数翻倍）
-		}
-		reg.mu.Lock()
-		reg.uns++
-		reg.mu.Unlock()
-		v.Result = map[string]any{"unregistered": true}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -272,26 +224,10 @@ func (x *harness) forceCp(t *testing.T, root, tool, turn string) {
 	}
 }
 
-// callTool 经 gateway 回调主题驱动单个工具（链根 = root），返回（文本, isError）。
+// callTool 直调工具面（MCP 入口同一条链；链根 = root），返回（文本, isError）。
 func (x *harness) callTool(t *testing.T, root, tool string, args map[string]any) (string, bool) {
 	t.Helper()
-	payload, _ := json.Marshal(map[string]any{
-		"tool": tool, "args": args,
-		"context": map[string]any{"instance_id": testInstance, "session": root, "top_session": root},
-	})
-	v := &mq.Value{Payload: payload}
-	if err := x.h.onToolCall(context.Background(), toolCallSubject, v); err != nil {
-		t.Fatalf("onToolCall: %v", err)
-	}
-	m, _ := v.Result.(map[string]any)
-	isErr, _ := m["isError"].(bool)
-	text := ""
-	if cs, ok := m["content"].([]any); ok && len(cs) > 0 {
-		if c0, ok := cs[0].(map[string]any); ok {
-			text, _ = c0["text"].(string)
-		}
-	}
-	return text, isErr
+	return x.h.CallTool(testInstance, root, root, "", tool, args)
 }
 
 func waitGateT(t *testing.T, h *History, id string) bool {
@@ -463,7 +399,7 @@ func TestCheckpointZeroGitWhenClean(t *testing.T) {
 	}
 }
 
-// TestCheckpointGateOff：history.enabled 非 "true" → 不打点、工具不注册。
+// TestCheckpointGateOff：history.enabled 非 "true" → 不打点。
 func TestCheckpointGateOff(t *testing.T) {
 	wd := newRepo(t)
 	x := newHarnessWithWd(t, wd, false, "", "")
@@ -475,37 +411,59 @@ func TestCheckpointGateOff(t *testing.T) {
 	if refExists(t, wd, chainSlug("r1")) {
 		t.Fatal("未启用不应打点")
 	}
-	if x.h.registered {
-		t.Fatal("未启用不应注册工具")
-	}
 }
 
-// TestToolRegistrationGating：启用且 workdir 有 .git 才注册（且声明 pre_hook_subject）；否则摘除。
-func TestToolRegistrationGating(t *testing.T) {
-	// 有 .git + 启用 → 注册 4 个工具，均带 pre_hook_subject
+// TestCallToolGating：工具面始终存在（MCP 静态注册），门控在调用时判定——
+// 启用 + git → 正常返回；非 git / 未启用 → 明确错误文本（与改造前"摘除工具"对外等价：
+// 调用不会执行任何 git 操作，并说明原因）。
+func TestCallToolGating(t *testing.T) {
+	// 1. 启用 + 有 .git → history_status 正常返回 JSON（含 checkpoints）
 	x := newHarnessWithWd(t, newRepo(t), true, "", "")
-	if !x.h.registered {
-		t.Fatal("启用且是 git 仓库时应注册工具")
+	text, isErr := x.callTool(t, "r-gate", "history_status", map[string]any{})
+	if isErr {
+		t.Fatalf("启用且 git 仓库应可用: %s", text)
 	}
-	regs := x.reg.regPayloads()
-	if len(regs) != len(historyTools) {
-		t.Fatalf("注册工具数 = %d，期望 %d", len(regs), len(historyTools))
+	if !strings.Contains(text, "checkpoints") {
+		t.Fatalf("status 应返回 checkpoints: %s", text)
 	}
-	for _, p := range regs {
-		if p["pre_hook_subject"] != preHookSubject {
-			t.Fatalf("注册载荷缺 pre_hook_subject: %+v", p)
-		}
-		if p["category"] != "self" {
-			t.Fatalf("category 应为 self: %+v", p)
-		}
-	}
-	// 无 .git + 启用 → 不注册（工具摘除）
+
+	// 2. 无 .git → 明确错误（工具存在但不可用）
 	x2 := newHarnessWithWd(t, t.TempDir(), true, "", "")
-	if x2.h.registered {
-		t.Fatal("无 .git 不应注册工具")
+	text, isErr = x2.callTool(t, "r-gate", "history_status", map[string]any{})
+	if !isErr || !strings.Contains(text, "不是 git 仓库") {
+		t.Fatalf("非 git 仓库应返回明确错误, got isErr=%v text=%q", isErr, text)
 	}
-	if len(x2.reg.regPayloads()) != 0 {
-		t.Fatal("无 .git 不应发注册载荷")
+
+	// 3. 未启用 → 明确错误
+	x3 := newHarnessWithWd(t, newRepo(t), false, "", "")
+	text, isErr = x3.callTool(t, "r-gate", "history_status", map[string]any{})
+	if !isErr || !strings.Contains(text, "未启用") {
+		t.Fatalf("未启用应返回明确错误, got isErr=%v text=%q", isErr, text)
+	}
+
+	// 4. 未知实例 / 缺实例 → 明确错误
+	text, isErr = x3.h.CallTool("ghost", "s", "", "", "history_status", nil)
+	if !isErr || !strings.Contains(text, "未知实例") {
+		t.Fatalf("未知实例应报错, got %q", text)
+	}
+	text, isErr = x3.h.CallTool("", "s", "", "", "history_status", nil)
+	if !isErr || !strings.Contains(text, "无法定位") {
+		t.Fatalf("缺实例应报错, got %q", text)
+	}
+
+	// 5. 工具声明单一来源：4 个，均带 object schema（pre_hook_subject 由 manifest 声明，
+	//    由插件模块的 manifest 测试校验）。
+	specs := ToolSpecs()
+	if len(specs) != 4 {
+		t.Fatalf("工具声明数 = %d，期望 4", len(specs))
+	}
+	for _, sp := range specs {
+		if sp.Name == "" || sp.Description == "" {
+			t.Fatalf("工具声明缺名称/描述: %+v", sp)
+		}
+		if sp.Schema()["type"] != "object" {
+			t.Fatalf("%s schema 非 object: %+v", sp.Name, sp.Schema())
+		}
 	}
 }
 

@@ -66,6 +66,10 @@ type Task struct {
 	//   once=true + run_at=unix 秒；cron 为空。
 	Once  bool  `json:"once,omitempty"`
 	RunAt int64 `json:"run_at,omitempty"`
+	// EndAt 是截止时间（unix 秒；0 = 无截止）：到期后调度器自动停用任务
+	// （disabled_reason=end_at_reached）。与一次性 RunAt 互不影响：EndAt 约束的是
+	// "最晚还能触发到什么时候"，允许等于边界（now == EndAt 仍可执行一次，随后停用）。
+	EndAt int64 `json:"end_at,omitempty"`
 	// SessionMode 决定结果会话与完成通知（空 = main，兼容旧任务）：
 	//   main → 隐藏「定时任务」对话下的任务子会话，完成后通知主会话；
 	//   own  → 任务自己是顶层会话（进会话列表），不通知。
@@ -84,7 +88,8 @@ type Task struct {
 	// DisabledReason 是自动停用的原因：
 	//   - work_dir_missing：项目目录不存在（可恢复）；
 	//   - completed_once：一次性任务已执行完成（终态，需改期/新建）；
-	//   - once_missed：一次性任务在补偿窗口外错过（终态）。
+	//   - once_missed：一次性任务在补偿窗口外错过（终态）；
+	//   - end_at_reached：已过任务截止时间（更新 end_at 后可重新启用）。
 	// 用户重新启用或 work_dir 恢复后清空。
 	DisabledReason string `json:"disabled_reason,omitempty"`
 	// SessionID / DialogID 是该任务**子会话**的归属（SANDBOX-WRITE-1 P4 / C11）：
@@ -99,6 +104,7 @@ const (
 	ReasonWorkDirMissing = "work_dir_missing"
 	ReasonOnceCompleted  = "completed_once"
 	ReasonOnceMissed     = "once_missed"
+	ReasonEndAtReached   = "end_at_reached"
 )
 
 // RunRecord 是一条运行明细（runs 表 / Task.LastRun）。
@@ -229,6 +235,7 @@ func (s *Store) migrateLocked() error {
 			action_param           TEXT NOT NULL DEFAULT '',
 			once                   INTEGER NOT NULL DEFAULT 0,
 			run_at                 INTEGER NOT NULL DEFAULT 0,
+			end_at                 INTEGER NOT NULL DEFAULT 0,
 			session_mode           TEXT NOT NULL DEFAULT '',
 			description            TEXT NOT NULL DEFAULT '',
 			enabled                INTEGER NOT NULL DEFAULT 0,
@@ -271,11 +278,44 @@ func (s *Store) migrateLocked() error {
 			return err
 		}
 	}
+	// 既有库补列（end_at，2026-11-26）：CREATE IF NOT EXISTS 不会改旧表。
+	if ok, err := s.hasColumnLocked("tasks", "end_at"); err != nil {
+		return err
+	} else if !ok {
+		if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN end_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
 	_, err := s.db.Exec(`UPDATE meta SET value = ? WHERE key = 'schema_version'`, fmt.Sprint(schemaVersion))
 	return err
 }
 
 // ── 旧 JSON 一次性导入 ─────────────────────────
+
+// hasColumnLocked 检查表是否已有指定列（PRAGMA table_info；调用方持锁且 db 已打开）。
+func (s *Store) hasColumnLocked(table, column string) (bool, error) {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid        int
+			name, typ  string
+			notNull    int
+			dflt       sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &primaryKey); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
 
 // importLegacyTasksLocked：tasks 表为空且 tasks.json 存在时导入；成功后改名为
 // tasks.json.migrated-<unix>（不删除原文件内容）。损坏 → 备份 .corrupt-<ts> 并返回错误。
@@ -415,8 +455,8 @@ func countRows(db *sql.DB, table string) (int, error) {
 // ── 任务读写 ──────────────────────────────────
 
 // taskColumns 是 tasks 表的完整列序（与 scanTask 一一对应）。
-const taskColumns = `id, cron, action_type, action_param, once, run_at, session_mode, description,
-	enabled, created_at, created_by_instance, created_by_session, created_by_top_session,
+const taskColumns = `id, cron, action_type, action_param, once, run_at, end_at, session_mode,
+	description, enabled, created_at, created_by_instance, created_by_session, created_by_top_session,
 	created_by_work_dir, next_run_at, run_count, last_run, running_since, sandbox,
 	disabled_reason, session_id, dialog_id`
 
@@ -436,7 +476,7 @@ func scanTask(sc rowScanner) (Task, error) {
 		sandbox     sql.NullBool
 	)
 	err := sc.Scan(
-		&t.ID, &t.Cron, &t.Action.Type, &actionParam, &once, &t.RunAt, &t.SessionMode,
+		&t.ID, &t.Cron, &t.Action.Type, &actionParam, &once, &t.RunAt, &t.EndAt, &t.SessionMode,
 		&t.Description, &enabled, &t.CreatedAt,
 		&t.CreatedBy.InstanceID, &t.CreatedBy.SessionID, &t.CreatedBy.TopSession, &t.CreatedBy.WorkDir,
 		&t.NextRunAt, &t.RunCount, &lastRun, &t.RunningSince, &sandbox,
@@ -491,12 +531,12 @@ func insertTask(tx *sql.Tx, t Task) error {
 		return err
 	}
 	_, err = tx.Exec(`INSERT INTO tasks (
-		id, cron, action_type, action_param, once, run_at, session_mode, description,
+		id, cron, action_type, action_param, once, run_at, end_at, session_mode, description,
 		enabled, created_at, created_by_instance, created_by_session, created_by_top_session,
 		created_by_work_dir, next_run_at, run_count, last_run, running_since, sandbox,
 		disabled_reason, session_id, dialog_id
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Cron, t.Action.Type, actionParam, boolInt(t.Once), t.RunAt, t.SessionMode,
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Cron, t.Action.Type, actionParam, boolInt(t.Once), t.RunAt, t.EndAt, t.SessionMode,
 		t.Description, boolInt(t.Enabled), t.CreatedAt,
 		t.CreatedBy.InstanceID, t.CreatedBy.SessionID, t.CreatedBy.TopSession, t.CreatedBy.WorkDir,
 		t.NextRunAt, t.RunCount, lastRun, t.RunningSince, sandbox,
@@ -512,13 +552,13 @@ func updateTask(tx *sql.Tx, t Task) error {
 		return err
 	}
 	_, err = tx.Exec(`UPDATE tasks SET
-		cron = ?, action_type = ?, action_param = ?, once = ?, run_at = ?, session_mode = ?,
+		cron = ?, action_type = ?, action_param = ?, once = ?, run_at = ?, end_at = ?, session_mode = ?,
 		description = ?, enabled = ?, created_at = ?, created_by_instance = ?,
 		created_by_session = ?, created_by_top_session = ?, created_by_work_dir = ?,
 		next_run_at = ?, run_count = ?, last_run = ?, running_since = ?, sandbox = ?,
 		disabled_reason = ?, session_id = ?, dialog_id = ?
 	WHERE id = ?`,
-		t.Cron, t.Action.Type, actionParam, boolInt(t.Once), t.RunAt, t.SessionMode,
+		t.Cron, t.Action.Type, actionParam, boolInt(t.Once), t.RunAt, t.EndAt, t.SessionMode,
 		t.Description, boolInt(t.Enabled), t.CreatedAt,
 		t.CreatedBy.InstanceID, t.CreatedBy.SessionID, t.CreatedBy.TopSession, t.CreatedBy.WorkDir,
 		t.NextRunAt, t.RunCount, lastRun, t.RunningSince, sandbox,

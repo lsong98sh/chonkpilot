@@ -251,7 +251,7 @@ func (t *sessionPlugin) send(ctx context.Context, args map[string]any, cx plugin
 		return nil, err
 	}
 	in := baseArgs(cx)
-	copyArgs(in, args, "prompt")
+	copyArgs(in, args, "prompt", "queue")
 	in["session_id"] = sid
 	in["turn"] = cx.Turn
 	in["tool_call_id"] = cx.ToolCallID

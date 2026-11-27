@@ -150,12 +150,15 @@ func TestRunAgentRecordsResultAndNotifies(t *testing.T) {
 		SessionID: "crontab-ct_a", DialogID: "dlg-1", TurnID: "turn-1",
 	}}
 	r := &runner{cfg: testConfigManager(), notifier: fake, agents: host, logf: t.Logf}
-	spec, err := ParseActionRaw(json.RawMessage(`{"type":"agent","param":{"prompt":"审查","title":"代码审查"}}`))
+	spec, err := ParseActionRaw(json.RawMessage(`{"type":"agent","param":{"prompt":"审查 {{task_id}} @ {{top_session}} / {{session_id}}","title":"代码审查"}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	task := Task{ID: "ct_a", Description: "智能体：代码审查", Action: Action{Type: ActionAgent},
-		CreatedBy: CreatedBy{WorkDir: t.TempDir(), InstanceID: "ins-1"}}
+		CreatedBy: CreatedBy{
+			WorkDir: t.TempDir(), InstanceID: "ins-1",
+			TopSession: "s-top", SessionID: "s-sub",
+		}}
 	rec := r.runAgent(context.Background(), task, spec, 100)
 
 	if !rec.OK || rec.Kind != ActionAgent || rec.SessionID != "crontab-ct_a" || rec.TurnID != "turn-1" {
@@ -164,7 +167,7 @@ func TestRunAgentRecordsResultAndNotifies(t *testing.T) {
 	if rec.OutputTail != "审查结论：无阻断问题" {
 		t.Fatalf("output_tail=%q", rec.OutputTail)
 	}
-	if host.req.Prompt != "审查" || host.req.Title != "代码审查" || host.req.TimeoutSec != 600 {
+	if host.req.Prompt != "审查 ct_a @ s-top / s-sub" || host.req.Title != "代码审查" || host.req.TimeoutSec != 600 {
 		t.Fatalf("host req=%+v", host.req)
 	}
 	if len(fake.calls) != 1 {

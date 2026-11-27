@@ -22,7 +22,8 @@
 // 熔断：连续打点失败 ≥ fuseThreshold 次 → 进入 `fused` 模式（**放行、不再拦截**），
 // 成功一次即复位；失败次数与模式状态经 `history.status` 回写可见（见 chain.go）。
 //
-// 降级：`git` 不存在 / workdir 无 `.git` → 功能禁用（不视为启动失败），**工具摘除**（syncTools）。
+// 降级：`git` 不存在 / workdir 无 `.git` / 项目未启用 → 功能禁用；工具由 MCP 静态注册，
+// 调用时按门控返回明确错误（不再动态摘除，S5/2026-11-27）。
 //
 // 语义边界（**有意**为之）：
 //   - 被 `.gitignore` 忽略的文件**不进检查点、也回滚不了**（含 `.env`、`node_modules`、
@@ -63,14 +64,9 @@ const (
 	prjConfigRefreshSubject = "data-prj-config-refresh"
 	prjConfigLoadSubject    = "data-prj-config-load"
 	prjConfigSaveSubject    = "data-prj-config-save"
-	// gateway 方法面：tools/register | tools/unregister → mcp-tools-register/unregister。
-	subjectToolRegister   = "mcp-tools-register"
-	subjectToolUnregister = "mcp-tools-unregister"
-	// toolCallSubject = 本插件声明的 gateway 工具回调主题（gateway regProv 命中后发
-	// {tool,args,context}，订阅者写回 v.Result，同一主题 promise）。
-	toolCallSubject = "history-tool-call"
-	// preHookSubject = gateway 前置打点钩子主题（执行工具前 gateway → 本插件，同步；
-	// 见 callgate.go 注册载荷的可选字段 pre_hook_subject）。
+	// preHookSubject = gateway 前置打点钩子主题（执行工具前 gateway → 本插件，同步）。
+	// 声明位置（S5 起）= manifest `mcp.pre_hook_subject`（随 plugin.mcp.register 上报），
+	// 不再逐工具注册；gateway 在任意工具执行前调用，失败即拒绝该次调用。
 	preHookSubject = "history-pre-tool-hook"
 
 	// prj-config 键（见 [64 §4]）。
@@ -121,9 +117,6 @@ type History struct {
 
 	sessMu sync.Mutex // sess 映射
 	sess   map[string]sessRec
-
-	syncMu     sync.Mutex // syncTools 单飞
-	registered bool       // 4 个工具是否已注册到 gateway（全局仅一份）
 }
 
 // sessRec 单会话（含子会话）的链归属（轮末补点用）：根会话 + 所属 workdir + 实例。
@@ -233,15 +226,9 @@ func (h *History) Start(d plugin.Deps) error {
 		return err
 	}
 	h.subs = append(h.subs, hookSub)
-	// gateway 工具执行回调（regProv 向本主题发请求，写回 v.Result）。
-	callSub, err := d.Bus.On(toolCallSubject, 0, h.onToolCall)
-	if err != nil {
-		return err
-	}
-	h.subs = append(h.subs, callSub)
 	ok = true
-	logf("history: 检查点链就绪（前置钩子=%s / 回调=%s；**默认关闭**，仅 prj-config %s=\"true\" 时打点）",
-		preHookSubject, toolCallSubject, historyEnabledKey)
+	logf("history: 检查点链就绪（前置钩子=%s；**默认关闭**，仅 prj-config %s=\"true\" 时打点）",
+		preHookSubject, historyEnabledKey)
 	return nil
 }
 
@@ -325,7 +312,6 @@ func (h *History) onInstanceRegister(_ string, payload []byte) {
 		h.ensureWork(ev.WorkDir)
 	}
 	h.gateEnabled(ev.InstanceID) // 触发（或复用）回读
-	h.syncTools()                // 已回读的实例：立即收敛工具面
 }
 
 // onInstanceExit 实例退出 → 回收 gate/sess 映射：删该实例的门控项 + 清其名下会话归属。
@@ -370,7 +356,6 @@ func (h *History) readGate(instanceID string) {
 		h.setEnabled(rec.WorkDir, enabled)
 	}
 	h.readOpts(instanceID)
-	h.syncTools()
 }
 
 // readOpts 回读保留参数（history.checkpoint_keep / history.checkpoint_ttl_days）。
@@ -469,7 +454,6 @@ func (h *History) onPrjConfigRefresh(_ context.Context, _ string, v *mq.Value) e
 			}
 			h.gateMu.Unlock()
 			h.logf()("history: prj-config %s → %v（op=%s）", historyEnabledKey, enabled, ev.Op)
-			h.syncTools()
 		case keepKey:
 			if ev.Op != "delete" && ev.List != nil {
 				h.setKeep(parseKeep(dataclient.Strval(ev.List[keepKey])))
@@ -707,50 +691,6 @@ func (h *History) onComplete(_ string, payload []byte) {
 	if err := h.checkpointSync(ws, rec.root, "session-complete", ev.Turn, true); err != nil {
 		h.logfWD(ws.workDir)("history: 轮末补点失败：%v", err)
 	}
-}
-
-// ─── 工具注册/注销收敛（gateway 全局一份）────────────────────
-
-// syncTools 决定并执行 gateway 工具注册/注销（syncMu 单飞）：
-//
-//	应注册 = 存在某 workdir：hasGit 且 enabled。
-//
-// 工具面全局一份（gateway tools/register 无 scope 扩展）：多个 workdir 同时启用时仅注册一份，
-// 执行时经回调 context.instance_id 路由回正确 workdir。
-func (h *History) syncTools() {
-	h.syncMu.Lock()
-	defer h.syncMu.Unlock()
-	want := h.anyActive()
-	if want == h.registered {
-		return
-	}
-	if want {
-		if err := h.registerAll(); err != nil {
-			h.logf()("history: gateway 工具注册失败（保持未注册，后续事件重试）：%v", err)
-			return
-		}
-		h.registered = true
-		h.logf()("history: gateway 工具已注册（%d 个）", len(historyTools))
-		return
-	}
-	if err := h.unregisterAll(); err != nil {
-		h.logf()("history: gateway 工具注销失败（后续事件重试）：%v", err)
-		return
-	}
-	h.registered = false
-	h.logf()("history: gateway 工具已注销（无启用中的 workdir）")
-}
-
-// anyActive 是否存在"已启用且是 git 仓库"的 workdir。
-func (h *History) anyActive() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, ws := range h.works {
-		if ws.hasGit && ws.enabled.Load() {
-			return true
-		}
-	}
-	return false
 }
 
 // ─── prj-config 请求-响应 / 回写（镜像 codegraph 模式）────────

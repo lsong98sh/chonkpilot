@@ -38,6 +38,11 @@ type NotifyParam struct {
 //
 // 执行归属 = 该任务的子会话（crontab-<task_id>）；结果正文写入 RunRecord.OutputTail，
 // 并默认弹完成通知。timeout_sec 省略 / 0 = 插件配置 default-timeout-sec。
+//
+// Prompt 支持执行侧模板变量（创建时还拿不到 task_id 时使用）：
+//   {{task_id}}     本任务 id（目标会话用 crontab_delete 结束巡检）
+//   {{top_session}} 创建时用户所在顶层会话 id
+//   {{session_id}}  创建时所在会话 id
 type AgentParam struct {
 	Prompt      string `json:"prompt"`
 	Agent       string `json:"agent,omitempty"`        // 场景 agent 名（可选；空 = 默认智能体）

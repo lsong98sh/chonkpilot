@@ -22,11 +22,13 @@ touch_files: false
 
 **next_run_at 口径**：只有传入调度参数且任务处于启用状态时才重算；仅改 `action`/`sandbox` **不会**推进下次执行时间（避免丢掉已到期但尚未认领的触发）。停用任务的 `next_run_at` 保持 0。时间按插件进程本地时区解释。
 
+**end_at 口径**：`end_at` 传时间（RFC3339 / 本地时间串 / unix 秒）设置截止，必须晚于当前时间；传 `""` 或 `0` 清除。收紧到「下一次已越过」→ 任务立即停用（`disabled_reason=end_at_reached`）；清除后仅抹掉该停用原因，是否启用仍由 `crontab_toggle` 显式决定。同时改调度与 `end_at` 时，若下一次执行晚于截止会被拒绝。
+
 **在飞执行**：update 只影响后续触发；如果 `task.running=true`，已启动的那一次仍按旧定义跑完，不会被取消，也不会因旧的一次性执行收口而覆盖刚改好的新调度。
 
 把动作改成 `run` / `agent` 时，复用任务创建时的 `work_dir`；目录缺失、不是目录或不在白名单时**直接拒绝**（避免改成首次触发即停用的死任务）。`notify` 不校验工作目录。
 
-成功返回含 `changed` 列表（`cron/at/delay/action/sandbox/session_mode/enabled`）；`changed:[]` 表示本次调用没有实际修改，可用于判断 no-op。
+成功返回含 `changed` 列表（`cron/at/delay/end_at/action/sandbox/session_mode/enabled`）；`changed:[]` 表示本次调用没有实际修改，可用于判断 no-op。
 
 # 参数
 ```json
@@ -39,6 +41,7 @@ touch_files: false
     "cron": { "type": "string", "description": "新的周期 cron（5 段或 @宏；省略 = 不变；显式空串报错；与 at/delay 互斥）" },
     "delay": { "type": "string", "description": "改为一次性：相对当前时间的时长（如 50m / 2h；省略 = 不变；显式空串报错；与 cron/at 互斥）" },
     "at": { "type": ["string", "integer"], "description": "改为一次性：绝对时间（RFC3339 / 2026-11-08 18:30 / unix 秒；省略 = 不变；显式空串报错；与 cron/delay 互斥；无偏移按本地时区）" },
+    "end_at": { "type": ["string", "integer"], "description": "截止时间：省略 = 不变；时间串 / unix 秒 = 设置（必须晚于当前时间）；\"\" 或 0 = 清除" },
     "action": {
       "type": "object",
       "required": ["type", "param"],
@@ -46,7 +49,7 @@ touch_files: false
       "description": "新的动作（省略或 null = 不变）",
       "properties": {
         "type": { "type": "string", "enum": ["run", "notify", "agent"] },
-        "param": { "type": ["object", "string"], "description": "run → {command, notify?}；notify → HTML 字符串或 {html, click_url?}；agent → {prompt, agent?, title?, display_name?, timeout_sec?, notify?}；未声明字段会被拒绝" }
+        "param": { "type": ["object", "string"], "description": "run → {command, notify?}；notify → HTML 字符串或 {html, click_url?}；agent → {prompt, agent?, title?, display_name?, timeout_sec?, notify?}（prompt 支持模板变量 {{task_id}} / {{top_session}} / {{session_id}}）；未声明字段会被拒绝" }
       }
     },
     "session_mode": {

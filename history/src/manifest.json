@@ -16,11 +16,13 @@
     "stop": { "grace_ms": 8000 }
   },
   "mcp": {
-    "mode": "none",
+    "mode": "http",
     "namespace": "-",
     "hot_tools": [],
+    "timeout_sec": 120,
     "category": "history",
-    "origin": "builtin"
+    "origin": "builtin",
+    "pre_hook_subject": "history-pre-tool-hook"
   },
   "config": { "scope": "plugin" },
   "permissions": {

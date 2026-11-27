@@ -52,6 +52,10 @@ touch_files: false
       "type": ["string", "integer"],
       "description": "一次性绝对时间（RFC3339 / 2026-11-08 18:30 / unix 秒，必须晚于当前时间；无偏移按本地时区）；与 cron/delay 互斥"
     },
+    "end_at": {
+      "type": ["string", "integer"],
+      "description": "可选截止时间（RFC3339 / 2026-12-01 09:00 / unix 秒，必须晚于当前时间且不早于首次执行）：到期后任务自动停用（disabled_reason=end_at_reached，边界那一轮仍执行）。用于「每小时检查直到 9:00」"
+    },
     "action": {
       "type": "object",
       "required": ["type", "param"],
@@ -61,7 +65,7 @@ touch_files: false
         "type": { "type": "string", "enum": ["run", "notify", "agent"] },
         "param": {
           "type": ["object", "string"],
-          "description": "run → {command, notify?}；notify → HTML 字符串或 {html, click_url?}；agent → {prompt, agent?, title?, display_name?, timeout_sec?, notify?}；未声明字段会被拒绝"
+          "description": "run → {command, notify?}；notify → HTML 字符串或 {html, click_url?}；agent → {prompt, agent?, title?, display_name?, timeout_sec?, notify?}（prompt 支持模板变量 {{task_id}} / {{top_session}} / {{session_id}}）；未声明字段会被拒绝"
         }
       }
     },
@@ -91,6 +95,8 @@ touch_files: false
     "schedule_type": "cron",
     "next_run_at": 1761878700,
     "next_run_at_local": "2026-10-31T09:05:00+08:00",
+    "end_at": 1761958800,
+    "end_at_local": "2026-11-01T09:00:00+08:00",
     "timezone": "CST",
     "enabled": true,
     "type": "run",
@@ -105,4 +111,4 @@ touch_files: false
 
 一次性任务额外返回 `"once": true, "schedule_type": "once", "run_at": <unix秒>, "run_at_local": "<本地 RFC3339>"`；`next_run_at` 与 `run_at` 相同（执行后置 0）。未执行过的任务不含 `last_run/session_id/dialog_id`。
 
-失败：`isError=true`，正文为 JSON `{ "ok": false, "error": "<原因>" }`（调度参数非法 / 互斥冲突 / 一次性时间已过 / action 非法或含未声明字段 / 任务数超上限 / run·agent 的 work_dir 缺失、不存在或不在白名单 / sandbox 非法）。`work_dir` 不合法时请改在项目会话中调用或改用 `notify`。
+失败：`isError=true`，正文为 JSON `{ "ok": false, "error": "<原因>" }`（调度参数非法 / 互斥冲突 / 一次性时间已过 / action 非法或含未声明字段 / 任务数超上限 / run·agent 的 work_dir 缺失、不存在或不在白名单 / sandbox 非法）。`end_at` 已过或早于首次执行时间 / `work_dir` 不合法时请改在项目会话中调用或改用 `notify`。

@@ -16,12 +16,13 @@ touch_files: false
 # 摘要
 只读列出本机定时任务。支持 `task_id` 精确查询、`enabled` 过滤、`order` 排序与 `limit` / `output_tail_bytes` 体积控制。
 
-每条任务返回 `id / 简述 / cron / schedule_type / once / run_at / next_run_at / next_run_at_local / timezone / 是否启用 / 动作类型 / 最近一次结果 / running`，另含 `work_dir`、`sandbox`（任务级开关，`null` = 继承插件配置）与 `disabled_reason`：
+每条任务返回 `id / 简述 / cron / schedule_type / once / run_at / next_run_at / next_run_at_local / end_at / end_at_local / timezone / 是否启用 / 动作类型 / 最近一次结果 / running`，另含 `work_dir`、`sandbox`（任务级开关，`null` = 继承插件配置）与 `disabled_reason`：
 - `work_dir_missing`：项目目录不存在被自动停用（可恢复）；
 - `completed_once`：一次性任务已执行完成（终态，需改期/新建）；
-- `once_missed`：一次性任务在补偿窗口外错过（终态）。
+- `once_missed`：一次性任务在补偿窗口外错过（终态）；
+- `end_at_reached`：已过任务截止时间（更新 `end_at` 后可重新启用）。
 
-动作类型 `type` 取值 `run / notify / agent`。`schedule_type=once` 时 `cron` 为空、`run_at` 为计划执行时间。任务全局共享，不区分项目。调度时间按插件进程本地时区解释，`next_run_at_local` / `run_at_local` 为带偏移的 RFC3339。
+动作类型 `type` 取值 `run / notify / agent`。`schedule_type=once` 时 `cron` 为空、`run_at` 为计划执行时间。任务全局共享，不区分项目。调度时间按插件进程本地时区解释，`next_run_at_local` / `run_at_local` / `end_at_local` 为带偏移的 RFC3339。
 
 - 默认 `order:"desc"`（新任务优先）；`limit` 缺省 50、硬上限 200；`offset` 用于翻页（过滤/排序后跳过前 N 条）。`count` = 本次返回条数，`total` = 过滤后总数；`truncated=true` 表示还有未返回项。
 - `last_run.output_tail` 按 `output_tail_bytes`（缺省 512 **字节**，上限 4096）截断；`0` = 不返回该字段。

@@ -8,7 +8,10 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.7.0
 )
 
-require golang.org/x/text v0.43.0 // indirect
+require (
+	github.com/gorilla/websocket v1.5.3 // indirect
+	golang.org/x/text v0.43.0 // indirect
+)
 
 require (
 	github.com/ebitengine/purego v0.10.1 // indirect

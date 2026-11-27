@@ -141,6 +141,30 @@ func parseAtTime(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("at 时间格式非法（示例：2026-11-08 18:30 / RFC3339）: %q", s)
 }
 
+// parseEndAtArg 解析可选截止时间（end_at）：
+//   - 缺省 / null → (0, false)：未提供；
+//   - 空串 / "0" / 0 → (0, true)：显式清除；
+//   - 其它时间串 / unix 秒 → (unix, true)：必须晚于 now。
+//
+// 边界口径：now == EndAt 仍允许执行一次（tick 的 unix 秒粒度），之后停用。
+func parseEndAtArg(v any, now time.Time) (int64, bool, error) {
+	if v == nil {
+		return 0, false, nil
+	}
+	s := strings.TrimSpace(argString(v))
+	if s == "" || s == "0" {
+		return 0, true, nil
+	}
+	t, err := parseAtTime(s)
+	if err != nil {
+		return 0, true, fmt.Errorf("end_at 非法: %w", err)
+	}
+	if !t.After(now) {
+		return 0, true, fmt.Errorf("end_at 必须晚于当前时间（收到 %s）", t.Format("2006-01-02 15:04:05"))
+	}
+	return t.Unix(), true, nil
+}
+
 // argString 把工具参数转字符串（nil → 空）。
 func argString(v any) string {
 	switch x := v.(type) {
@@ -272,6 +296,13 @@ func (s *scheduler) Recover(now time.Time) {
 				cur.NextRunAt = 0
 				return nil
 			}
+			// 截止时间已过（超出补偿窗口）→ 不补跑，直接终态停用。
+			if cur.EndAt > 0 && nowU > cur.EndAt+grace {
+				cur.Enabled = false
+				cur.NextRunAt = 0
+				cur.DisabledReason = ReasonEndAtReached
+				return nil
+			}
 			// 一次性任务：不重算下一次；错过补偿窗口 → 终态停用（不执行）。
 			if cur.Once {
 				if cur.RunAt <= 0 {
@@ -359,6 +390,18 @@ func (s *scheduler) tick(now time.Time) {
 		if !t.Enabled || t.NextRunAt == 0 || t.NextRunAt > nowU {
 			continue
 		}
+		// 截止时间：下一次已越过截止 → 停用；已过截止但本次正是边界那次（且在补偿窗口内）
+		// 仍允许执行（tick 延迟 1s 不应吞掉 09:00 的最后一轮）。
+		if t.EndAt > 0 {
+			if t.NextRunAt > t.EndAt {
+				s.disableEndAt(t.ID, false)
+				continue
+			}
+			if nowU > t.EndAt && (t.NextRunAt != t.EndAt || nowU > t.EndAt+int64(s.cfg.Settings().MissedGraceSec)) {
+				s.disableEndAt(t.ID, false)
+				continue
+			}
+		}
 		// 一次性任务：只认领一次，NextRunAt 立即清零（执行收口后自动停用）。
 		if t.Once {
 			s.scheduleOnce(&t, nowU)
@@ -395,6 +438,12 @@ func (s *scheduler) tick(now time.Time) {
 				overlapRec = &rec
 				cur.NextRunAt = next
 				return nil
+			}
+			// 下一次已越过截止 → 本次仍执行（到期任务），之后停用。
+			if cur.EndAt > 0 && next > cur.EndAt {
+				next = 0
+				cur.Enabled = false
+				cur.DisabledReason = ReasonEndAtReached
 			}
 			cur.NextRunAt = next
 			cur.RunningSince = nowU
@@ -548,15 +597,24 @@ func (s *scheduler) execute(t Task, trigger ...string) {
 	if len(trigger) > 0 {
 		tr = trigger[0]
 	}
-	now := time.Now().Unix()
+	now := s.now().Unix()
+	// 计划触发已越过截止（tick 认领后到实际执行之间的窄窗口）→ 不执行，直接停用。
+	// 边界那次允许在补偿窗口内补跑。
+	if tr != "manual" && t.EndAt > 0 && now > t.EndAt+int64(s.cfg.Settings().MissedGraceSec) {
+		s.disableEndAt(t.ID, true)
+		return
+	}
 	if t.Action.Type != ActionNotify && !workDirExists(t.CreatedBy.WorkDir) {
 		s.disableForMissingWorkDir(t, now)
 		return
 	}
-	// work_dir 已恢复 → 清掉旧的停用原因（任务仍保持停用，由用户显式启用）。
-	if t.DisabledReason != "" {
+	// work_dir 已恢复 → 清掉 work_dir_missing（任务仍保持停用，由用户显式启用）。
+	// 只清这一种原因：end_at_reached / completed_once 与目录无关，不能被这里抹掉。
+	if t.DisabledReason == ReasonWorkDirMissing {
 		_ = s.store.Update(t.ID, func(cur *Task) error {
-			cur.DisabledReason = ""
+			if cur.DisabledReason == ReasonWorkDirMissing {
+				cur.DisabledReason = ""
+			}
 			return nil
 		})
 	}
@@ -595,6 +653,26 @@ func (s *scheduler) execute(t Task, trigger ...string) {
 	_ = s.store.AppendRun(rec)
 	if !rec.OK && s.logf != nil {
 		s.logf("crontab: 任务 %s 执行失败（kind=%s）: %s", t.ID, rec.Kind, rec.Error)
+	}
+}
+
+// disableEndAt 停用已过截止时间的任务（end_at_reached）。clearRunning=true 用于执行入口
+// 自行放弃本轮（此时 RunningSince 由本执行持有，可安全清零）；tick 侧传 false，避免误清
+// 其它仍在收口的执行标记。
+func (s *scheduler) disableEndAt(id string, clearRunning bool) {
+	_ = s.store.Update(id, func(cur *Task) error {
+		if cur.Enabled {
+			cur.Enabled = false
+			cur.NextRunAt = 0
+			cur.DisabledReason = ReasonEndAtReached
+		}
+		if clearRunning && cur.RunningSince > 0 {
+			cur.RunningSince = 0
+		}
+		return nil
+	})
+	if s.logf != nil {
+		s.logf("crontab: 任务 %s 已过 end_at，自动停用", id)
 	}
 }
 

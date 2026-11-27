@@ -217,11 +217,15 @@ func withJSONError(fn pluginsdk.ToolFunc) pluginsdk.ToolFunc {
 // ── 工具：crontab_add ─────────────────────────
 
 func (t *crontabPlugin) add(_ context.Context, args map[string]any, cx pluginsdk.CallContext) (any, error) {
-	if err := rejectUnknownArgs(args, "cron", "at", "delay", "action", "sandbox", "session_mode"); err != nil {
+	if err := rejectUnknownArgs(args, "cron", "at", "delay", "end_at", "action", "sandbox", "session_mode"); err != nil {
 		return nil, err
 	}
 	now := time.Now()
 	sched, err := parseScheduleInput(args["cron"], args["at"], args["delay"], now)
+	if err != nil {
+		return nil, err
+	}
+	endAt, _, err := parseEndAtArg(args["end_at"], now)
 	if err != nil {
 		return nil, err
 	}
@@ -252,11 +256,15 @@ func (t *crontabPlugin) add(_ context.Context, args map[string]any, cx pluginsdk
 			return nil, err
 		}
 	}
+	if endAt > 0 && next > endAt {
+		return nil, fmt.Errorf("end_at 早于首次执行时间（首次 %s）", formatUnix(next))
+	}
 	task := Task{
 		ID:          newTaskID(),
 		Cron:        sched.Cron,
 		Once:        sched.Once,
 		RunAt:       sched.RunAt,
+		EndAt:       endAt,
 		Action:      action,
 		Description: spec.Description(),
 		Enabled:     true,
@@ -292,7 +300,7 @@ func (t *crontabPlugin) add(_ context.Context, args map[string]any, cx pluginsdk
 // ── 工具：crontab_update ──────────────────────
 
 func (t *crontabPlugin) update(_ context.Context, args map[string]any, _ pluginsdk.CallContext) (any, error) {
-	if err := rejectUnknownArgs(args, "task_id", "cron", "at", "delay", "action", "sandbox", "session_mode"); err != nil {
+	if err := rejectUnknownArgs(args, "task_id", "cron", "at", "delay", "end_at", "action", "sandbox", "session_mode"); err != nil {
 		return nil, err
 	}
 	id := strings.TrimSpace(asString(args["task_id"]))
@@ -319,6 +327,10 @@ func (t *crontabPlugin) update(_ context.Context, args map[string]any, _ plugins
 	}
 	scheduleSet := hasCron || hasAt || hasDelay
 	now := time.Now()
+	endAt, endAtSet, err := parseEndAtArg(args["end_at"], now)
+	if err != nil {
+		return nil, err
+	}
 	var sched scheduleInput
 	if scheduleSet {
 		s, err := parseScheduleInput(cronText, atText, delayText, now)
@@ -376,6 +388,9 @@ func (t *crontabPlugin) update(_ context.Context, args map[string]any, _ plugins
 	if sessionModeSet {
 		changed = append(changed, "session_mode")
 	}
+	if endAtSet {
+		changed = append(changed, "end_at")
+	}
 	// UpdateTx：mutate / 写事务任一失败都回滚，避免「报告失败但状态已改」。
 	updated, err := t.store.UpdateTx(id, func(cur *Task) error {
 		if scheduleSet {
@@ -403,6 +418,9 @@ func (t *crontabPlugin) update(_ context.Context, args map[string]any, _ plugins
 		}
 		// 只有调度真的变化时才重算 next_run_at；仅改 action/sandbox 不推进到期时间，
 		// 避免「任务已到期但尚未被 tick 认领」时丢掉本次触发。停用任务保持 0。
+		if endAtSet {
+			cur.EndAt = endAt
+		}
 		if !cur.Enabled {
 			cur.NextRunAt = 0
 		} else if scheduleSet {
@@ -414,6 +432,23 @@ func (t *crontabPlugin) update(_ context.Context, args map[string]any, _ plugins
 					return err
 				}
 				cur.NextRunAt = n
+			}
+			// 同时改调度与截止：不允许改出一个「下一次已越过 end_at」的死调度。
+			if cur.EndAt > 0 && cur.NextRunAt > cur.EndAt {
+				return fmt.Errorf("end_at 早于下一次执行时间（%s）", formatUnix(cur.NextRunAt))
+			}
+		}
+		// 仅收紧截止（或清除）：下一次已越过新截止 → 立即停用并标注原因；
+		// 清除截止后把 end_at_reached 自动停用原因一并清掉（是否启用仍由用户显式决定）。
+		if endAtSet {
+			if endAt == 0 {
+				if cur.DisabledReason == ReasonEndAtReached {
+					cur.DisabledReason = ""
+				}
+			} else if cur.NextRunAt > endAt {
+				cur.Enabled = false
+				cur.NextRunAt = 0
+				cur.DisabledReason = ReasonEndAtReached
 			}
 		}
 		return nil
@@ -553,6 +588,10 @@ func (t *crontabPlugin) setEnabled(args map[string]any, enabled bool) (any, erro
 		if err := validateWorkDirForAction(t.cfg.Settings(), task.CreatedBy.WorkDir, task.Action.Type); err != nil {
 			return nil, err
 		}
+		if task.EndAt > 0 && time.Now().Unix() > task.EndAt {
+			return nil, fmt.Errorf("任务已过截止时间（end_at=%s），请先用 crontab_update 更新 end_at 或清除后再启用",
+				formatUnix(task.EndAt))
+		}
 	}
 	now := time.Now()
 	changed := false
@@ -577,6 +616,10 @@ func (t *crontabPlugin) setEnabled(args map[string]any, enabled bool) (any, erro
 						return err
 					}
 					cur.NextRunAt = n
+				}
+				if cur.EndAt > 0 && cur.NextRunAt > cur.EndAt {
+					return fmt.Errorf("下一次执行时间（%s）已超过 end_at（%s），请先更新 end_at 或调度",
+						formatUnix(cur.NextRunAt), formatUnix(cur.EndAt))
 				}
 			}
 			cur.Enabled = true
@@ -839,6 +882,10 @@ func taskView(t Task) map[string]any {
 	}
 	if t.NextRunAt > 0 {
 		v["next_run_at_local"] = localRFC3339(t.NextRunAt)
+	}
+	if t.EndAt > 0 {
+		v["end_at"] = t.EndAt
+		v["end_at_local"] = localRFC3339(t.EndAt)
 	}
 	if t.DisabledReason != "" {
 		v["disabled_reason"] = t.DisabledReason

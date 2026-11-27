@@ -218,6 +218,20 @@ func TestStatusForwardsPersistentQuery(t *testing.T) {
 	}
 }
 
+// TestSendForwardsQueue：send 透传 queue（忙时排队开关）。
+func TestSendForwardsQueue(t *testing.T) {
+	f := &fakeCaller{reply: map[string]any{"state": "queued"}}
+	p := &sessionPlugin{call: f}
+	if _, err := p.send(context.Background(), map[string]any{
+		"session_id": "s-1", "prompt": "继续", "queue": true,
+	}, testCx()); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if f.args["queue"] != true {
+		t.Fatalf("queue 未透传: %+v", f.args)
+	}
+}
+
 // TestSendResolvesTarget：send 必须解析出目标会话（省略/@top → top_session；@self → session）。
 func TestSendResolvesTarget(t *testing.T) {
 	cases := []struct {

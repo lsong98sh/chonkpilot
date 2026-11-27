@@ -171,13 +171,21 @@ func (r *runner) runAgent(ctx context.Context, t Task, spec *ActionSpec, now int
 	if sessionModeOf(t) == SessionModeOwn {
 		kind = sessionKindCrontabOwn
 	}
+	// 模板变量：创建时还不知道 task_id，由执行侧回填（避免"先 add 再 update"两步）。
+	//   {{task_id}}      → 本任务 id（目标会话用它 crontab_delete 结束巡检）
+	//   {{top_session}}  → 创建任务时用户所在顶层会话 id
+	//   {{session_id}}   → 创建任务时所在会话 id（子代理内创建时与 top 不同）
+	prompt := spec.Agent.Prompt
+	prompt = strings.ReplaceAll(prompt, "{{task_id}}", t.ID)
+	prompt = strings.ReplaceAll(prompt, "{{top_session}}", t.CreatedBy.TopSession)
+	prompt = strings.ReplaceAll(prompt, "{{session_id}}", t.CreatedBy.SessionID)
 	res, err := r.agents.RunAgent(ctx, agentRunReq{
 		WorkDir:     strings.TrimSpace(t.CreatedBy.WorkDir),
 		InstanceID:  t.CreatedBy.InstanceID,
 		SessionID:   ref.SessionID,
 		DialogID:    ref.DialogID,
 		SessionKind: kind,
-		Prompt:      spec.Agent.Prompt,
+		Prompt:      prompt,
 		AgentName:   spec.Agent.Agent,
 		Title:       title,
 		DisplayName: displayName,
