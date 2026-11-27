@@ -120,6 +120,32 @@ func (f *Frames[T]) HasPending(id string) bool {
 	return false
 }
 
+// EachPending 遍历**全部帧**（插入帧 + 主帧）的 pending 登记（只读；不初始化空表，
+// 不改变任何状态）。调用方须持锁。用于「当前正在等哪些工具」这类只读快照。
+func (f *Frames[T]) EachPending(fn func(id string, v T)) {
+	for _, frame := range f.stack {
+		for id, v := range frame.Pending {
+			fn(id, v)
+		}
+	}
+	for id, v := range f.main.Pending {
+		fn(id, v)
+	}
+}
+
+// EachInflight 遍历**全部帧**（插入帧 + 主帧）的 inflight 登记（只读；不初始化空表）。
+// 调用方须持锁。
+func (f *Frames[T]) EachInflight(fn func(id string, at time.Time)) {
+	for _, frame := range f.stack {
+		for id, at := range frame.Inflight {
+			fn(id, at)
+		}
+	}
+	for id, at := range f.main.Inflight {
+		fn(id, at)
+	}
+}
+
 // Depth 返回插入帧数（0 = 当前帧是主帧）。
 func (f *Frames[T]) Depth() int { return len(f.stack) }
 

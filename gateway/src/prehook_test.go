@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -382,5 +384,137 @@ func TestPreHookUnregisterStopsEmission(t *testing.T) {
 	}
 	if n := hookCalls.Load(); n != 0 {
 		t.Fatalf("注销后不应再发钩子消息，got %d", n)
+	}
+}
+
+// TestPreHookServerLevel：**server 级**声明（`mcp_server.pre_hook_subject`，S5/2026-11-27）与
+// kind=tool 逐工具声明同效：登记 provider → HasPreHooks/主题可见，任意工具执行前调用一次；
+// 移除 provider → 计数归零（不残留"幽灵钩子"）。
+func TestPreHookServerLevel(t *testing.T) {
+	bus, g := newTestGW(t, 2*time.Second)
+	p := newFakeProvider("hist", OriginUser)
+	p.tools = []*mcp.Tool{{Name: "status", Description: "status", InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}}}
+	ps := &providerState{
+		key: provKey("proxied", scopeGlobal, "plugin-history"),
+		entry: &ServerEntry{
+			ID: "plugin-history", Name: "plugin-history", Enabled: true, Origin: OriginUser,
+			PreHookSubject: "history-pre-tool-hook",
+		},
+		prov: p, status: "connected", cb: newBreaker(1, 30*time.Second, false), scope: scopeGlobal,
+	}
+	if err := g.reg.registerProvider(ps, p.tools, ""); err != nil {
+		t.Fatalf("register provider: %v", err)
+	}
+	close(p.release) // 工具立即返回
+	if !g.hasPreHooks() {
+		t.Fatal("server 级 pre_hook_subject 应使 HasPreHooks=true")
+	}
+	if got := g.preHookSubjects(); len(got) != 1 || got[0] != "history-pre-tool-hook" {
+		t.Fatalf("preHookSubjects = %v", got)
+	}
+
+	var hookCalls atomic.Int64
+	sub, err := bus.Subscribe(Op("history-pre-tool-hook"), func(_ context.Context, _ []byte) ([]byte, error) {
+		hookCalls.Add(1)
+		return json.Marshal(map[string]any{"ok": true})
+	})
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	t.Cleanup(func() { _ = sub() })
+	reportCh := make(chan map[string]any, 4)
+	bus.on(eventTaskReport, func(m map[string]any) { reportCh <- m })
+
+	res := gwCall(t, bus, "tools/call", map[string]any{
+		"name": "plugin-history_status", "instance_id": "ins-sh", "tool_call_id": "call-sh",
+	})
+	_ = gwPendingTaskID(t, res)
+	select {
+	case r := <-reportCh:
+		if r["state"] != "done" {
+			t.Fatalf("report = %v", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("工具终态未回报")
+	}
+	if n := hookCalls.Load(); n != 1 {
+		t.Fatalf("server 级钩子应被调用一次，got %d", n)
+	}
+
+	g.reg.removeProvider(ps.key)
+	if g.hasPreHooks() {
+		t.Fatal("provider 移除后钩子计数应归零")
+	}
+	if len(g.reg.PreHookSubjects()) != 0 {
+		t.Fatalf("移除后主题应清空: %v", g.reg.PreHookSubjects())
+	}
+}
+
+// TestPreHookServerSpecParsedToGateway：真实链路（servers/register → 连接 → 工具路由 →
+// doCall）验证 `mcp_server.pre_hook_subject` 生效。用一个进程内 Streamable HTTP MCP server
+// 冒充插件自带的 server（与生产 plugin.mcp.register 同形）。
+func TestPreHookServerSpecParsedToGateway(t *testing.T) {
+	bus, g := newTestGW(t, 10*time.Second)
+
+	ms := mcp.NewServer(&mcp.Implementation{Name: "hist", Version: "1"}, nil)
+	ms.AddTool(&mcp.Tool{
+		Name: "history_status", Description: "status",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return ms }, nil)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	if err := g.registerServer(&call{}, regMsg{
+		Name: "plugin-history",
+		ServerSpec: &regServerSpec{
+			URL:            ts.URL,
+			Transport:      "http",
+			Namespace:      "-",
+			Origin:         OriginBuiltin,
+			PreHookSubject: "history-pre-tool-hook",
+		},
+	}); err != nil {
+		t.Fatalf("servers/register: %v", err)
+	}
+	if !g.hasPreHooks() {
+		t.Fatal("servers/register 的 pre_hook_subject 未进入 HasPreHooks")
+	}
+
+	var hookCalls atomic.Int64
+	sub, err := bus.Subscribe(Op("history-pre-tool-hook"), func(_ context.Context, _ []byte) ([]byte, error) {
+		hookCalls.Add(1)
+		return json.Marshal(map[string]any{"ok": true})
+	})
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	t.Cleanup(func() { _ = sub() })
+	reportCh := make(chan map[string]any, 4)
+	bus.on(eventTaskReport, func(m map[string]any) { reportCh <- m })
+
+	res := gwCall(t, bus, "tools/call", map[string]any{
+		"name": "history_status", "instance_id": "ins-spec", "tool_call_id": "call-spec",
+	})
+	_ = gwPendingTaskID(t, res)
+	select {
+	case r := <-reportCh:
+		if r["state"] != "done" {
+			t.Fatalf("report = %v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("工具终态未回报")
+	}
+	if n := hookCalls.Load(); n != 1 {
+		t.Fatalf("server 级钩子应被调用一次，got %d", n)
+	}
+
+	if err := g.unregisterServer(&call{}, regMsg{Name: "plugin-history"}); err != nil {
+		t.Fatalf("servers/unregister: %v", err)
+	}
+	if g.hasPreHooks() {
+		t.Fatal("unregister 后钩子计数应归零")
 	}
 }

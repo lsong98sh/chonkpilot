@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -791,6 +792,29 @@ func (g *Gateway) CancelTurn(instanceID, turnID string) (int, error) {
 	return n, nil
 }
 
+// hasPreHooks 合并两处前置钩子声明：kind=tool（registeredProvider）与 server 级（registry）。
+func (g *Gateway) hasPreHooks() bool { return g.regProv.HasPreHooks() || g.reg.HasPreHooks() }
+
+// preHookSubjects 返回两处声明的去重主题（稳定序）。
+func (g *Gateway) preHookSubjects() []string {
+	seen := make(map[string]struct{})
+	for _, s := range g.regProv.PreHookSubjects() {
+		seen[s] = struct{}{}
+	}
+	for _, s := range g.reg.PreHookSubjects() {
+		seen[s] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for s := range seen {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // runPreHooks 执行全部已注册的前置钩子（注册方经 tools/register 的 pre_hook_subject 声明；
 // 2026-09-27）。与「注册工具远程回调」（§5.4）同构：Emit 到该相对主题并 await 同一主题，
 // 订阅者写回 v.Result / 返回 error。载荷 {tool, context, touch_files}（context 对齐 turn 上下文 +
@@ -803,10 +827,10 @@ func (g *Gateway) CancelTurn(instanceID, turnID string) (int, error) {
 //
 // **零开销**：无任何注册方声明钩子时 HasPreHooks() 为 false，调用方不进入本方法（不发消息）。
 func (g *Gateway) runPreHooks(ctx context.Context, req CallReq, route *toolRoute, entry *ServerEntry) (int, string) {
-	if !g.regProv.HasPreHooks() {
+	if !g.hasPreHooks() {
 		return 0, ""
 	}
-	subjects := g.regProv.PreHookSubjects()
+	subjects := g.preHookSubjects()
 	if len(subjects) == 0 {
 		return 0, ""
 	}
@@ -952,7 +976,7 @@ func (g *Gateway) doCall(ctx context.Context, req CallReq) (map[string]any, int,
 	// 2026-11-06（统一异步执行专题稿 §10.3）：钩子改在**执行池后台 goroutine** 内串行执行，
 	// doCall 立即返回 pending（不再同步等 PreHookTimeout）——结果/失败经 mcp-tasks-report 交付。
 	// **无钩子声明时零开销**：只做一次原子计数判定，不进入任何异步分支、不发消息。
-	hasPreHooks := g.regProv.HasPreHooks()
+	hasPreHooks := g.hasPreHooks()
 
 	// 契约策略（_meta）：async / async-threshold / timeout / policy_lock + usr `tool_async` 覆盖。
 	// 四模式（2026-11-14）：sync 仅同步 / async 仅异步 / auto 自动异步 / manual 手动异步。
@@ -1603,8 +1627,10 @@ type regServerSpec struct {
 	Headers     map[string]string `json:"headers,omitempty"`
 	Cwd         string            `json:"cwd,omitempty"`
 	HotTools    []string          `json:"hot_tools,omitempty"`
-	TimeoutSec  int               `json:"timeout,omitempty"`
-	Isolate     *bool             `json:"isolate,omitempty"` // 按 workdir 隔离连接；缺省（null）= 按 transport 推断：stdio→true / http|sse→false
+	// PreHookSubject：server 级前置钩子主题（执行任意工具前同步调用；失败即拒绝该调用）。
+	PreHookSubject string `json:"pre_hook_subject,omitempty"`
+	TimeoutSec     int    `json:"timeout,omitempty"`
+	Isolate        *bool  `json:"isolate,omitempty"` // 按 workdir 隔离连接；缺省（null）= 按 transport 推断：stdio→true / http|sse→false
 	// 池化配置（L6；键名与 servers.list / ServerEntry 一致）。
 	PoolKey       string `json:"pool_key,omitempty"`       // shared（缺省）| call
 	MaxConcurrent int    `json:"max_concurrent,omitempty"` // 每键实例上限（缺省 5；且 ≤ Params.MaxTasks）
@@ -1685,6 +1711,7 @@ func (g *Gateway) registerServer(v *call, req regMsg) error {
 	entry.Headers = s.Headers
 	entry.Cwd = s.Cwd
 	entry.HotTools = s.HotTools
+	entry.PreHookSubject = s.PreHookSubject
 	entry.TimeoutSec = s.TimeoutSec
 	entry.Isolate = s.Isolate // nil = 按 transport 推断（stdio→true）
 	entry.PoolKey = s.PoolKey

@@ -4,6 +4,19 @@
 > 定位：LLM chat 会话内核。一次 turn 的多步推理、工具循环、插话帧栈、异步回执、自动续写与状态机。
 > 唯一消费者：`E:\BizWorks\chonkpilot\src\lib\llm\server`（下称“消费方”）。
 
+> **P4.2 已执行（2026-11-26 用户批准立即删除）**：执行内核 `Engine`（本文件所述 RunTurn/帧栈/续写）
+> **已删除** —— 生产唯一执行器为 `agent.Chat` + `agent/internal/run`，主仓经
+> `llm/server.runAgentLoop` → `agentTurn` 接入（P3.2/P4.1 完成）。本次删除：
+> `engine.go`/`turnstate.go`/`lifecycle.go`（`Engine`/`New`/`NewForTurn`/`RunTurn*`/`RunSubTurn`/
+> `Deps`/`TurnParams`/`Runtime`/`RuntimeConfig`/`TurnState`/`TurnEvent`/`Apply`/`Replay`/Hook/Lifecycle）、
+> `chatadapter.Runner` 整包、`agent/parity` 双跑基线、主仓 `agentshadow_*` 测试、
+> 引擎专用端口（ContextProvider/TurnStore/Inbox/Clock/EventSink/Lifecycle）。
+> 保留（本包现在只提供契约）：`Message`/`ToolCall`/`ToolSpec`/`ToolResult`/`StepEvent`/`Usage`/
+> `InboxItem`、`StepRequest`/`StepOptions`/`TurnResult`/`ToolCallRecord`/`ErrMaxSteps`、
+> `LLMClient`/`ToolInvoker`/`ToolCatalog`。
+> 迁移目标：`agent.New` + `agent.Chat`（Send/Kick/SubmitToolResult、Snapshot/Subscribe）；
+> 覆盖改由 agent conformance/状态测试 + 全量 GUI e2e 承担（见 parity-matrix P4.2）。
+
 ---
 
 ## 1. 目标与非目标
@@ -101,6 +114,24 @@ chonkpilot-chat/
 - 新增 `Snapshot() TurnState` 与 `Resume(Deps, TurnState) (*Runtime, error)`，为跨进程恢复留入口。
 - 删除从不消费的 `Inflight.OpID/Async` 与 `Stash`，或明确保留为兼容字段并加注释。消费方不使用 `TurnState`，此改动零风险。
 
+### 3.3 状态转移表与轮内中间态（2026-11-22）
+
+`Apply` 的状态**只**由 `turnTransitions`（From / Event / Kind）决定；未声明的组合显式报
+`illegal transition`（不静默吸收）。终态只吸收声明过的迟到事件（`tool_result` /
+`inbox_insert` / `inbox_consume` / `llm_delta` / `llm_done` / `continue`）与同状态 `turn_end`。
+
+| 状态 | 落库 | 出口 |
+|---|---|---|
+| `pending` | 否（chat 初始态；DB 行恒 `running`） | `turn_start → running`；`turn_end → 终态` |
+| `running` | 是 | step / tool / inbox / `continue_wait` / `turn_end` |
+| `awaiting_tool` | **否**（轮内） | `tool_dispatch` / `tool_result` / `inbox_insert` / `turn_end` |
+| `awaiting_continue` | **否**（轮内，自动续写宽限期） | `continue` / `step_start` / `inbox_insert` / `turn_end`；迟到 `tool_result` 吸收 |
+| 四终态 | 是 | 只吸收上列声明事件 |
+
+`awaiting_user` **不由内核产生**：`ask_user` 是异步交接（调用即返回占位 tool 结果），等用户
+回答时它已不在 Pending/Inflight，且轮次可能已收尾。人机等待改由宿主的 `tool_names`
+（含合成的 `ask_user`）与 Ask 中心快照派生展示，不引入独立状态。
+
 ---
 
 ## 4. 测试文件命名规范
@@ -193,7 +224,7 @@ chonkpilot-chat/
 |---|---|---|---|
 | C1 | 生产启用事件日志：`AppendEvent` 落地、`EventLogLevel` 改为可配置、引擎补齐 `llm_delta/llm_done` 记录 | **行为变化**：开始写 `turn_events` 表 | 必须先确认表/清理策略；消费方改 `engine_turn.go:175/383` |
 | C2 | 跨进程恢复：`Snapshot/Resume` 接生产恢复轮 | **行为变化**：恢复不再重放上下文 | 需消费方改恢复入口；先做灰度开关 |
-| C3 | `awaiting_user` 真正可达（ask 目标态） | **行为变化**：等待语义从 `Pending+tool_result` 迁移 | 需消费方同步改 ask 回执路由；不建议与 B 批合并 |
+| C3 | ~~`awaiting_user` 真正可达~~（2026-11-22 取消） | — | 不落地：ask_user 为异步交接，等回答时不在在飞集合；改由宿主 `tool_names` / Ask 快照派生展示 |
 | C4 | 同 step 多 Pending 并发等待 | **行为变化**：派发/等待顺序变化 | 需要消费方确认工具幂等与顺序假设 |
 | C5 | `Trace` 的 Sink 序列纳入默认 `Verify` | 影子测试期望可能变化 | 建议先只提供 `VerifyFull`，稳定后再改默认 |
 

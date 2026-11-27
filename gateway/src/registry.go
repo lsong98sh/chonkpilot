@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -113,6 +114,8 @@ type providerState struct {
 	cb     *breaker
 	tools  []*toolRoute
 	scope  string // 归属域："" = global；否则 = instance id（该 provider 工具仅归属 instance 可见）
+	// hooked 表示该 provider 的 server 级前置钩子已计入 registry.serverHooks（注册/移除配对用）。
+	hooked bool
 }
 
 // catalogAsset 是目录资产（tool/prompt/skill/resource；25 §5/T2：agent 已撤出资产面）条目：
@@ -179,6 +182,10 @@ type registry struct {
 	providers map[string]*providerState
 	order     []string
 	assets    map[string]*catalogAsset // key = kind + ":" + name
+	// serverHooks = server 级前置钩子主题引用计数（ServerEntry.PreHookSubject；同主题多 server → 计数）；
+	// serverHookN = 快速判定（原子，无钩子时 doCall 零开销不发消息）。kind=tool 的钩子在 regProv 内独立计数。
+	serverHooks map[string]int
+	serverHookN atomic.Int64
 }
 
 func newRegistry() *registry {
@@ -252,7 +259,64 @@ func (r *registry) registerProviderScopedLocked(ps *providerState, proxyTools []
 		r.order = append(r.order, ps.key)
 	}
 	r.providers[ps.key] = ps
+	r.addServerHookLocked(ps)
 	return nil
+}
+
+// addServerHookLocked 计入 provider 的 server 级前置钩子（须持 r.mu；幂等 per provider）。
+// Provider 经 registerFailed 先登记、后经 registerProvider 成功，因此计数放在这里而非 registerFailed。
+func (r *registry) addServerHookLocked(ps *providerState) {
+	if ps == nil || ps.entry == nil || ps.hooked {
+		return
+	}
+	subj := strings.TrimSpace(ps.entry.PreHookSubject)
+	if subj == "" {
+		return
+	}
+	if r.serverHooks == nil {
+		r.serverHooks = make(map[string]int)
+	}
+	r.serverHooks[subj]++
+	ps.hooked = true
+	r.serverHookN.Add(1)
+}
+
+// removeServerHookLocked 回收 provider 的 server 级前置钩子声明（须持 r.mu；幂等）。
+func (r *registry) removeServerHookLocked(ps *providerState) {
+	if ps == nil || !ps.hooked {
+		return
+	}
+	ps.hooked = false
+	subj := ""
+	if ps.entry != nil {
+		subj = strings.TrimSpace(ps.entry.PreHookSubject)
+	}
+	if subj != "" {
+		if n := r.serverHooks[subj]; n <= 1 {
+			delete(r.serverHooks, subj)
+		} else {
+			r.serverHooks[subj] = n - 1
+		}
+	}
+	r.serverHookN.Add(-1)
+}
+
+// HasPreHooks 是否存在 server 级前置钩子（原子快速判定；kind=tool 钩子见 registeredProvider）。
+func (r *registry) HasPreHooks() bool { return r.serverHookN.Load() > 0 }
+
+// PreHookSubjects 返回去重后的 server 级前置钩子主题（稳定序；无钩子 → nil）。
+func (r *registry) PreHookSubjects() []string {
+	if r.serverHookN.Load() <= 0 {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, 0, len(r.serverHooks))
+	for subj := range r.serverHooks {
+		out = append(out, subj)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // buildProviderRoutesLocked 构建某 provider 的全部路由（深拷贝工具 → 暴露名/alias/hot/展示名注入），
@@ -528,6 +592,7 @@ func (r *registry) removeProvider(key string) int {
 	for _, rt := range ps.tools {
 		delete(r.routes, routeKey(rt.Scope, rt.Name))
 	}
+	r.removeServerHookLocked(ps)
 	delete(r.providers, key)
 	for i, k := range r.order {
 		if k == key {

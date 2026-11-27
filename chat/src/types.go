@@ -145,11 +145,3 @@ type Event struct {
 	// DelayMilli 是自动续写宽限期毫秒数（session_interrupted；未启用续写 → 0）。
 	DelayMilli int64 `json:"auto_continue_delay_ms,omitempty"`
 }
-
-// TurnEvent 是 TurnState 事件日志的一条（重放游标 Seq 单调；Payload 为 JSON 原文）。
-type TurnEvent struct {
-	Seq     uint64          `json:"seq"`
-	Type    TurnEventType   `json:"type"`
-	At      time.Time       `json:"at"`
-	Payload json.RawMessage `json:"payload,omitempty"`
-}

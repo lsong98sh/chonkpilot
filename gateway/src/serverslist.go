@@ -111,6 +111,10 @@ type ServerEntry struct {
 	// SandboxDirs 是该 server 的安全目录快照（prj `security-*` → {dir, writable}），
 	// 由装配层注入；仅开关开启（tool_sandbox.mcps）+ 传输 stdio + 非空时随 spawn 环境变量下发。
 	SandboxDirs []SandboxRule `json:"sandbox_dirs,omitempty"`
+	// PreHookSubject 是该 server 声明的前置钩子主题（`mcp_server.pre_hook_subject`）：
+	// gateway 在执行**任意**工具前向该主题同步发一次请求，失败即拒绝该次调用。
+	// 2026-11-27（S5）：原仅 kind=tool 逐工具声明（history 旁路注册），迁到 MCP 后由 server 级承载。
+	PreHookSubject string `json:"pre_hook_subject,omitempty"`
 
 	// 池化配置（L6；键名与设计稿 §3.6 一致）。缺省值见 PoolKeyMode / MaxConcurrentOrDefault /
 	// GraceOrDefault。

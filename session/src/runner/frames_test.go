@@ -118,3 +118,33 @@ func TestFramesOpenMatchesMigration(t *testing.T) {
 		t.Fatal("有 inflight → 非 open")
 	}
 }
+
+// TestFramesEachOutstanding：遍历覆盖主帧 + 全部插入帧（用于只读快照，如 tool_names）。
+func TestFramesEachOutstanding(t *testing.T) {
+	var f Frames[frameTestPending]
+	f.CurrentPending()["tk-main"] = frameTestPending{toolCallID: "c-main"}
+	f.CurrentInflight()["c-main-i"] = time.Now()
+	f.Push(&Frame[frameTestPending]{
+		Pending:  map[string]frameTestPending{"tk-child": {toolCallID: "c-child"}},
+		Inflight: map[string]time.Time{"c-child-i": time.Now()},
+	})
+
+	pending := map[string]bool{}
+	f.EachPending(func(_ string, v frameTestPending) { pending[v.toolCallID] = true })
+	if !pending["c-main"] || !pending["c-child"] || len(pending) != 2 {
+		t.Fatalf("EachPending=%v", pending)
+	}
+	inflight := map[string]bool{}
+	f.EachInflight(func(id string, _ time.Time) { inflight[id] = true })
+	if !inflight["c-main-i"] || !inflight["c-child-i"] || len(inflight) != 2 {
+		t.Fatalf("EachInflight=%v", inflight)
+	}
+
+	// 只读：空表不得被懒初始化（不改变 open 判定）。
+	var empty Frames[frameTestPending]
+	empty.EachPending(func(string, frameTestPending) {})
+	empty.EachInflight(func(string, time.Time) {})
+	if empty.main.Pending != nil || empty.main.Inflight != nil {
+		t.Fatal("遍历不应初始化空表")
+	}
+}
