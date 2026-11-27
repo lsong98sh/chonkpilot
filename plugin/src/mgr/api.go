@@ -294,13 +294,7 @@ func (m *Manager) registerMCP(ctx context.Context, pluginID string, req pluginbr
 	if ns == "" {
 		ns = "-"
 	}
-	hot := req.HotTools
-	if len(hot) == 0 {
-		hot = mf.MCP.HotTools
-	}
-	if len(hot) == 0 {
-		hot = []string{"*"}
-	}
+	hot := hotToolsFor(req.HotTools, mf.MCP.HotTools)
 	category := req.Category
 	if category == "" {
 		category = mf.MCP.Category
@@ -317,7 +311,17 @@ func (m *Manager) registerMCP(ctx context.Context, pluginID string, req pluginbr
 		timeout = 60
 	}
 	if m.opts.RegisterMCP != nil {
-		if err := m.opts.RegisterMCP(ctx, name, req.URL, req.Token, ns, hot, category, mf.MCP.Origin, timeout); err != nil {
+		if err := m.opts.RegisterMCP(ctx, pluginbridge.MCPRegistration{
+			Name:           name,
+			URL:            req.URL,
+			Token:          req.Token,
+			Namespace:      ns,
+			Category:       category,
+			Origin:         mf.MCP.Origin,
+			HotTools:       hot,
+			TimeoutSec:     timeout,
+			PreHookSubject: req.PreHookSubject,
+		}); err != nil {
 			m.setStatus(p, StatusError, "MCP 注册失败: "+err.Error())
 			return err
 		}
@@ -336,6 +340,22 @@ func (m *Manager) registerMCP(ctx context.Context, pluginID string, req pluginbr
 func (m *Manager) unregisterMCP(_ context.Context, pluginID string) error {
 	if m.opts.UnregisterMCP != nil {
 		m.opts.UnregisterMCP("plugin-" + pluginID)
+	}
+	return nil
+}
+
+// hotToolsFor 决定下游注册时上报的 hot 列表：插件自报优先，其次 manifest，都空 = **无 hot**。
+//
+// 语义（2026-11-27，S0）：注册 ≠ hot。hot 只是 LLM 下发面的过滤条件（`_meta.hot` →
+// `toolsForLLM`），渐进式发现（mcp_find / mcp_match / mcp_load）覆盖全部已注册工具；
+// hot 由 UI 定制（usr `tool_hot`）。原「空 → ["*"]」回落会让插件一注册就整面下发给 LLM，
+// 已删除（内置插件均在 manifest 显式声明，不受影响）。
+func hotToolsFor(reported, manifest []string) []string {
+	if len(reported) > 0 {
+		return reported
+	}
+	if len(manifest) > 0 {
+		return manifest
 	}
 	return nil
 }

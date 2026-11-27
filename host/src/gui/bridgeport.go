@@ -39,6 +39,9 @@ type Bridge interface {
 	EmitFrontend(typ, payloadJSON string)
 	PublishEvent(typ, payloadJSON string) (result any, errs []error)
 	WaitForEvent(ctx context.Context, typ string) (map[string]any, error)
+	// SetEventSink 注入**前端事件出口**（S3，2026-11-27）：非 nil 时优先于 WebView Eval 派发；
+	// 返回 false（无 WS 客户端）→ 回落 Eval。窗口关闭 / 切换时传 nil 复位。
+	SetEventSink(fn func(typ, payloadJSON, src string) bool)
 	// ── 只读业务视图（主窗口接线 / 运行态归属判定用）──────────────────────
 	PrjConfigList() map[string]any
 	SessionKind(sessionID string) string

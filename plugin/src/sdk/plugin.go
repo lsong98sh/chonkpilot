@@ -28,13 +28,13 @@ import (
 // 宿主注入的环境变量。
 const (
 	EnvAddr     = "CHONKPILOT_PLUGIN_ADDR"
+	EnvWSToken  = "CHONKPILOT_PLUGIN_WS_TOKEN" // ws 后端握手令牌（与 EnvAddr 的 ws:// 前缀配套）
 	EnvRoot     = "CHONKPILOT_PLUGIN_ROOT"
 	EnvDataDir  = "CHONKPILOT_PLUGIN_DATA_DIR"
 	EnvWorkDir  = "CHONKPILOT_PLUGIN_WORK_DIR"
 	EnvConfig   = "CHONKPILOT_PLUGIN_CONFIG"
 	EnvSecrets  = "CHONKPILOT_PLUGIN_SECRETS"
 	EnvMCPToken = "CHONKPILOT_PLUGIN_TOKEN"
-	DefaultAddr = ""
 	defaultWait = 15 * time.Second
 	// maxFrameSize 与宿主侧 transport 缺省（transport.DefaultMaxFrameBytes）对齐：
 	// 宿主 → 插件的大应答（如 data-session-history 取整会话轮次，memory 沉淀用）不受更小上限截断。
@@ -174,10 +174,13 @@ func New(opts Options) (*Plugin, error) {
 	if addr == "" {
 		return nil, fmt.Errorf("pluginsdk: %s 为空（应由宿主注入）", EnvAddr)
 	}
-	to := transport.Options{Backend: transport.BackendUDS, Addr: addr, MaxFrameBytes: maxFrameSize}
-	if strings.HasPrefix(addr, "tcp://") {
-		to.Backend = transport.BackendTCP
-		to.Addr = strings.TrimPrefix(addr, "tcp://")
+	// 唯一后端 = WebSocket（S4，2026-11-27）：地址可为 `ws://host:port/ws` 或裸 `host:port`
+	// （dial 自动补 `ws://` 与 `/ws`）。握手令牌由宿主经 `CHONKPILOT_PLUGIN_WS_TOKEN` 下发。
+	to := transport.Options{
+		Backend:       transport.BackendWS,
+		Addr:          addr,
+		MaxFrameBytes: maxFrameSize,
+		Token:         strings.TrimSpace(os.Getenv(EnvWSToken)),
 	}
 	dialCtx, cancel := context.WithTimeout(context.Background(), opts.Timeout)
 	defer cancel()
@@ -652,9 +655,11 @@ func (p *Plugin) startMCP() error {
 		}
 	}()
 	// 等 HTTP server 可用（同一进程内 listen 已成功，通常无需等待）。
-	if _, err := p.Call(context.Background(), "plugin.mcp.register", map[string]any{
-		"url": p.mcpURL, "token": token, "hot_tools": hot,
-	}); err != nil {
+	reg := map[string]any{"url": p.mcpURL, "token": token, "hot_tools": hot}
+	if p.mf != nil && strings.TrimSpace(p.mf.MCP.PreHookSubject) != "" {
+		reg["pre_hook_subject"] = strings.TrimSpace(p.mf.MCP.PreHookSubject)
+	}
+	if _, err := p.Call(context.Background(), "plugin.mcp.register", reg); err != nil {
 		p.stopMCP()
 		return err
 	}

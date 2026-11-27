@@ -373,6 +373,8 @@ type appHandler struct {
 	pluginAssets *pluginAssetHandler
 	// pluginActions 提供 `/plugins/<id>/api/<action>`（插件 UI 动作面，PLUGIN-UI-1）；nil = 404。
 	pluginActions *pluginActionHandler
+	// wsURL 是本窗口前端 WS 消息通道地址（S3；空 = 未启用，前端回落 /publish + Eval）。
+	wsURL string
 }
 
 // windows 返回本窗口所属项目的小窗口表（nil 项目 → 进程级表，flash / --no-server）。
@@ -589,20 +591,37 @@ func (h *appHandler) handlePublish(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	writePublishResult(w, func() (any, []error) { return h.dispatchPublish(body.Type, body.Payload) })
+}
+
+// dispatchPublish 是前端发布事件的**唯一处理逻辑**（HTTP `/publish` 与 WS 通道共用）：
+// 窗口面消息由宿主侧处理（需要窗口能力，不进入桥），其余交桥 PublishEvent。
+func (h *appHandler) dispatchPublish(topic, payload string) (any, []error) {
 	// gui.window.status：统一窗口控制/查询（command 语义见 handleWindowStatus）。
-	if body.Type == msgkeys.TopicGuiWindowStatus {
-		writePublishResult(w, func() (any, []error) { return h.handleWindowStatus(body.Payload) })
-		return
+	if topic == msgkeys.TopicGuiWindowStatus {
+		return h.handleWindowStatus(payload)
 	}
 	// 窗口面消息（MW-6：open-chat / list / set-title）由**宿主侧**处理（同 gui.window.status
 	// 口径：需要窗口能力，不进入桥）。
-	if isWindowMessage(body.Type) {
-		writePublishResult(w, func() (any, []error) { return h.handleWindowMessage(body.Type, body.Payload) })
-		return
+	if isWindowMessage(topic) {
+		return h.handleWindowMessage(topic, payload)
 	}
-	writePublishResult(w, func() (any, []error) {
-		return h.br.PublishEvent(body.Type, body.Payload)
-	})
+	return h.br.PublishEvent(topic, payload)
+}
+
+// dispatchPublishWS 是 WS 通道用的适配：errors 由 []error 转为字符串数组（回包 JSON 形状）。
+func (h *appHandler) dispatchPublishWS(topic, payload string) (any, []string) {
+	res, errs := h.dispatchPublish(topic, payload)
+	if len(errs) == 0 {
+		return res, nil
+	}
+	out := make([]string, 0, len(errs))
+	for _, e := range errs {
+		if e != nil {
+			out = append(out, e.Error())
+		}
+	}
+	return res, out
 }
 
 // handleWindowStatus 统一窗口控制/查询（gui.window.status，61-消息一览 §1）：
@@ -711,7 +730,7 @@ func (h *appHandler) serveStatic(w http.ResponseWriter, r *http.Request, path st
 			authed = h.authed()
 		}
 		script := "<script>window.__chonkpilotInstanceId=" + strconv.Quote(h.br.InstanceID()) + ";" +
-			"window.__ck=" + bootstrapJSON(h.form, h.br.InstanceID(), h.requireAuth, authed) + ";</script>"
+			"window.__ck=" + bootstrapJSON(h.form, h.br.InstanceID(), h.requireAuth, authed, h.wsURL) + ";</script>"
 		s := string(b)
 		if i := strings.Index(s, "<head>"); i >= 0 {
 			j := i + len("<head>")
@@ -752,12 +771,14 @@ func (h *appHandler) serveStatic(w http.ResponseWriter, r *http.Request, path st
 // 注：**未认证时 instanceId 仍注入入口绑定值**（既有兼容值）—— 它是事件过滤 / `/show` URL /
 // 前端 payload 注入的既有依赖，且**不构成凭据**（22 §2）；前端据 `requireAuth && !authed`
 // 分派登录视图，**不据 instanceId 判身份**。
-func bootstrapJSON(form, instanceID string, requireAuth, authed bool) string {
+func bootstrapJSON(form, instanceID string, requireAuth, authed bool, wsURL string) string {
 	b, err := json.Marshal(map[string]any{
 		"form":        form,
 		"requireAuth": requireAuth,
 		"authed":      authed,
 		"instanceId":  instanceID,
+		// ws 非空 = 前端走 WebSocket 消息面（S3，2026-11-27）；空 = 回落 POST /publish + Eval。
+		"ws": wsURL,
 	})
 	if err != nil {
 		return "{}"

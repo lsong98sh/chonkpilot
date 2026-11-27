@@ -13,6 +13,7 @@ type stubBridge struct {
 	id   string
 	bus  mq.Bus
 	last []string
+	sink func(typ, payloadJSON, src string) bool
 }
 
 func (s *stubBridge) Start() error           { return nil }
@@ -35,6 +36,8 @@ func (s *stubBridge) PublishEvent(typ, payloadJSON string) (any, []error) {
 	s.last = append(s.last, typ)
 	return nil, nil
 }
+func (s *stubBridge) SetEventSink(fn func(typ, payloadJSON, src string) bool) { s.sink = fn }
+
 func (s *stubBridge) WaitForEvent(ctx context.Context, typ string) (map[string]any, error) {
 	return nil, context.Canceled
 }

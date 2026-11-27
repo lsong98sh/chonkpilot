@@ -3,7 +3,6 @@ package bridge
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,7 +15,7 @@ import (
 func TestFilterChainActions(t *testing.T) {
 	bus, _ := mq.New(mq.Options{})
 	defer bus.Close()
-	addr := filepath.Join(t.TempDir(), "plugin.sock")
+	addr := "127.0.0.1:0"
 	srv := New(Options{Bus: bus, Addr: addr})
 	if err := srv.Start(); err != nil {
 		t.Fatalf("start: %v", err)
@@ -25,7 +24,7 @@ func TestFilterChainActions(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendUDS, Addr: srv.Addr()})
+	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendWS, Addr: srv.Addr()})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}

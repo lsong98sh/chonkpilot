@@ -30,6 +30,9 @@ type Manifest struct {
 		Category  string         `json:"category"`
 		Origin    string         `json:"origin"`
 		Tools     []ManifestTool `json:"tools"`
+		// PreHookSubject：server 级前置钩子主题（可选）。随 plugin.mcp.register 上报给宿主，
+		// 由 gateway 在任意工具执行前同步调用（失败即拒绝）。history 使用（S5）。
+		PreHookSubject string `json:"pre_hook_subject"`
 	} `json:"mcp"`
 
 	Config struct {

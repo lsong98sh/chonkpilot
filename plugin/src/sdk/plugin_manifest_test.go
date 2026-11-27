@@ -1,9 +1,11 @@
 package pluginsdk_test
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,16 +16,20 @@ import (
 )
 
 // startBridgeCapture 起一个真实插件桥，并捕获 `plugin.hello` 上报的 manifest 原始字节。
-func startBridgeCapture(t *testing.T, captured *json.RawMessage, calls *int) *bridge.Server {
+// 传输 = WebSocket（S4 唯一后端）；令牌由调用方通过 EnvWSToken 注入 SDK。
+func startBridgeCapture(t *testing.T, backend transport.Backend, token string, captured *json.RawMessage, calls *int) *bridge.Server {
 	t.Helper()
 	bus, err := mq.New(mq.Options{})
 	if err != nil {
 		t.Fatalf("bus: %v", err)
 	}
+	addr := "127.0.0.1:0"
+	to := transport.Options{Backend: transport.BackendWS, Token: token}
 	srv := bridge.New(bridge.Options{
-		Bus:     bus,
-		Addr:    filepath.Join(t.TempDir(), "plugin.sock"),
-		Version: "test",
+		Bus:       bus,
+		Addr:      addr,
+		Transport: to,
+		Version:   "test",
 		Plugins: bridge.PluginHooks{
 			RegisterManifest: func(_ string, raw json.RawMessage) error {
 				*calls++
@@ -44,7 +50,7 @@ func startBridgeCapture(t *testing.T, captured *json.RawMessage, calls *int) *br
 func TestHelloReportsEmbeddedManifest(t *testing.T) {
 	var captured json.RawMessage
 	calls := 0
-	srv := startBridgeCapture(t, &captured, &calls)
+	srv := startBridgeCapture(t, transport.BackendWS, "", &captured, &calls)
 
 	root := t.TempDir()
 	t.Setenv(sdk.EnvRoot, root)
@@ -83,7 +89,7 @@ func TestHelloReportsEmbeddedManifest(t *testing.T) {
 
 // 未提供 Options.Manifest → 明确失败（插件必须内嵌 manifest，不允许回退 ID / 0.0.0）。
 func TestNewRequiresManifest(t *testing.T) {
-	srv := startBridgeCapture(t, new(json.RawMessage), new(int))
+	srv := startBridgeCapture(t, transport.BackendWS, "", new(json.RawMessage), new(int))
 	if _, err := sdk.New(sdk.Options{Addr: srv.Addr()}); err == nil {
 		t.Fatal("未提供 Manifest 应返回错误")
 	}
@@ -91,7 +97,7 @@ func TestNewRequiresManifest(t *testing.T) {
 
 // manifest 缺少 id/name/version → 明确失败（身份字段不得回退）。
 func TestNewRejectsIncompleteManifest(t *testing.T) {
-	srv := startBridgeCapture(t, new(json.RawMessage), new(int))
+	srv := startBridgeCapture(t, transport.BackendWS, "", new(json.RawMessage), new(int))
 	for _, raw := range []string{
 		`{"name":"演示","version":"2.0.0"}`,
 		`{"id":"demo","version":"2.0.0"}`,
@@ -106,7 +112,7 @@ func TestNewRejectsIncompleteManifest(t *testing.T) {
 // startHelloCapture 起一个最小传输端点，捕获 `plugin.hello` 的顶层 payload 并回应成功。
 func startHelloCapture(t *testing.T) (addr string, payloads <-chan map[string]any) {
 	t.Helper()
-	ep, err := transport.Listen(transport.Options{Backend: transport.BackendTCP, Addr: "127.0.0.1:0"})
+	ep, err := transport.Listen(transport.Options{Backend: transport.BackendWS, Addr: "127.0.0.1:0"})
 	if err != nil {
 		t.Fatalf("transport.Listen: %v", err)
 	}
@@ -129,7 +135,7 @@ func startHelloCapture(t *testing.T) (addr string, payloads <-chan map[string]an
 		ch <- m
 		_ = c.Send(transport.Frame{Kind: transport.KindRes, ID: f.ID, OK: true, Result: map[string]any{}})
 	}()
-	return "tcp://" + ep.Addr(), ch
+	return ep.Addr(), ch
 }
 
 // hello 顶层不得再带 name / version：名称/版本由 manifest 自述，manifest 原样上报。
@@ -171,5 +177,100 @@ func TestHelloPayloadOmitsNameVersion(t *testing.T) {
 	feat, ok := got["features"].(map[string]any)
 	if !ok || feat["mcp"] != "http" {
 		t.Fatalf("features 应原样上报: %+v", got["features"])
+	}
+}
+
+// ws 前门（S2，2026-11-27）：同一套 hello/manifest 语义；令牌由宿主经环境变量下发。
+func TestHelloOverWebSocket(t *testing.T) {
+	var captured json.RawMessage
+	calls := 0
+	const token = "s3cret"
+	srv := startBridgeCapture(t, transport.BackendWS, token, &captured, &calls)
+	if !strings.HasPrefix(srv.Addr(), "ws://") || !strings.HasSuffix(srv.Addr(), "/ws") {
+		t.Fatalf("ws 前门地址形态不符: %q", srv.Addr())
+	}
+	t.Setenv(sdk.EnvWSToken, token)
+
+	embedded := []byte(`{"schema":"chonkpilot.plugin/v1","id":"demo-ws","version":"1.0.0","name":"WS 演示"}`)
+	cli, err := sdk.New(sdk.Options{Addr: srv.Addr(), Manifest: embedded})
+	if err != nil {
+		t.Fatalf("sdk.New(ws): %v", err)
+	}
+	defer cli.Close()
+	if calls != 1 {
+		t.Fatalf("RegisterManifest 调用次数 = %d, want 1", calls)
+	}
+	var got struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(captured, &got); err != nil || got.ID != "demo-ws" {
+		t.Fatalf("ws hello manifest 上报异常: %v raw=%s", err, captured)
+	}
+}
+
+// ws 令牌不符 → 握手失败（SDK 明确报错，不静默降级）。
+func TestWebSocketBadTokenRejected(t *testing.T) {
+	srv := startBridgeCapture(t, transport.BackendWS, "right", new(json.RawMessage), new(int))
+	t.Setenv(sdk.EnvWSToken, "wrong")
+	_, err := sdk.New(sdk.Options{
+		Addr:     srv.Addr(),
+		Manifest: []byte(`{"schema":"chonkpilot.plugin/v1","id":"demo","version":"1.0.0","name":"x"}`),
+	})
+	if err == nil {
+		t.Fatal("错误令牌应握手失败")
+	}
+}
+
+// TestMCPRegisterCarriesPreHookSubject：manifest `mcp.pre_hook_subject` 随 plugin.mcp.register
+// 上报（S5：history 的 server 级打点钩子）。宿主 manager 再把它透传给 gateway
+// `mcp_server.pre_hook_subject`。
+func TestMCPRegisterCarriesPreHookSubject(t *testing.T) {
+	bus, err := mq.New(mq.Options{})
+	if err != nil {
+		t.Fatalf("bus: %v", err)
+	}
+	defer bus.Close()
+	regCh := make(chan bridge.PluginMCPRegister, 1)
+	srv := bridge.New(bridge.Options{
+		Bus:     bus,
+		Addr:    "127.0.0.1:0",
+		Version: "test",
+		Plugins: bridge.PluginHooks{
+			RegisterManifest: func(string, json.RawMessage) error { return nil },
+			RegisterMCP: func(_ context.Context, _ string, req bridge.PluginMCPRegister) error {
+				regCh <- req
+				return nil
+			},
+		},
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer srv.Close()
+
+	embedded := []byte(`{"schema":"chonkpilot.plugin/v1","id":"demo-hook","version":"1.0.0","name":"hook demo",
+		"mcp":{"mode":"http","namespace":"-","hot_tools":[],"pre_hook_subject":"demo-pre-tool-hook"}}`)
+	cli, err := sdk.New(sdk.Options{Addr: srv.Addr(), Manifest: embedded})
+	if err != nil {
+		t.Fatalf("sdk.New: %v", err)
+	}
+	defer cli.Close()
+	cli.Tool("demo_tool", "demo", map[string]any{"type": "object", "properties": map[string]any{}},
+		func(context.Context, map[string]any, sdk.CallContext) (any, error) { return sdk.Text("ok"), nil })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = cli.Run(ctx) }()
+
+	select {
+	case req := <-regCh:
+		if req.PreHookSubject != "demo-pre-tool-hook" {
+			t.Fatalf("PreHookSubject = %q, want demo-pre-tool-hook", req.PreHookSubject)
+		}
+		if len(req.HotTools) != 0 {
+			t.Fatalf("hot_tools 应为空，got %v", req.HotTools)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("plugin.mcp.register 未到达宿主")
 	}
 }

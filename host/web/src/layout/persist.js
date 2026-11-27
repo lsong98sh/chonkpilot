@@ -24,8 +24,11 @@ import { cloneTree } from '../layout-free/utils/layout'
  *
  * v7（2026-11-02）：顶部工具栏分区重排（配置移到左侧、右侧图标化、任务详情改为区域显隐）
  * → 见 `migrateDoc`：旧文档的 `topToolbar` 整体替换为新默认条目。
+ *
+ * v8（2026-11-24）：顶部工具栏「配置」右侧新增「待办」菜单（宿主业务入口，`preview-tab-open`）。
+ * → 见 `migrateDoc`：**逐项插入**（不整体替换），保留用户已有的栏定制。
  */
-export const DOC_VERSION = 7
+export const DOC_VERSION = 8
 
 /* ── 默认尺寸（语义命名，不复用已删除的旧配置键名）──────────── */
 const D = {
@@ -142,12 +145,23 @@ function barWith(items) {
 /** 顶部工具栏条目（§3.4 栏拆解表）
  *
  * 分区（2026-11-02 用户定稿）：
- *   左：打开 / 最近（箭头）/ 配置；
+ *   左：打开 / 最近（箭头）/ 配置 / 待办；
  *   中：全局搜索；
  *   右：场景 / 主题 / 语言 / 会话 / 任务详情 / 布局（一律图标，hover 出 tooltip）。
  * 插件维护入口已并入「配置」菜单（`tb_set_plugins`），不再单列按钮。
  * 窗口控件（最小化 / 最大化 / 关闭）属于外壳固定件，不在此表（§4.2）。
  */
+
+/**
+ * 「待办」菜单条目（v8 新增）：默认栏与 `migrateDoc` 共用**同一份定义**。
+ * 只引用既有宿主主题 `preview-tab-open`（不新增主题）；业务页由主仓 `CodeView` 承载。
+ */
+function todoMenuItem() {
+  return barMenu('tb_todo', 'left', '待办', 'list-checks', [
+    menuLeaf('tb_todo_open', '打开待办面板', 'list-checks', pmq('preview-tab-open', { kind: 'todo' })),
+  ], { style: 'icon-text', tooltip: '待办' })
+}
+
 export function chonkTopToolbar() {
   const settings = barMenu('tb_settings', 'left', '配置', 'setting',
     [
@@ -178,6 +192,7 @@ export function chonkTopToolbar() {
     barButton('tb_open', 'left', '打开', 'folder-opened', pmq('workdir-open', {})),
     barView('tb_recent', 'left', 'recent-dirs'),
     settings,
+    todoMenuItem(),
     // 中间区：全局搜索（栏视图条目，§3.4）
     barView('tb_search', 'center', 'search', { grow: true }),
     // 靠右区（数组顺序 = 视觉左 → 右，机制层靠右区右对齐）
@@ -268,6 +283,11 @@ export function parseFreeDoc(raw) {
  *      旧存档里的 `topToolbar.items` 无法逐项重排（缺新条目 / 旧命令语义已变）→ **整体替换**为新默认条目，
  *      保留用户设置过的 `background` / `zoneBackground`。
  *   ② 历史 `toggle-drawer{drawerId:'drawer_task'}` 命令由①一并收敛为新命令。
+ *
+ * v8（2026-11-24）：
+ *   顶部工具栏「配置」右侧新增「待办」菜单 → **逐项插入**（v7 及以后的存档只缺这一条，
+ *   整体替换会丢掉用户已有的栏定制）：已有 `tb_todo` 不动；插入点为 `tb_settings` 之后；
+ *   用户删过配置菜单（找不到插入点）→ 追加到栏尾。
  */
 export function migrateDoc(obj) {
   const doc = cloneTree(obj)
@@ -282,6 +302,16 @@ export function migrateDoc(obj) {
     next.background = prev?.background || ''
     next.zoneBackground = { ...next.zoneBackground, ...(prev?.zoneBackground || {}) }
     doc.topToolbar = next
+  }
+  // v8：逐项补齐「待办」菜单（v<7 的存档已由上面整体替换为含该条目的默认栏 → 此处幂等跳过）。
+  if (v < 8 && Array.isArray(doc.topToolbar?.items)) {
+    const items = doc.topToolbar.items
+    if (!items.some((it) => it && it.id === 'tb_todo')) {
+      const idx = items.findIndex((it) => it && it.id === 'tb_settings')
+      const item = todoMenuItem()
+      if (idx >= 0) items.splice(idx + 1, 0, item)
+      else items.push(item)
+    }
   }
   doc.version = DOC_VERSION
   return doc

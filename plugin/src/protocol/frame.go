@@ -1,9 +1,9 @@
 // Package protocol 是插件框架的传输层：只搬帧，不管帧里装什么。
 //
 // 与业务无关：
-//   - 帧 = 行分隔 JSON（与既有 uds 同一套形态）；
+//   - 帧 = 每条 WebSocket 文本消息一帧（JSON，行分隔形态兼容）；
 //   - 四种帧：req / res / evt / ctl；
-//   - 后端 uds（默认）| tcp；
+//   - 后端 **只有 WebSocket**（2026-11-27，S4：UDS/TCP 已删除）；
 //   - 本包不出现主题名 / 实例 / 方法名 / 能力名。
 package protocol
 
@@ -14,19 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
 	"sync"
 	"time"
 )
 
-// Backend 是传输后端。
+// Backend 是传输后端（唯一实现 = WebSocket；保留类型名让调用方零改动）。
 type Backend string
-
-const (
-	BackendUDS Backend = "uds"
-	BackendTCP Backend = "tcp"
-)
 
 // Kind 是帧类型。
 type Kind string
@@ -70,8 +63,11 @@ type Authenticator func(nc net.Conn) (Principal, error)
 
 // Options 是传输层构造参数。
 type Options struct {
-	Backend       Backend
-	Addr          string // uds: socket 路径；tcp: host:port
+	Backend Backend
+	Addr    string // uds: socket 路径；tcp: host:port；ws: host:port（监听）/ ws://host:port/ws（连接）
+	// Token 非空时 ws 后端在监听侧要求 Bearer token（浏览器可用 ?token=），连接侧随握手带上。
+	// uds/tcp 不使用（身份由文件权限 / Authenticator 承担）。
+	Token         string
 	Authenticator Authenticator
 	MaxFrameBytes int // 缺省 64 MiB
 	MaxConns      int // 服务端缺省 64
@@ -98,7 +94,7 @@ var ErrFrameTooLarge = errors.New("transport: frame too large")
 
 func (o *Options) normalize() {
 	if o.Backend == "" {
-		o.Backend = BackendUDS
+		o.Backend = BackendWS
 	}
 	if o.MaxFrameBytes <= 0 {
 		o.MaxFrameBytes = DefaultMaxFrameBytes
@@ -143,55 +139,22 @@ type Dialer interface {
 	Dial(ctx context.Context) (Conn, error)
 }
 
-// Listen 建立监听点。
+// Listen 建立监听点（WebSocket）。
 func Listen(o Options) (Endpoint, error) {
 	o.normalize()
-	switch o.Backend {
-	case BackendUDS, BackendTCP:
-	default:
-		return nil, fmt.Errorf("transport: unknown backend %q", o.Backend)
+	if o.Backend != BackendWS {
+		return nil, fmt.Errorf("transport: 未知后端 %q（只支持 ws）", o.Backend)
 	}
-	network := "unix"
-	addr := o.Addr
-	if o.Backend == BackendTCP {
-		network = "tcp"
-	}
-	if network == "unix" {
-		// 单例保护：已有活实例监听 → 拒绝启动；陈旧 socket 才清理重绑。
-		if c, derr := net.Dial("unix", addr); derr == nil {
-			_ = c.Close()
-			return nil, fmt.Errorf("transport: %s 已有实例在监听", addr)
-		}
-		_ = os.Remove(addr)
-		if dir := filepath.Dir(addr); dir != "" && dir != "." {
-			_ = os.MkdirAll(dir, 0o700)
-		}
-	}
-	ln, err := net.Listen(network, addr)
-	if err != nil {
-		return nil, fmt.Errorf("transport: listen %s %s: %w", network, addr, err)
-	}
-	ep := &endpoint{opts: o, ln: ln, acceptQ: make(chan Conn, o.MaxConns), closed: make(chan struct{})}
-	go ep.acceptLoop()
-	return ep, nil
+	return listenWS(o)
 }
 
-// Dial 连接一个监听点。
+// Dial 连接一个监听点（WebSocket）。
 func Dial(ctx context.Context, o Options) (Conn, error) {
 	o.normalize()
-	network := "unix"
-	addr := o.Addr
-	if o.Backend == BackendTCP {
-		network = "tcp"
+	if o.Backend != BackendWS {
+		return nil, fmt.Errorf("transport: 未知后端 %q（只支持 ws）", o.Backend)
 	}
-	d := net.Dialer{}
-	nc, err := d.DialContext(ctx, network, addr)
-	if err != nil {
-		return nil, err
-	}
-	c := newConn(o, nc, NilPrincipal)
-	c.start()
-	return c, nil
+	return dialWS(ctx, o)
 }
 
 // ── Endpoint ──

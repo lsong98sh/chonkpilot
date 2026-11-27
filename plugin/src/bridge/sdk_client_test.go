@@ -4,7 +4,6 @@ package bridge_test
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -23,7 +22,7 @@ func startBridge(t *testing.T) *bridge.Server {
 	}
 	opts := bridge.Options{
 		Bus:     bus,
-		Addr:    filepath.Join(t.TempDir(), "plugin.sock"),
+		Addr:    "127.0.0.1:0",
 		Version: "test",
 	}
 	srv := bridge.New(opts)

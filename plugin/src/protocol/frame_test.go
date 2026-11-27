@@ -1,29 +1,23 @@
 package protocol
 
 import (
+	"strings"
+
+	"github.com/gorilla/websocket"
 	"context"
 	"encoding/json"
 	"net"
-	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestTransportMatrix(t *testing.T) {
-	for _, backend := range []Backend{BackendUDS, BackendTCP} {
-		backend := backend
-		t.Run(string(backend), func(t *testing.T) {
-			testTransport(t, backend)
-		})
-	}
+	t.Run("ws", func(t *testing.T) { testTransport(t, BackendWS) })
 }
 
 func testTransport(t *testing.T, backend Backend) {
 	t.Helper()
 	addr := "127.0.0.1:0"
-	if backend == BackendUDS {
-		addr = filepath.Join(t.TempDir(), "transport.sock")
-	}
 	ep, err := Listen(Options{
 		Backend: backend,
 		Addr:    addr,
@@ -36,10 +30,7 @@ func testTransport(t *testing.T, backend Backend) {
 	}
 	defer ep.Close()
 
-	dialAddr := addr
-	if backend == BackendTCP {
-		dialAddr = ep.Addr()
-	}
+	dialAddr := ep.Addr()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cli, err := Dial(ctx, Options{Backend: backend, Addr: dialAddr})
@@ -140,5 +131,100 @@ func TestConnWriteTimeout(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("写超时收敛过慢: %s", elapsed)
+	}
+}
+
+// TestWSRequiresToken：ws 监听的 Bearer token 校验（含浏览器的 ?token= 形态）。
+func TestWSRequiresToken(t *testing.T) {
+	ep, err := Listen(Options{Backend: BackendWS, Addr: "127.0.0.1:0", Token: "s3cret"})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ep.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := Dial(ctx, Options{Backend: BackendWS, Addr: ep.Addr(), Token: "wrong"}); err == nil {
+		t.Fatal("错误 token 应握手失败")
+	}
+	cli, err := Dial(ctx, Options{Backend: BackendWS, Addr: ep.Addr(), Token: "s3cret"})
+	if err != nil {
+		t.Fatalf("正确 token 应连接成功: %v", err)
+	}
+	defer cli.Close()
+}
+
+// TestWSMessageBoundaryIsFrame：对端一条 WS 消息不带换行时，适配器按消息边界补 '\n'，
+// 上层 readFrame 的"行 = 帧"语义不变（浏览器/脚本可直接发 JSON 原文）。
+func TestWSMessageBoundaryIsFrame(t *testing.T) {
+	ep, err := Listen(Options{Backend: BackendWS, Addr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ep.Close()
+
+	url := "ws://" + ep.Addr() + wsPath
+	ws, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatalf("raw dial: %v", err)
+	}
+	defer func() { _ = ws.Close() }()
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"k":"evt","name":"raw"}`)); err != nil {
+		t.Fatalf("raw write: %v", err)
+	}
+
+	type accepted struct {
+		c   Conn
+		err error
+	}
+	ch := make(chan accepted, 1)
+	go func() {
+		c, cerr := ep.Accept()
+		ch <- accepted{c, cerr}
+	}()
+	a := <-ch
+	if a.err != nil {
+		t.Fatalf("accept: %v", a.err)
+	}
+	defer a.c.Close()
+	f, err := a.c.Recv()
+	if err != nil {
+		t.Fatalf("recv: %v", err)
+	}
+	if f.Kind != KindEvt || f.Name != "raw" {
+		t.Fatalf("frame=%+v", f)
+	}
+}
+
+// TestWSLargeFrame：1 MiB payload 单帧往返（消息边界 + MaxFrameBytes 口径一致）。
+func TestWSLargeFrame(t *testing.T) {
+	ep, err := Listen(Options{Backend: BackendWS, Addr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ep.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cli, err := Dial(ctx, Options{Backend: BackendWS, Addr: ep.Addr()})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer cli.Close()
+	srv, err := ep.Accept()
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	defer srv.Close()
+
+	body := strings.Repeat("x", 1<<20)
+	if err := cli.Send(Frame{Kind: KindEvt, Name: "big", Payload: json.RawMessage(`"` + body + `"`)}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	f, err := srv.Recv()
+	if err != nil {
+		t.Fatalf("recv: %v", err)
+	}
+	if f.Name != "big" || len(f.Payload) < 1<<20 {
+		t.Fatalf("payload len=%d", len(f.Payload))
 	}
 }

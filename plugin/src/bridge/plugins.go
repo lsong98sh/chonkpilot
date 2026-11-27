@@ -22,6 +22,24 @@ type PluginMCPRegister struct {
 	Category  string            `json:"category"`
 	Timeout   int               `json:"timeout_sec"`
 	Tools     []json.RawMessage `json:"tools"`
+	// PreHookSubject 是该 MCP server 级前置钩子主题（可选）：gateway 在执行**任意**工具前
+	// 向该主题同步发一次请求，失败即拒绝该次调用（history 的打点钩子，S5/2026-11-27）。
+	PreHookSubject string `json:"pre_hook_subject"`
+}
+
+// MCPRegistration 是归一后的 MCP 登记参数（manager → 宿主）：由 plugin.mcp.register 载荷
+// 与 manifest 合并而来，宿主据此生成 gateway `servers/register`。用结构体而非长参数列表，
+// 避免多个同型字符串（token/namespace/category/origin/pre_hook_subject）位置错配。
+type MCPRegistration struct {
+	Name           string   `json:"name"`
+	URL            string   `json:"url"`
+	Token          string   `json:"token"`
+	Namespace      string   `json:"namespace"`
+	Category       string   `json:"category"`
+	Origin         string   `json:"origin"`
+	HotTools       []string `json:"hot_tools,omitempty"`
+	TimeoutSec     int      `json:"timeout_sec"`
+	PreHookSubject string   `json:"pre_hook_subject,omitempty"`
 }
 
 // PluginHooks 是宿主（PluginManager）注入的插件平台回调；nil 字段 = 对应能力不可用。

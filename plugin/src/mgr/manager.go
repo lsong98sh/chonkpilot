@@ -66,7 +66,7 @@ type Options struct {
 	// 宿主负责判定「是否为已打开项目」等语义（框架只认绝对路径，不建未知目录）。
 	ProjectLogPath func(workDir, pluginID string) string
 
-	RegisterMCP    func(ctx context.Context, name, url, token, namespace string, hot []string, category, origin string, timeout int) error
+	RegisterMCP    func(ctx context.Context, reg pluginbridge.MCPRegistration) error
 	UnregisterMCP  func(name string)
 	ShutdownPlugin func(pluginID string) bool
 	RequestPlugin  func(ctx context.Context, pluginID, method string, payload any) (any, error)
@@ -984,11 +984,10 @@ func parseTopicScope(s string) (topics.Scope, bool) {
 	}
 }
 
+// pluginAddr 返回插件前门地址（S4：宿主 Start 后回写 `CHONK_PLUGIN_LISTEN`，**唯一来源**）。
+// 空 = 宿主尚未接线 → 插件启动会明确失败（不再回落到任何隐式路径）。
 func (m *Manager) pluginAddr() string {
-	if v := strings.TrimSpace(os.Getenv("CHONK_PLUGIN_LISTEN")); v != "" {
-		return v
-	}
-	return pluginbridge.DefaultAddr()
+	return strings.TrimSpace(os.Getenv("CHONK_PLUGIN_LISTEN"))
 }
 
 // ── 状态与广播 ─────────────────────────

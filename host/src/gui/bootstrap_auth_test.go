@@ -10,10 +10,10 @@ import (
 	"testing"
 )
 
-// ckPayload 取注入脚本里的 `window.__ck` 字面量并解析。
+// ckPayload 取注入脚本里的 `window.__ck` 字面量并解析（ws = 前端 WS 通道地址，空 = 未启用）。
 func ckPayload(t *testing.T, form, id string, requireAuth, authed bool) map[string]any {
 	t.Helper()
-	raw := bootstrapJSON(form, id, requireAuth, authed)
+	raw := bootstrapJSON(form, id, requireAuth, authed, "")
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		t.Fatalf("bootstrapJSON 应输出合法 JSON 字面量：%q err=%v", raw, err)
@@ -48,5 +48,21 @@ func TestRuntimeFormIsKnown(t *testing.T) {
 		default:
 			t.Fatalf("Options.Form 应为 desktop / gui，got %q", f)
 		}
+	}
+}
+
+// TestBootstrapJSONWS：ws 地址随首屏下发（S3）；空 = 前端回落 /publish + Eval。
+func TestBootstrapJSONWS(t *testing.T) {
+	raw := bootstrapJSON("desktop", "ins-3", false, true, "ws://127.0.0.1:1/ws?token=x")
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatalf("json: %v", err)
+	}
+	if m["ws"] != "ws://127.0.0.1:1/ws?token=x" {
+		t.Fatalf("ws 未注入: %v", m)
+	}
+	empty := ckPayload(t, "desktop", "ins-4", false, true)
+	if _, ok := empty["ws"]; !ok || empty["ws"] != "" {
+		t.Fatalf("未启用时应为空串: %v", empty)
 	}
 }

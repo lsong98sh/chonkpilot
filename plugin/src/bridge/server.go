@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,28 +26,17 @@ type InstanceView interface {
 	List() []instance.Info
 }
 
-// EnvUDS 是插件前门 UDS 路径的环境变量覆盖（测试 / 多实例隔离）。
-const EnvUDS = "CHONK_PLUGIN_UDS"
-
-// DefaultAddr 返回插件前门约定路径：`%LOCALAPPDATA%\chonkpilot\plugin.sock`。
-func DefaultAddr() string {
-	if p := strings.TrimSpace(os.Getenv(EnvUDS)); p != "" {
-		return p
-	}
-	base := os.Getenv("LOCALAPPDATA")
-	if base == "" {
-		base = os.TempDir()
-	}
-	return filepath.Join(base, "chonkpilot", "plugin.sock")
-}
+// DefaultAddr 是插件前门**缺省监听地址**（loopback + 系统分配端口；实际地址以 Server.Addr() 为准）。
+// 2026-11-27（S4）：WS 统一后不再有 UDS 路径。
+const DefaultAddr = "127.0.0.1:0"
 
 // Options 是插件桥服务端构造参数。
 type Options struct {
 	// Bus 是进程内消息总线（必填；用于事件下行）。
 	Bus mq.Bus
-	// Transport 是传输层参数；Addr 为空时用 Addr / DefaultAddr()。
+	// Transport 是传输层参数（token 等）；Addr 为空时用 Addr / DefaultAddr。
 	Transport transport.Options
-	// Addr 是插件前门地址（uds 路径 / tcp host:port）；空 = DefaultAddr()。
+	// Addr 是插件前门监听地址（`host:port`，可 `ws://` 前缀）；空 = DefaultAddr。
 	Addr string
 	// Version 是平台版本（sys.info 用）。
 	Version string
@@ -189,15 +176,11 @@ func (s *Server) Start() error {
 		to.Addr = s.opts.Addr
 	}
 	if to.Addr == "" {
-		to.Addr = DefaultAddr()
+		to.Addr = DefaultAddr
 	}
-	if strings.HasPrefix(to.Addr, "tcp://") {
-		to.Backend = transport.BackendTCP
-		to.Addr = strings.TrimPrefix(to.Addr, "tcp://")
-	}
-	if to.Backend == "" {
-		to.Backend = transport.BackendUDS
-	}
+	// 唯一后端 = WebSocket（S4）：地址可带 `ws://` / `wss://` 前缀（剥掉后按 host:port 监听）。
+	to.Backend = transport.BackendWS
+	to.Addr = normalizeListenAddr(to.Addr)
 	if to.Logf == nil {
 		to.Logf = s.logf
 	}
@@ -230,16 +213,24 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Addr 返回实际监听地址（tcp 后端带 `tcp://` 前缀，便于下游按同一规则 dial）。
+// normalizeListenAddr 把 `ws://host:port/ws?token=…` 收敛成 `host:port`：
+// Listen 只接受裸地址（路径固定 `/ws`），而 `CHONK_PLUGIN_LISTEN` 可能直接来自 `Addr()`。
+func normalizeListenAddr(addr string) string {
+	addr = strings.TrimSpace(addr)
+	addr = strings.TrimPrefix(strings.TrimPrefix(addr, "wss://"), "ws://")
+	if i := strings.IndexAny(addr, "/?#"); i >= 0 {
+		addr = addr[:i]
+	}
+	return addr
+}
+
+// Addr 返回实际监听地址（`ws://host:port/ws`）：插件 spawn 的 CHONKPILOT_PLUGIN_ADDR /
+// 测试客户端都按该 URL dial（S4：唯一后端）。
 func (s *Server) Addr() string {
 	if s.ep == nil {
 		return ""
 	}
-	addr := s.ep.Addr()
-	if s.backend == transport.BackendTCP {
-		return "tcp://" + addr
-	}
-	return addr
+	return "ws://" + s.ep.Addr() + "/ws"
 }
 
 // Close 关闭前门与全部插件连接（幂等）。

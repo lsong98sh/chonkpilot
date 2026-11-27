@@ -3,7 +3,6 @@ package bridge
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -28,7 +27,7 @@ func startToolBridge(t *testing.T, subject string) (mq.Bus, chan string, chan to
 	if err != nil {
 		t.Fatalf("bus: %v", err)
 	}
-	srv := New(Options{Bus: bus, Addr: filepath.Join(t.TempDir(), "plugin.sock"), Version: "test"})
+	srv := New(Options{Bus: bus, Addr: "127.0.0.1:0", Version: "test"})
 	if err := srv.Start(); err != nil {
 		bus.Close()
 		t.Fatalf("start: %v", err)
@@ -37,7 +36,7 @@ func startToolBridge(t *testing.T, subject string) (mq.Bus, chan string, chan to
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendUDS, Addr: srv.Addr()})
+	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendWS, Addr: srv.Addr()})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}

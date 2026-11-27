@@ -3,7 +3,6 @@ package bridge
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -44,7 +43,7 @@ func TestReplayInstanceRegisterOnRegister(t *testing.T) {
 
 	srv := New(Options{
 		Bus:       bus,
-		Addr:      filepath.Join(t.TempDir(), "plugin.sock"),
+		Addr:      "127.0.0.1:0",
 		Version:   "test",
 		Instances: im,
 	})
@@ -107,7 +106,7 @@ func TestReplayInstanceRegisterOnRestart(t *testing.T) {
 
 	srv := New(Options{
 		Bus:       bus,
-		Addr:      filepath.Join(t.TempDir(), "plugin.sock"),
+		Addr:      "127.0.0.1:0",
 		Version:   "test",
 		Instances: im,
 	})
@@ -156,7 +155,7 @@ func TestReplayInstanceRegisterOnRestart(t *testing.T) {
 // dialPlugin 连接插件前门并完成 plugin.hello。
 func dialPlugin(t *testing.T, ctx context.Context, addr string) transport.Conn {
 	t.Helper()
-	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendUDS, Addr: addr})
+	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendWS, Addr: addr})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}

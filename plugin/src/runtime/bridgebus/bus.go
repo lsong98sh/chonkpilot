@@ -12,9 +12,9 @@
 //	                                              （调用方照旧按 req_id 关联：本包把宿主应答
 //	                                              合成为 persist 同形的 {req_id, ok, result} 再派发）
 //	插件 → 宿主（llm-simple）   mq.Emit(...).Wait() → plugin/v1/llm.step
-//	插件 → 宿主（通知/工具面）   mq.Emit(...)        → plugin/v1/tool.notify、plugin/v1/tools.register|unregister
+//	插件 → 宿主（通知）          mq.Emit(...)        → plugin/v1/tool.notify
 //
-// 时间口径：data-* / tools.register / tools.unregister / tool-notify 单次上限 = 5s
+// 时间口径：data-* / tool-notify 单次上限 = 5s
 // （= 改造前插件侧的 dataTimeout / dataclient.Timeout）；llm-simple 沿用调用方 ctx（插件侧
 // 60s llmTimeout）；SDK Options.Timeout 需 >= 该上限（见两个插件 main）。
 package bridgebus
@@ -69,7 +69,6 @@ var routes = map[string]route{
 
 	// ── 宿主 → 插件（请求-应答；plugin.tool.bind）——
 	"memory.flush":          {kind: reqIn},
-	"history-tool-call":     {kind: reqIn},
 	"history-pre-tool-hook": {kind: reqIn},
 
 	// ── 插件 → 宿主（数据面）——
@@ -87,10 +86,8 @@ var routes = map[string]route{
 	"data-memory-extract-save":   {kind: dataWrite, resource: "memory", op: "extract.save", timeout: dataTimeout},
 
 	// ── 插件 → 宿主（方法面）——
-	"llm-simple":           {kind: callOut, method: "plugin/v1/llm.step"},
-	"tool-notify":          {kind: callOut, method: "plugin/v1/tool.notify", timeout: dataTimeout},
-	"mcp-tools-register":   {kind: callOut, method: "plugin/v1/tools.register", timeout: dataTimeout},
-	"mcp-tools-unregister": {kind: callOut, method: "plugin/v1/tools.unregister", timeout: dataTimeout},
+	"llm-simple":  {kind: callOut, method: "plugin/v1/llm.step"},
+	"tool-notify": {kind: callOut, method: "plugin/v1/tool.notify", timeout: dataTimeout},
 }
 
 // Options 是插件桥能力面（生产实现 = pluginsdk.Plugin 的对应方法，见两个插件 main）。

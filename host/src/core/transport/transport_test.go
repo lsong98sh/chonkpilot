@@ -4,26 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"net"
-	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestTransportMatrix(t *testing.T) {
-	for _, backend := range []Backend{BackendUDS, BackendTCP} {
-		backend := backend
-		t.Run(string(backend), func(t *testing.T) {
-			testTransport(t, backend)
-		})
-	}
+	t.Run("ws", func(t *testing.T) { testTransport(t, BackendWS) })
 }
 
 func testTransport(t *testing.T, backend Backend) {
 	t.Helper()
 	addr := "127.0.0.1:0"
-	if backend == BackendUDS {
-		addr = filepath.Join(t.TempDir(), "transport.sock")
-	}
 	ep, err := Listen(Options{
 		Backend: backend,
 		Addr:    addr,
@@ -36,10 +27,7 @@ func testTransport(t *testing.T, backend Backend) {
 	}
 	defer ep.Close()
 
-	dialAddr := addr
-	if backend == BackendTCP {
-		dialAddr = ep.Addr()
-	}
+	dialAddr := ep.Addr()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cli, err := Dial(ctx, Options{Backend: backend, Addr: dialAddr})

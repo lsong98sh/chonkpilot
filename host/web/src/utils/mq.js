@@ -393,14 +393,113 @@ function withInstanceId(topic, payload) {
 }
 
 /**
- * 发给后端：POST /publish，解析结果信封 { ok, result, errors }。
- * 网络失败 → resolve(null)（发送端自查；事件类调用方忽略）。
+ * 发给后端：优先走 WS 通道（S3，`window.__ck.ws` 非空且连接可用），否则回退 POST /publish。
+ * 两条通道的回包信封同为 { ok, result, errors }；网络失败 → resolve(null)（发送端自查）。
  */
 function publishToBackend(topic, payload, opts = {}) {
-  let str = ''
-  if (payload !== undefined && payload !== null) {
-    str = typeof payload === 'string' ? payload : JSON.stringify(payload)
+  if (wsState.url && wsReady()) return wsPublish(topic, payload, opts)
+  return fetchPublish(topic, payload, opts)
+}
+
+/** payload → JSON 文本（字符串原样；空 = ''）。 */
+function payloadText(payload) {
+  if (payload === undefined || payload === null) return ''
+  return typeof payload === 'string' ? payload : JSON.stringify(payload)
+}
+
+// ─── WS 传输（S3，2026-11-27）───
+//
+// 语义与 HTTP/Eval 完全同形：
+//   出站 { id, type, payload } → 同 id 回包 { id, ok, result, errors }；
+//   入站 { type, payload, src } = 与 Eval 调用 emitRemote 的同一信封。
+// 断线只影响之后的收发（事件不补发、不重放）；连接恢复前 publish 回落 HTTP，事件回落 Eval。
+const wsState = { url: '', sock: null, seq: 0, pending: new Map(), retry: 0, timer: null }
+
+function wsReady() {
+  return !!(wsState.sock && wsState.sock.readyState === 1)
+}
+
+/** 连接并保持重连（指数退避 ≤5s）。url 空 / 无 WebSocket 环境 → 不启用（回落旧通道）。 */
+function initWSTransport(url) {
+  if (!url || typeof WebSocket === 'undefined') return
+  wsState.url = url
+  connectWS()
+}
+
+function connectWS() {
+  if (!wsState.url || wsState.sock) return
+  let sock
+  try {
+    sock = new WebSocket(wsState.url)
+  } catch (e) {
+    console.warn('[mq] ws connect failed:', e)
+    scheduleReconnect()
+    return
   }
+  wsState.sock = sock
+  sock.onopen = () => { wsState.retry = 0 }
+  sock.onmessage = (ev) => {
+    let d
+    try { d = JSON.parse(ev.data) } catch (e) { return }
+    if (!d || typeof d !== 'object') return
+    // 回包（有 id）→ 交给对应 pending；否则 = 出站事件（与 Eval 同一信封）。
+    if (typeof d.id === 'number' && d.id > 0) {
+      const p = wsState.pending.get(d.id)
+      if (!p) return
+      wsState.pending.delete(d.id)
+      p({
+        ok: d.ok === true,
+        result: d.result !== undefined ? d.result : null,
+        errors: Array.isArray(d.errors) ? d.errors : [],
+      })
+      return
+    }
+    emitRemote(d)
+  }
+  sock.onclose = () => {
+    wsState.sock = null
+    // 未决请求立即失败（调用方自查；不跨断线重试，避免重复执行）。
+    for (const [, resolve] of wsState.pending) resolve(null)
+    wsState.pending.clear()
+    scheduleReconnect()
+  }
+  // 错误统一由 onclose 收口（浏览器 onerror 后必随 onclose）。
+  sock.onerror = () => {}
+}
+
+function scheduleReconnect() {
+  if (!wsState.url || wsState.timer) return
+  const delay = Math.min(5000, 500 * Math.max(1, ++wsState.retry))
+  wsState.timer = setTimeout(() => {
+    wsState.timer = null
+    connectWS()
+  }, delay)
+}
+
+/** WS 发送：同 id 回包；超时/断线 → resolve(null)（与 HTTP 失败同语义，恒不 reject）。 */
+function wsPublish(topic, payload, opts = {}) {
+  return new Promise((resolve) => {
+    const id = ++wsState.seq
+    let timer = null
+    const done = (v) => {
+      if (timer) clearTimeout(timer)
+      wsState.pending.delete(id)
+      resolve(v)
+    }
+    wsState.pending.set(id, done)
+    if (opts.timeout) timer = setTimeout(() => done(null), opts.timeout)
+    try {
+      wsState.sock.send(JSON.stringify({ id, type: topic, payload: payloadText(payload) }))
+    } catch (e) {
+      console.warn('[mq] ws publish failed:', e)
+      done(null)
+    }
+  })
+}
+
+/** HTTP 回落：POST /publish（原实现，行为不变）。 */
+function fetchPublish(topic, payload, opts = {}) {
+  const str = payloadText(payload)
   // 超时 AbortController：保存定时器句柄，请求收尾（finally）clearTimeout——
   // 否则计时器在请求完成后仍存活（默认 15s/30s），高频请求累积、可能对已完成请求再 abort（E5-⑤）。
   let ctl
@@ -786,4 +885,17 @@ const mqPlugin = {
 }
 
 export default mq
-export { mqPlugin }
+export { mqPlugin, initWSTransport }
+
+// 首屏注入（`<head>` 内联脚本，先于模块执行）：`window.__ck.ws` 非空 = 启用 WS 消息面。
+// 空 / 缺失 → 保持 POST /publish + Eval（旧通道），二者可并存，回滚只需不注入。
+if (typeof window !== 'undefined' && window.__ck && window.__ck.ws) {
+  initWSTransport(window.__ck.ws)
+}
+
+// 诊断探针（测试 / 排障）：当前实际使用的后端通道。
+//   'ws' = WS 已连上（发布走 WS、事件走 WS）；'ws-down' = 已配置但断线（回落 HTTP/Eval）；
+//   'http' = 未配置 WS。
+if (typeof window !== 'undefined') {
+  window.__mqTransport = () => (wsReady() ? 'ws' : (wsState.url ? 'ws-down' : 'http'))
+}

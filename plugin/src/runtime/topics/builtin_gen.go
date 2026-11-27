@@ -59,6 +59,7 @@ var BuiltinSpecs = []Spec{
 	{Topic: "window-maximized-changed", Scope: ScopeInstance},
 	{Topic: "llm.test-connection", Scope: ScopeInstance},
 	{Topic: "config.suggest", Scope: ScopeInstance},
+	{Topic: "form.fill", Scope: ScopeInstance},
 	{Topic: "memory.flush", Scope: ScopeInstance},
 	{Topic: "filesys.list", Scope: ScopeInstance},
 	{Topic: "filesys.content", Scope: ScopeInstance},

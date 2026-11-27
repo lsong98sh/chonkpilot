@@ -14,6 +14,8 @@ package gui
 //     （它走 PostQuitMessage，投递到调用线程，跨线程无效）。
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -25,14 +27,25 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	webview2 "github.com/jchv/go-webview2"
 	"github.com/jchv/go-webview2/pkg/edge"
 	"github.com/lsong98sh/chonkpilot-framework/host/core/mq"
+	"github.com/lsong98sh/chonkpilot-framework/host/core/wschannel"
 	"github.com/lsong98sh/chonkpilot-framework/host/fileserver"
 	"golang.org/x/sys/windows"
 )
+
+// newWindowWSToken 生成本窗口 WS 通道握手令牌（32 hex）。仅进程内 + 首屏注入，不落盘。
+func newWindowWSToken() string {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%x-%x", os.Getpid(), time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
 
 // 窗口角色（MW-2：appHandler.role 取值）。
 const (
@@ -262,6 +275,7 @@ type windowHost struct {
 	w        webview2.WebView
 	br       Bridge
 	handler  *appHandler
+	wsCh     *wschannel.Channel // 本窗口前端 WS 消息通道（S3；nil = 未启用）
 	chromium *edge.Chromium
 	hwnd     uintptr
 	wvData   string // 本窗口 WebView2 用户数据目录（关闭时清理）
@@ -596,6 +610,25 @@ func createWindow(env *hostEnv, spec windowSpec) (*windowHost, error) {
 		h.handler.setTitle = func(title string) { w.Dispatch(func() { w.SetTitle(title) }) }
 	}
 
+	// ── 前端 WS 消息通道（S3，2026-11-27）──────────────────────────────
+	// 每窗口一份（token 随机、只监听 loopback）：入站与 `/publish` 同一处理逻辑（dispatchPublish），
+	// 出站由桥的 EventSink 优先投递、无客户端时回落 Eval。启动失败不致命（回落旧通道）。
+	if wsCh := wschannel.New(wschannel.Options{
+		Token:     newWindowWSToken(),
+		OnPublish: h.handler.dispatchPublishWS,
+		Logf: func(format string, args ...any) {
+			slog.Warn("gui ws channel: "+fmt.Sprintf(format, args...), "instance", h.instID)
+		},
+	}); wsCh != nil {
+		if err := wsCh.Start(); err != nil {
+			slog.Warn("gui ws channel 未启动（回落 Eval）", "err", err, "instance", h.instID)
+		} else {
+			h.wsCh = wsCh
+			h.handler.wsURL = wsCh.URL()
+			h.br.SetEventSink(wsCh.Broadcast)
+		}
+	}
+
 	interceptor.AddWebResourceRequestedFilter("*", edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
 	interceptor.SetWebResourceRequestedCallback(func(request *edge.ICoreWebView2WebResourceRequest, args *edge.ICoreWebView2WebResourceRequestedEventArgs) {
 		uri, err := request.GetUri()
@@ -661,6 +694,14 @@ func createWindow(env *hostEnv, spec windowSpec) (*windowHost, error) {
 // 注：**不**关闭总线 —— 多窗口共享同一条进程级总线（24 §4.1），总线由 Main 在进程收尾时
 // 统一关闭（Bridge.CloseInstance 只注销本实例）。
 func (h *windowHost) finish(env *hostEnv) {
+	// WS 通道先关：断开前端连接并停止监听；桥的 EventSink 复位（之后一切走 Eval 直到窗口销毁）。
+	if h.wsCh != nil {
+		_ = h.wsCh.Close()
+		h.wsCh = nil
+	}
+	if h.br != nil {
+		h.br.SetEventSink(nil)
+	}
 	h.br.CloseInstance()
 	// 整窗释放（SCOPE-1 第一条释放路径）：本窗口实例名下的运行态归属全部清空 → 这些 dialog 变
 	// 「无主」，下次用户选中即可在别的窗口重新归属激活（见 owner.go）。
@@ -698,6 +739,10 @@ func (h *windowHost) finish(env *hostEnv) {
 // 注意：调用点在 Run() 之前（建窗期），故 Destroy 之后必须**在本线程把消息泵跑起来**
 // （Run 到窗口真正销毁即返回），否则会残留一个「无消息泵的可见窗口」。
 func (h *windowHost) cleanup() {
+	if h.wsCh != nil {
+		_ = h.wsCh.Close()
+		h.wsCh = nil
+	}
 	if h.w != nil {
 		h.w.Destroy()
 		h.w.Run()

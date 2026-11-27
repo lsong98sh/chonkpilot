@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -25,12 +24,8 @@ type frameClient struct {
 }
 
 func dialFrame(ctx context.Context, opts Options) (Client, error) {
-	to := transport.Options{Backend: transport.BackendUDS, Addr: opts.Addr}
-	if strings.HasPrefix(opts.Addr, "tcp://") {
-		to.Backend = transport.BackendTCP
-		to.Addr = strings.TrimPrefix(opts.Addr, "tcp://")
-	}
-	conn, err := transport.Dial(ctx, to)
+	// 唯一后端 = WebSocket（S4）：地址可为 `ws://host:port/ws` 或裸 `host:port`。
+	conn, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendWS, Addr: opts.Addr})
 	if err != nil {
 		return nil, fmt.Errorf("pluginclient: 连接 %s: %w", opts.Addr, err)
 	}

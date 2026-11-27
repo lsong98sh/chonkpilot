@@ -3,7 +3,6 @@ package bridge
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,17 +12,23 @@ import (
 	"github.com/lsong98sh/chonkpilot-plugin-framework/runtime/buscall"
 )
 
+// TestPluginBridgeFlow 在唯一后端（WebSocket）上跑完整流程（S4：UDS/TCP 已删除）。
 func TestPluginBridgeFlow(t *testing.T) {
+	runBridgeFlow(t, transport.BackendWS)
+}
+
+func runBridgeFlow(t *testing.T, backend transport.Backend) {
 	bus, err := mq.New(mq.Options{})
 	if err != nil {
 		t.Fatalf("bus: %v", err)
 	}
 	defer bus.Close()
 
-	addr := filepath.Join(t.TempDir(), "plugin.sock")
+	addr := "127.0.0.1:0"
 	srv := New(Options{
 		Bus:                 bus,
 		Addr:                addr,
+		Transport:           transport.Options{Backend: backend},
 		Version:             "test",
 		ExistingInstanceIDs: func() []string { return []string{"gui-1"} },
 	})
@@ -43,7 +48,7 @@ func TestPluginBridgeFlow(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cli, err := transport.Dial(ctx, transport.Options{Backend: transport.BackendUDS, Addr: srv.Addr()})
+	cli, err := transport.Dial(ctx, transport.Options{Backend: backend, Addr: srv.Addr()})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
