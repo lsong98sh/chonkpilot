@@ -1,0 +1,16 @@
+{
+  "name": "@chonkpilot/host-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "ChonkPilot 平台基座前端机制包（窗口 chrome / 布局引擎 / 布局档案 / 通用控件 / MQ 客户端）；源码级被主仓 vite 编译，不产 dist、不带 node_modules",
+  "exports": {
+    ".": "./src/index.js",
+    "./src/*": "./src/*"
+  },
+  "peerDependencies": {
+    "pinia": "^2.2.6",
+    "vue": "^3.4.0",
+    "vue-i18n": "^9.14.4"
+  }
+}
