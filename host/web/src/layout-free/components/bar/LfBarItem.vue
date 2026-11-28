@@ -1,7 +1,7 @@
 <template>
   <div class="bar-item-shell" :style="shellStyle" :data-pct="!item.grow && pctWidth ? '1' : undefined">
     <!-- view：栏里内嵌一个 view，宽 / 高可配（px 或 %） -->
-    <div v-if="item.kind === 'view'" class="bar-view" :class="{ grow: item.grow }" :style="viewStyle" :title="item.tooltip || item.label">
+    <div v-if="item.kind === 'view'" class="bar-view" :class="{ grow: item.grow }" :style="viewStyle" :title="tooltipText || labelText">
       <LfViewHost :view-ref="viewRef" />
     </div>
 
@@ -10,12 +10,12 @@
       v-else-if="item.kind === 'button'"
       class="bar-btn"
       :class="[`style-${item.style}`]"
-      :title="item.tooltip || item.label"
+      :title="tooltipText || labelText"
       :disabled="item.disabled"
       @click="onCommand"
     >
       <LfIcon v-if="item.style !== 'text'" :name="item.icon ?? ''" :size="15" fallback="·" />
-      <span v-if="item.style !== 'icon'" class="lbl">{{ item.label }}</span>
+      <span v-if="item.style !== 'icon'" class="lbl">{{ labelText }}</span>
     </button>
 
     <!-- 菜单 -->
@@ -24,12 +24,12 @@
         <button
           class="bar-btn"
           :class="[`style-${item.style}`, { active: isOpen }]"
-          :title="item.tooltip || item.label"
+          :title="tooltipText || labelText"
           :disabled="item.disabled"
           @click="toggleDropdown(`bar-${item.id}`)"
         >
           <LfIcon v-if="item.style !== 'text'" :name="item.icon ?? ''" :size="15" fallback="·" />
-          <span v-if="item.style !== 'icon'" class="lbl">{{ item.label }}</span>
+          <span v-if="item.style !== 'icon'" class="lbl">{{ labelText }}</span>
           <LfIcon v-if="item.style !== 'icon'" class="caret" name="chevron-down" :size="11" />
         </button>
       </template>
@@ -46,6 +46,7 @@ import LfViewHost from '../../views/LfViewHost.vue'
 import { runCommand } from '../../utils/commands'
 import { useEditStore } from '../../stores/edit'
 import { toggleDropdown } from '../../stores/actions'
+import { tr } from '../../deps.js'
 
 const props = defineProps({
   /** 栏条目（button | menu | view） */
@@ -56,6 +57,13 @@ const props = defineProps({
 
 const edit = useEditStore()
 const isOpen = computed(() => edit.dropdowns[`bar-${props.item.id}`] === true)
+
+/* ── 文案：默认条目带 labelI18n（宿主迁移时按已知默认标签补齐），
+   渲染期走 layoutFree 命名空间；切语言即时生效，自定义标签保持原样。 ── */
+const labelText = computed(() => (props.item.labelI18n ? tr(props.item.labelI18n) : props.item.label))
+const tooltipText = computed(() =>
+  props.item.tooltipI18n ? tr(props.item.tooltipI18n) : (props.item.tooltip || '')
+)
 
 /** 按钮条目：直接执行配置里的命令（G-89：同进程不走 mq） */
 function onCommand() {

@@ -18,7 +18,7 @@
             @click="(e) => toggleDropdown(`menu-${node.id}`, openAncestors(e))"
           >
             <LfIcon class="ico" :name="node.icon || 'folder-open'" :size="13" />
-            <span class="lbl">{{ node.label }}</span>
+            <span class="lbl">{{ labelOf(node) }}</span>
             <LfIcon class="arrow" name="chevron-right" :size="11" />
           </button>
         </template>
@@ -34,7 +34,7 @@
         @click="onLeafClick(node)"
       >
         <LfIcon class="ico" :name="node.icon || 'dot'" :size="13" />
-        <span class="lbl">{{ node.label }}</span>
+        <span class="lbl">{{ labelOf(node) }}</span>
       </button>
     </template>
     <div v-if="!visibleNodes.length" class="menu-empty">（空菜单）</div>
@@ -47,6 +47,7 @@ import LfDropdown from '../../components/ui/LfDropdown.vue'
 import { runCommand } from '../../utils/commands'
 import { useEditStore } from '../../stores/edit'
 import { toggleDropdown } from '../../stores/actions'
+import { tr } from '../../deps.js'
 
 defineOptions({ name: 'LfBarMenuTree' })
 
@@ -58,6 +59,11 @@ const props = defineProps({
 const edit = useEditStore()
 
 const visibleNodes = computed(() => props.nodes.filter((n) => n.visible !== false))
+
+/** 菜单文案：默认条目带 labelI18n → 渲染期取当前语言；自定义标签原样。 */
+function labelOf(node) {
+  return node && node.labelI18n ? tr(node.labelI18n) : (node && node.label) || ''
+}
 
 /** 有子节点即子菜单（不需要命令） */
 function isSubmenu(node) {

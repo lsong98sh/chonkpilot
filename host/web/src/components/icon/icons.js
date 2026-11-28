@@ -138,6 +138,7 @@ export const icons = {
   'arrow-left-to-line': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 19V5"/><path d="m13 6-6 6 6 6"/><path d="M7 12h14"/></svg>',
   'arrow-right-to-line': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 12H3"/><path d="m11 18 6-6-6-6"/><path d="M21 5v14"/></svg>',
   'chevron-down': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
+  'chevron-up': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>',
   'chevron-right': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>',
 
   // 菜单 / 导航 / 目录
@@ -395,7 +396,7 @@ export const iconGroups = [
     label: '箭头',
     icons: [
       'arrow-right', 'arrow-left', 'arrow-up', 'arrow-down', 'arrow-up-right', 'arrow-down-right',
-      'arrow-up-left', 'arrow-down-left', 'arrow-left-to-line', 'arrow-right-to-line', 'chevron-down',
+      'arrow-up-left', 'arrow-down-left', 'arrow-left-to-line', 'arrow-right-to-line', 'chevron-down', 'chevron-up',
       'chevron-right', 'chevrons-left', 'chevrons-right', 'chevrons-up', 'chevrons-down', 'corner-down-left',
       'move', 'maximize', 'minimize', 'rotate-cw', 'rotate-ccw', 'undo-2', 'redo-2', 'top', 'recent-dir',
       'rank',

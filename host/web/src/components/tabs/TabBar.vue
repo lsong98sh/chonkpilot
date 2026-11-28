@@ -275,7 +275,7 @@ onUnmounted(() => {
   background: var(--bg-secondary);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
-  height: 26px;
+  height: var(--panel-header-height, 28px);
   /* 外层：ResizeObserver 观察 + 裁剪（内层内容自然宽，多余页签被裁但不隐藏） */
   position: relative;
   overflow: hidden;

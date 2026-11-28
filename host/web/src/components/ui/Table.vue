@@ -85,6 +85,11 @@ function getColStyle(col) {
 }
 
 .b-table-th {
+  /* 表头吸顶（统一实现，2026-11-27）：使用页把 wrapper 的 overflow-x 交给页面正文后，
+     滚动祖先是页面，sticky 相对页面滚动区生效；背景保持不透明避免内容透出。 */
+  position: sticky;
+  top: 0;
+  z-index: 2;
   padding: 8px 12px;
   font-weight: 600;
   text-align: left;
