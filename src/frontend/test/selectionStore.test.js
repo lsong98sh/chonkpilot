@@ -15,7 +15,7 @@ import { dirname, join } from 'node:path'
 import { createPinia, setActivePinia } from 'pinia'
 import { useSelectionStore, EXPLORER_MODES, DEFAULT_EXPLORER_MODE } from '../src/stores/selection.js'
 import { registerSelectionSubscribers, unregisterSelectionSubscribers } from '../src/stores/selectionSubscribers.js'
-import mq from '../../../../chonkpilot-framework/host/web/src/utils/mq.js'
+import mq from '../../../libs/framework/host/web/src/utils/mq.js'
 import { EventNames } from '../src/events/event-names.js'
 import { readSrc } from './support/feSource.mjs'
 

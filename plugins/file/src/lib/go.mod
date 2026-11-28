@@ -11,4 +11,4 @@ require (
 
 require github.com/joshtechnologygroup/chardet v0.1.0
 
-replace github.com/lsong98sh/chonkpilot-util => ../../../../chonkpilot-util
+replace github.com/lsong98sh/chonkpilot-util => ../../../../libs/util

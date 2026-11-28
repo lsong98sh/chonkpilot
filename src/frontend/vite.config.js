@@ -16,7 +16,7 @@ const here = fileURLToPath(new URL('.', import.meta.url))
 //   - `@ckfw` → 该目录（主仓→framework 单向依赖，framework 不 import 主仓任何业务模块）；
 //   - `resolve.dedupe` 保证 vue / pinia 只有一份实例（否则响应式与 store 会分裂）；
 //   - `server.fs.allow` 放开仓外源码目录（dev server 需读该目录）。
-const frameworkWeb = resolve(here, '../../../chonkpilot-framework/host/web/src')
+const frameworkWeb = resolve(here, '../../libs/framework/host/web/src')
 
 export default defineConfig(() => ({
   plugins: [vue()],

@@ -9,7 +9,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createCkMq } from '../../../../chonkpilot-framework/host/web/src/plugin-ui/ckMq.js'
+import { createCkMq } from '../../../libs/framework/host/web/src/plugin-ui/ckMq.js'
 
 /** 宿主总线桩：记录订阅 / 发布，可按 topic 注入一次投递。 */
 function makeBus() {

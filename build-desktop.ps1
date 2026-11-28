@@ -71,8 +71,8 @@ $outGuiExe = Join-Path $dist "chonkpilot.exe"
 # 出厂数据唯一源（契约/场景/主题/插件 manifest）
 $initScenarios = Join-Path $root "src\initdata\capability\scenarios"
 $initCap = Join-Path $root "src\initdata\capability"
-# 远端服务（同仓外挂：chonkpilot-plugins\remote；由本脚本调用其 build.ps1 后拷入 dist 根）
-$remoteRepo = [System.IO.Path]::GetFullPath((Join-Path $root "..\chonkpilot-plugins\remote"))
+# 远端服务（同仓外挂：plugins\remote；由本脚本调用其 build.ps1 后拷入 dist 根）
+$remoteRepo = [System.IO.Path]::GetFullPath((Join-Path $root "plugins\remote"))
 # 版本 = 日期时间戳（无独立版本源，见头注）
 
 # ── 破坏性操作防护（2026-10-11；本仓曾发生误删用户主目录事故，见 .trae/rules 全局规则）──
@@ -170,9 +170,9 @@ Write-Host "    ok: embed contracts -> $embedCap ($((Get-ChildItem $embedCap -Re
 Write-Host "==> [0.7/9] sync themes.css -> gui embed dir + dist/desktop/themes"
 $initThemes = Join-Path $root "src\initdata\themes"
 if (-not (Test-Path $initThemes)) { throw "themes not found: $initThemes" }
-$themeEmbed = [System.IO.Path]::GetFullPath((Join-Path $root "..\chonkpilot-framework\host\src\themefs\embedded"))
-# 该落点在同级仓（framework），不在本仓白名单内 → 显式校验目标尾部，避免误删。
-if ($themeEmbed -notlike "*\chonkpilot-framework\host\src\themefs\embedded") { throw "拒绝删除意外路径: $themeEmbed" }
+$themeEmbed = [System.IO.Path]::GetFullPath((Join-Path $root "libs\framework\host\src\themefs\embedded"))
+# 该落点在同仓 libs/framework，不在 $root 直接白名单内 → 显式校验目标尾部，避免误删。
+if ($themeEmbed -notlike "*\libs\framework\host\src\themefs\embedded") { throw "拒绝删除意外路径: $themeEmbed" }
 if (Test-Path -LiteralPath $themeEmbed) { Remove-Item -LiteralPath $themeEmbed -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $themeEmbed | Out-Null
 Copy-Item (Join-Path $initThemes "*") $themeEmbed -Recurse -Force

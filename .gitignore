@@ -81,9 +81,8 @@ __pycache__/
 # 自测生成的样本（selftest.py 会自动重建，不入库）
 /src/mcps/markitdown/samples/generated/
 
-# ── 8. Go 工作区（多模块由 go.mod 各自管理；本机 workspace 不入库）──────────
-go.work
-go.work.sum
+# ── 8. Go 工作区（2026-11-28 单仓合并后：go.work 是唯一装配入口，必须入库）──────
+# 注：go.work.sum 一并入库，保证各机 workspace 依赖校验一致；新增 module 须 `go work use`。
 vendor/
 
 # ── 9. 历史归档 / 技术验证（不入库）────────────────────────────────────────

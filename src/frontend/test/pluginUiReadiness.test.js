@@ -28,7 +28,7 @@ async function loadModules() {
   const [host, plugins, mqMod, readiness, pkg] = await Promise.all([
     import('../packages/plugin-ui/src/PluginPageHost.vue'),
     import('../packages/plugin-ui/src/usePlugins.js'),
-    import('../../../../chonkpilot-framework/host/web/src/utils/mq.js'),
+    import('../../../libs/framework/host/web/src/utils/mq.js'),
     import('../packages/plugin-ui/src/usePluginReadiness.js'),
     import('../packages/plugin-ui/src/index.js'),
   ])

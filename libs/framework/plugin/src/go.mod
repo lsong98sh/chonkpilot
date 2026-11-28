@@ -8,7 +8,7 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.7.0
 )
 
-replace github.com/lsong98sh/chonkpilot-util => ../../../chonkpilot-util
+replace github.com/lsong98sh/chonkpilot-util => ../../../util
 
 require (
 	github.com/google/jsonschema-go v0.4.3 // indirect

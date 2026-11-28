@@ -15,12 +15,12 @@ import (
 
 func main() {
 	var (
-		schemaPath   = flag.String("schema", "", "schema 路径（默认 <repo>/docs/spec/60-reference/61-messages.schema.json）")
-		goOut        = flag.String("go", "", "Go 键常量产物（默认 <repo>/../chonkpilot-framework/host/src/core/msgkeys/msgkeys_gen.go）")
-		jsOut        = flag.String("js", "", "JS 键常量产物（默认 <repo>/src/frontend/src/events/msgkeys.js）")
-		topicsGoOut  = flag.String("topics-go", "", "Go 主题 scope 产物（默认 <repo>/../chonkpilot-framework/plugin/src/runtime/topics/builtin_gen.go）")
-		topicsJSOut  = flag.String("topics-js", "", "JS 主题 scope 产物（默认 <repo>/src/frontend/src/events/topic-specs.generated.js）")
-		check        = flag.Bool("check", false, "仅校验生成物是否为最新（不写入）")
+		schemaPath  = flag.String("schema", "", "schema 路径（默认 <repo>/docs/spec/60-reference/61-messages.schema.json）")
+		goOut       = flag.String("go", "", "Go 键常量产物（默认 <repo>/libs/framework/host/src/core/msgkeys/msgkeys_gen.go）")
+		jsOut       = flag.String("js", "", "JS 键常量产物（默认 <repo>/src/frontend/src/events/msgkeys.js）")
+		topicsGoOut = flag.String("topics-go", "", "Go 主题 scope 产物（默认 <repo>/libs/framework/plugin/src/runtime/topics/builtin_gen.go）")
+		topicsJSOut = flag.String("topics-js", "", "JS 主题 scope 产物（默认 <repo>/src/frontend/src/events/topic-specs.generated.js）")
+		check       = flag.Bool("check", false, "仅校验生成物是否为最新（不写入）")
 	)
 	flag.Parse()
 
@@ -32,13 +32,13 @@ func main() {
 		*schemaPath = filepath.Join(root, "docs", "spec", "60-reference", "61-messages.schema.json")
 	}
 	if *goOut == "" {
-		*goOut = filepath.Join(root, "..", "chonkpilot-framework", "host", "src", "core", "msgkeys", "msgkeys_gen.go")
+		*goOut = filepath.Join(root, "libs", "framework", "host", "src", "core", "msgkeys", "msgkeys_gen.go")
 	}
 	if *jsOut == "" {
 		*jsOut = filepath.Join(root, "src", "frontend", "src", "events", "msgkeys.js")
 	}
 	if *topicsGoOut == "" {
-		*topicsGoOut = filepath.Join(root, "..", "chonkpilot-framework", "plugin", "src", "runtime", "topics", "builtin_gen.go")
+		*topicsGoOut = filepath.Join(root, "libs", "framework", "plugin", "src", "runtime", "topics", "builtin_gen.go")
 	}
 	if *topicsJSOut == "" {
 		*topicsJSOut = filepath.Join(root, "src", "frontend", "src", "events", "topic-specs.generated.js")

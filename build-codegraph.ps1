@@ -29,8 +29,8 @@ $env:GOTOOLCHAIN = "local"
 $env:CGO_ENABLED = "1"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-# 引擎源码随插件（PLUGIN-SPLIT-1）：codegraph 引擎在 plugins 仓 codegraph/engines/treesitter。
-$pluginsRepo = Join-Path (Split-Path -Parent $root) "chonkpilot-plugins"
+# 引擎源码随插件（PLUGIN-SPLIT-1；2026-11-28 插件并入主仓 plugins/）：codegraph 引擎在 plugins/codegraph/src/engines/treesitter。
+$pluginsRepo = Join-Path $root "plugins"
 $mod = Join-Path $pluginsRepo "codegraph\src\engines\treesitter"
 $dist = Join-Path $root "dist\plugins\codegraph"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null

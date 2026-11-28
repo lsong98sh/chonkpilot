@@ -51,9 +51,9 @@ $env:GOTOOLCHAIN = "local"
 $env:CGO_ENABLED = "1"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-# 进程外插件源码仓库（2026-10-24 分离）：web/codegraph/browser/desktop/file/task/mcp/memory/history
-# 均与主仓同级；memory/history 的 Go 业务包在同仓 `<id>/lib`。
-$pluginsRepo = Join-Path (Split-Path -Parent $root) "chonkpilot-plugins"
+# 进程外插件源码目录（2026-10-24 分离；2026-11-28 并入主仓）：plugins/
+# memory/history 的 Go 业务包在同目录 `<id>/src/lib`。
+$pluginsRepo = Join-Path $root "plugins"
 $out = Join-Path $root "build\plugin-apps"
 
 $zvec = Join-Path $pluginsRepo "codegraph\src\engines\vfts\third_party\zvec"

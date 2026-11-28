@@ -17,11 +17,11 @@ import {
   clampMove,
   computeResize,
   resolveInitialPosition,
-} from '../../../../chonkpilot-framework/host/web/src/layout-free/utils/panelGeometry.js'
-import { PANEL_Z_BASE } from '../../../../chonkpilot-framework/host/web/src/layout-free/components/panel/panelOptions.js'
+} from '../../../libs/framework/host/web/src/layout-free/utils/panelGeometry.js'
+import { PANEL_Z_BASE } from '../../../libs/framework/host/web/src/layout-free/components/panel/panelOptions.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const PANEL_DIR = join(HERE, '..', '..', '..', '..', 'chonkpilot-framework', 'host', 'web', 'src', 'layout-free', 'components', 'panel')
+const PANEL_DIR = join(HERE, '..', '..', '..', 'libs', 'framework', 'host', 'web', 'src', 'layout-free', 'components', 'panel')
 const read = (name) => readFileSync(join(PANEL_DIR, name), 'utf8')
 
 const VP = { innerWidth: 1200, innerHeight: 800 }

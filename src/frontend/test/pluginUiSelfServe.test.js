@@ -87,7 +87,7 @@ test('③ ckMq 受控入口：插件页自注册 window.top.ckMq.new(window)，�
   )
 
   const ckMqPath = join(
-    here, '..', '..', '..', '..', 'chonkpilot-framework', 'host', 'web', 'src', 'plugin-ui', 'ckMq.js',
+    here, '..', '..', '..', 'libs', 'framework', 'host', 'web', 'src', 'plugin-ui', 'ckMq.js',
   )
   const ckMq = readFileSync(ckMqPath, 'utf8')
   for (const token of [
@@ -141,12 +141,12 @@ test('⑤ pluginAction：注入 X-CK-Plugin-Id，成功取 result / 失败抛错
 })
 
 test('⑥ codegraph 单源：manifest 声明 selfServe，initdata 不再携带 webui', () => {
-  const manifestPath = join(repoDir, '..', 'chonkpilot-plugins', 'codegraph', 'src', 'manifest.json')
+  const manifestPath = join(repoDir, 'plugins', 'codegraph', 'src', 'manifest.json')
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
   assert.equal(manifest.ui?.selfServe, true, 'codegraph manifest.json 须声明 ui.selfServe: true')
   const legacyWebui = join(repoDir, 'src', 'initdata', 'capability', 'plugins', 'codegraph', 'webui')
   assert.equal(existsSync(legacyWebui), false, 'initdata codegraph webui 目录须已删除（唯一源 = chonkpilot-plugins/codegraph/webui）')
-  const srcWebui = join(repoDir, '..', 'chonkpilot-plugins', 'codegraph', 'src', 'webui', 'config.html')
+  const srcWebui = join(repoDir, 'plugins', 'codegraph', 'src', 'webui', 'config.html')
   assert.equal(existsSync(srcWebui), true, 'chonkpilot-plugins/codegraph/webui/config.html 须存在（页面随插件仓）')
 })
 
@@ -184,11 +184,11 @@ test('⑦ 全量单源：initdata 仅 demo-python 保留 webui 样例，且其�
   for (const id of ['browser', 'codegraph', 'desktop', 'file', 'mcp', 'task', 'web']) {
     // 2026-11-18：manifest 随插件源码（Go `//go:embed` 进 exe），initdata 只剩 plugin.ini。
     const manifest = JSON.parse(
-      readFileSync(join(repoDir, '..', 'chonkpilot-plugins', id, 'src', 'manifest.json'), 'utf8'),
+      readFileSync(join(repoDir, 'plugins', id, 'src', 'manifest.json'), 'utf8'),
     )
     assert.equal(manifest.ui?.selfServe, true, `${id} manifest.json 须声明 ui.selfServe: true`)
     for (const view of manifest.ui.views ?? []) {
-      const asset = join(repoDir, '..', 'chonkpilot-plugins', id, 'src', view.entry)
+      const asset = join(repoDir, 'plugins', id, 'src', view.entry)
       assert.equal(existsSync(asset), true, `${id} 缺页面资源 ${view.entry}（唯一源应在 chonkpilot-plugins/${id}/）`)
     }
   }

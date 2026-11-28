@@ -29,7 +29,7 @@ async function loadModules() {
   const [gate, plugins, mqMod, pkg] = await Promise.all([
     import('../packages/plugin-ui/src/PluginPageGate.vue'),
     import('../packages/plugin-ui/src/usePlugins.js'),
-    import('../../../../chonkpilot-framework/host/web/src/utils/mq.js'),
+    import('../../../libs/framework/host/web/src/utils/mq.js'),
     import('../packages/plugin-ui/src/index.js'),
   ])
   // 插件 UI 包宿主端口（D-70 ②）：测试用宿主 mq + 极简组件/主题桩。

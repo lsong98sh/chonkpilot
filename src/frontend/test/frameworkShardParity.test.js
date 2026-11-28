@@ -14,10 +14,10 @@ import { EventNames } from '../src/events/event-names.js'
 import { GuiWindowResizeKeys } from '../src/events/msgkeys.js'
 import {
   FrameworkEventNames,
-} from '../../../../chonkpilot-framework/host/web/src/events/event-names.js'
+} from '../../../libs/framework/host/web/src/events/event-names.js'
 import {
   GuiWindowResizeKeys as FwGuiWindowResizeKeys,
-} from '../../../../chonkpilot-framework/host/web/src/events/msgkeys.js'
+} from '../../../libs/framework/host/web/src/events/msgkeys.js'
 
 test('framework 分片：FrameworkEventNames 每个键在主仓 EventNames 中同值', () => {
   for (const [k, v] of Object.entries(FrameworkEventNames)) {

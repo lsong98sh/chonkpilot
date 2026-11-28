@@ -2,7 +2,7 @@
 
 > 状态：✅ 与代码一致（2026-10-29 建立；2026-11-04 核对：补 `sandbox`、对齐 CATALOG、标注守卫无测试）
 > 关联：[71-编程规范](71-编程规范.md) · [10-分层与依赖](../10-architecture/10-分层与依赖.md) · [2F-ignore](../20-modules/2F-ignore.md)
-> 代码目录：同级仓 `chonkpilot-util/`（module `github.com/lsong98sh/chonkpilot-util`）
+> 代码目录：`libs/util/`（module `github.com/lsong98sh/chonkpilot-util`；2026-11-28 由独立仓并入本仓）
 
 ---
 

@@ -26,11 +26,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { REPO_ROOT, readRepo } from './support/feSource.mjs'
 
 const DOC = 'docs/spec/60-reference/64-配置项一览.md'
-const SIBLING_ROOT = resolve(REPO_ROOT, '..')
 
 // 文档明确标注“不存在/已删除”的历史路径：只做反向断言（不得重新出现）。
 const REMOVED_PATHS = new Set([
@@ -40,7 +39,7 @@ const REMOVED_PATHS = new Set([
 
 // 简写前缀 → 基准目录（路径保留前缀，直接拼在基准之后）。
 const BASES = [
-  ['internal/adaptor/', join(SIBLING_ROOT, 'chonkpilot-agent/router/src')],
+  ['internal/adaptor/', join(REPO_ROOT, 'libs/agent/router/src')],
   ['internal/', join(REPO_ROOT, 'src/lib/data')],
   ['llm/server/', join(REPO_ROOT, 'src/lib')],
   // 64-配置项一览在「llm server」列使用 `server/` / `plugindata/` 简写（文件实际在 src/lib/llm 下）。
@@ -51,9 +50,10 @@ const BASES = [
   ['views/', join(REPO_ROOT, 'src/frontend/src')],
   ['utils/', join(REPO_ROOT, 'src/frontend/src')],
   ['composables/', join(REPO_ROOT, 'src/frontend/src')],
-  ['layout/', join(SIBLING_ROOT, 'chonkpilot-framework/host/web/src')],
+  ['layout/', join(REPO_ROOT, 'libs/framework/host/web/src')],
+  ['libs/', REPO_ROOT],
+  ['plugins/', REPO_ROOT],
   ['src/', REPO_ROOT],
-  ['chonkpilot-', SIBLING_ROOT],
 ]
 
 // 路径 + 可选行号；`(?![\w])` 防止把 config.json 误识别为 config.js。
@@ -101,7 +101,7 @@ function resolveRef(p) {
     if (p.startsWith(prefix)) return join(root, p)
   }
   // <plugin>/src/... → 同级仓 chonkpilot-plugins/<plugin>/...
-  if (/^[A-Za-z0-9_-]+\/src\//.test(p)) return join(SIBLING_ROOT, 'chonkpilot-plugins', p)
+  if (/^[A-Za-z0-9_-]+\/src\//.test(p)) return join(REPO_ROOT, 'plugins', p)
   return null
 }
 

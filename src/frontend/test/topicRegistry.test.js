@@ -16,7 +16,7 @@ import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { readSrc } from './support/feSource.mjs'
 
-const mq = (await import('../../../../chonkpilot-framework/host/web/src/utils/mq.js')).default
+const mq = (await import('../../../libs/framework/host/web/src/utils/mq.js')).default
 const { TOPIC_SPECS } = await import('../src/events/topic-specs.generated.js')
 const { EventNames } = await import('../src/events/event-names.js')
 

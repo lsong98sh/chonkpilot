@@ -25,7 +25,7 @@ const repoDir = join(here, '..', '..', '..')
 const PLUGINS = ['browser', 'desktop', 'file', 'mcp', 'task', 'web']
 const read = (rel) => readSrc(rel)
 // PLUGIN-LOAD-1 D12 / 2026-11-18：完整 manifest 随插件源码并 `//go:embed` 进 exe（plugin.ini = 启动命令）。
-const pluginsDir = join(repoDir, '..', 'chonkpilot-plugins')
+const pluginsDir = join(repoDir, 'plugins')
 const manifestOf = (id) => JSON.parse(readFileSync(join(pluginsDir, id, 'src', 'manifest.json'), 'utf8'))
 const pageOf = (id) => readFileSync(join(pluginsDir, id, 'src', 'webui', 'config.html'), 'utf8')
 

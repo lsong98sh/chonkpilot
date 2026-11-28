@@ -25,4 +25,4 @@ replace github.com/lsong98sh/chonkpilot-agent => ../..
 
 replace github.com/lsong98sh/chonkpilot-agent/types => ../../types/src
 
-replace github.com/lsong98sh/chonkpilot-util => ../../../chonkpilot-util
+replace github.com/lsong98sh/chonkpilot-util => ../../../util

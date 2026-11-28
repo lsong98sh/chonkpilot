@@ -41,7 +41,7 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const SRC = (p) => readSrc(p)
 const ROOT = (p) => readFileSync(join(HERE, '..', '..', '..', p), 'utf8')
 // TOPO-1（2026-10-29）：窗口层（window.go / registry.go）已迁至 framework/host。
-const FW = (p) => readFileSync(join(HERE, '..', '..', '..', '..', 'chonkpilot-framework', 'host', 'src', p), 'utf8')
+const FW = (p) => readFileSync(join(HERE, '..', '..', '..', 'libs', 'framework', 'host', 'src', p), 'utf8')
 
 // ── 1) 群聊纯逻辑 ────────────────────────────────────────────────
 

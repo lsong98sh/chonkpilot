@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path'
 register('./support/vue-sfc-hooks.mjs', import.meta.url)
 await new Promise((r) => setTimeout(r, 0))
 
-const FW = '../../../../chonkpilot-framework/host/web/src'
+const FW = '../../../libs/framework/host/web/src'
 const {
   collectViewKeys,
   collectDocViewKeys,
@@ -236,7 +236,7 @@ test('resetViewPool：清空 pending timer / keys / targets', async () => {
 /* ── 源码守卫：只在布局结构真正切换 / 保存应用时接线 ─── */
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const FW_SRC = join(HERE, '..', '..', '..', '..', 'chonkpilot-framework', 'host', 'web', 'src')
+const FW_SRC = join(HERE, '..', '..', '..', 'libs', 'framework', 'host', 'web', 'src')
 const read = (...p) => readFileSync(join(FW_SRC, ...p), 'utf8')
 
 test('接线：profiles.apply 在 nextTick 里先 retain，再 playViewTransitions', () => {

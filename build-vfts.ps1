@@ -31,8 +31,8 @@ $env:GOTOOLCHAIN = "local"
 $env:CGO_ENABLED = "1"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-# 引擎源码随插件（PLUGIN-SPLIT-1）：vfts 引擎在 plugins 仓 codegraph/engines/vfts。
-$pluginsRepo = Join-Path (Split-Path -Parent $root) "chonkpilot-plugins"
+# 引擎源码随插件（PLUGIN-SPLIT-1；2026-11-28 插件并入主仓 plugins/）：vfts 引擎在 plugins/codegraph/src/engines/vfts。
+$pluginsRepo = Join-Path $root "plugins"
 $mod = Join-Path $pluginsRepo "codegraph\src\engines\vfts"
 $dist = Join-Path $root "dist\plugins\vfts"
 $zvec = Join-Path $mod "third_party\zvec"

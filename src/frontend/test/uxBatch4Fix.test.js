@@ -28,7 +28,7 @@ const repoDir = join(here, '..', '..')
 const read = (rel) => readSrc(rel)
 const readRepo = (rel) => readFileSync(join(repoDir, rel), 'utf8')
 // TOPO-1（2026-10-29）：窗口层迁至 framework/host（同级仓）。
-const readFw = (rel) => readFileSync(join(repoDir, '..', '..', 'chonkpilot-framework', 'host', 'src', rel), 'utf8')
+const readFw = (rel) => readFileSync(join(repoDir, '..', 'libs', 'framework', 'host', 'src', rel), 'utf8')
 // WebView2 fork 已剥离为独立仓（与主仓同级克隆）；未克隆时返回空串 → 跳过 fork 侧断言。
 const readFork = (rel) => {
   const p = join(repoDir, '..', 'chonkpilot-webview2', rel)
@@ -75,12 +75,12 @@ test('A1/A1b 迁移：类别内容与提示词编辑由 memory 插件配置页�
     assert.ok(!src.includes(gone), `上下文页不应再含记忆类别 UI：${gone}`)
   }
   // 新承载：插件配置页（webui）+ RPC（内容/提示词读写与恢复默认）
-  const manifest = JSON.parse(readRepo('../../chonkpilot-plugins/memory/src/manifest.json'))
+  const manifest = JSON.parse(readRepo('../plugins/memory/src/manifest.json'))
   for (const rpc of ['category-content', 'category-save', 'prompt-save', 'prompt-reset']) {
     assert.ok((manifest.ui.rpc || []).includes(rpc), `插件须注册 RPC：${rpc}`)
   }
   // 插件 Go 侧：提示词键前缀与主仓同口径（memory_prompt.<类别名>）
-  const ui = readFileSync(join(repoDir, '..', '..', 'chonkpilot-plugins', 'memory', 'src', 'ui.go'), 'utf8')
+  const ui = readFileSync(join(repoDir, '..', 'plugins', 'memory', 'src', 'ui.go'), 'utf8')
   assert.match(ui, /promptKeyPrefix = "memory_prompt\."/, '提示词文件化键前缀须与既有口径一致')
   assert.match(ui, /plugin\/v1\/config\.prompt\.set/, '提示词保存须走 prompt 域既有方法面')
   assert.match(ui, /plugin\/v1\/config\.prompt\.delete/, '恢复默认须删覆盖（prompt 域 delete）')
@@ -90,7 +90,7 @@ test('A1/A1b 迁移：类别内容与提示词编辑由 memory 插件配置页�
     const doc = readRepo('initdata/capability/system/memory/' + cat + '.md')
     assert.ok(doc.trim().length > 0, `出厂提示词文件缺失：${cat}.md`)
   }
-  const go = readFileSync(join(repoDir, '..', '..', 'chonkpilot-plugins', 'memory', 'src', 'lib', 'memory.go'), 'utf8')
+  const go = readFileSync(join(repoDir, '..', 'plugins', 'memory', 'src', 'lib', 'memory.go'), 'utf8')
   const goCode = go.replace(/^\s*\/\/.*$/gm, '')
   assert.doesNotMatch(goCode, /defaultRewriteSystemPrompt/, 'Go 侧须已删除内置默认提示词常量（不留代码内副本）')
   assert.doesNotMatch(goCode, /memory\.prompt\.|memory_prompts/, 'Go 侧旧键载体须已删除')
@@ -199,7 +199,7 @@ test('P1 压缩触发阈值：0 = 自动提示 + 非法值（<0）显式提示�
 // ═══════════════════════════════════════════════════════════════
 test('A9 记忆库开关联动：关闭 → 子项禁用由 memory 插件配置页承担', () => {
   // 主仓上下文页已无记忆配置（MEMORY-UI-1）→ 联动落点 = 插件 webui/config.html
-  const page = readFileSync(join(repoDir, '..', '..', 'chonkpilot-plugins', 'memory', 'src', 'webui', 'config.html'), 'utf8')
+  const page = readFileSync(join(repoDir, '..', 'plugins', 'memory', 'src', 'webui', 'config.html'), 'utf8')
   assert.match(page, /function applyEnabled\(/, '配置页须有统一联动函数（关库 → 子项禁用）')
   assert.match(page, /doc|querySelectorAll/, '须遍历子项设置 disabled')
   assert.match(page, /f_enabled/, '须绑定记忆库开关')
@@ -341,7 +341,7 @@ test('C1 滚动范式铺开：4 个设置页正文承担两轴滚动、表格不
     /\.compress-records \{[\s\S]*?overflow-y: auto;[\s\S]*?\}/, '压缩记录列表须自身内滚（既有口径保留）')
   // 表头吸顶改为 Table 组件内建单一实现（2026-11-27）：各页不再重复声明，
   // 页面只需把横向滚动交给正文（wrapper overflow-x: visible，见上一条断言）。
-  const tableSrc = readFileSync(join(here, '..', '..', '..', '..', 'chonkpilot-framework', 'host', 'web', 'src', 'components', 'ui', 'Table.vue'), 'utf8')
+  const tableSrc = readFileSync(join(here, '..', '..', '..', 'libs', 'framework', 'host', 'web', 'src', 'components', 'ui', 'Table.vue'), 'utf8')
   assert.match(tableSrc, /\.b-table-th \{[\s\S]*?position: sticky;[\s\S]*?top: 0;/, 'b-table 须内建表头吸顶')
 })
 

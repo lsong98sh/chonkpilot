@@ -129,7 +129,7 @@ test('② 后端语义核实：空信任目录 → 不施加目录隔离（stdio
   // 2026-10-21（GATEWAY-2 L3/L5）重构后：应用层 `SecurityDirs` 全拒校验已删除。
   // 现行事实：① 外部 MCP（stdio）空允许目录 → 不注入沙箱策略；② 内建 executor 的进程级沙箱
   // 待 L6（当前 spawn 不注入 `CHONKPILOT_SANDBOX`）。
-  const gw = readFileSync(join(repoRoot, '..', '..', 'chonkpilot-agent', 'gateway', 'src', 'serverslist.go'), 'utf8')
+  const gw = readFileSync(join(repoRoot, '..', 'libs', 'agent', 'gateway', 'src', 'serverslist.go'), 'utf8')
   assert.match(gw, /空目录不注入/, 'serverslist.go 须载明空允许目录不下发策略')
   assert.match(gw, /func \(e ServerEntry\) SandboxPolicyJSON/, '策略入口 = SandboxPolicyJSON')
   const srv = readServerPkg()

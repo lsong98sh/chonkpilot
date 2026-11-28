@@ -18,7 +18,7 @@ import {
   resolveDragTarget,
   paneMin,
   paneMax,
-} from '../../../../chonkpilot-framework/host/web/src/components/split/splitLayout.js'
+} from '../../../libs/framework/host/web/src/components/split/splitLayout.js'
 import {
   FALLBACK_TOOLBAR_HEIGHT,
   FALLBACK_STATUSBAR_HEIGHT,

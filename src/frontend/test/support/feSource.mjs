@@ -19,7 +19,7 @@ export const APP_SRC = join(HERE, '..', '..', 'src')
 
 /** 平台基座源码根（`chonkpilot-framework/host/web/src`）。 */
 export const FW_SRC = join(
-  HERE, '..', '..', '..', '..', '..', 'chonkpilot-framework', 'host', 'web', 'src',
+  HERE, '..', '..', '..', '..', 'libs', 'framework', 'host', 'web', 'src',
 )
 
 /** 相对路径 → 绝对路径（应用侧优先，未命中回落基座）。 */

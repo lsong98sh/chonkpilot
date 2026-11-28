@@ -2,7 +2,7 @@
  * node:test 解析钩子（TOPO-1 §2.22.2 B 档）。
  *
  * 三件事（**只作用于测试进程**，不引入第二套 node_modules）：
- *   1. `@ckfw/<path>` → 同级仓 `chonkpilot-framework/host/web/src/<path>`（主仓源码里的 vite alias）；
+ *   1. `@ckfw/<path>` → 同仓 `libs/framework/host/web/src/<path>`（主仓源码里的 vite alias）；
  *   2. 无扩展名相对导入 → 按 `.js` → `.vue` → `/index.js` 补全（等价 vite/打包器行为；
  *      主仓与 framework 两侧都有打包器风格的省略扩展名写法）；
  *   3. framework 源码里的裸包（`vue` / `pinia` / `vue-i18n`，均为 peerDependencies）→
@@ -15,7 +15,7 @@
 import { existsSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const FW_ROOT = fileURLToPath(new URL('../../../../chonkpilot-framework/host/web/src/', import.meta.url))
+const FW_ROOT = fileURLToPath(new URL('../../../libs/framework/host/web/src/', import.meta.url))
 const FE_PKG = new URL('../package.json', import.meta.url).href
 
 /** 省略扩展名的 URL → 按 `.js` → `.vue` → `/index.js` 补全；补不出 → null。 */
@@ -56,7 +56,7 @@ export async function resolve(specifier, context, next) {
     !specifier.startsWith('node:') &&
     !specifier.startsWith('/') &&
     context.parentURL &&
-    context.parentURL.includes('/chonkpilot-framework/')
+    context.parentURL.includes('/libs/framework/')
   ) {
     return next(specifier, { ...context, parentURL: FE_PKG })
   }

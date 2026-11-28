@@ -79,7 +79,7 @@ test('⑱A/B 迁移：上下文页不再承载记忆配置；memory 插件配置
   assert.match(src, /projectConfig\.context_memory_moved/, '须有迁移提示（指向插件配置页）')
 
   // 2) 插件 manifest：配置视图 + 动作面（页面据此调用）
-  const manifest = JSON.parse(readRepo('../../chonkpilot-plugins/memory/src/manifest.json'))
+  const manifest = JSON.parse(readRepo('../plugins/memory/src/manifest.json'))
   const view = (manifest.ui?.views || []).find((v) => v.id === 'config')
   assert.ok(view && view.entry === 'webui/config.html', 'memory 配置视图须指向 webui/config.html')
   for (const rpc of ['config-load', 'config-save', 'category-content', 'category-save',
@@ -91,13 +91,13 @@ test('⑱A/B 迁移：上下文页不再承载记忆配置；memory 插件配置
   }
 
   // 3) 插件 Go 侧：配置读写入参仍是既有 memory.* 键（零新增配置键；键常量在 lib 单源定义）+ 手动沉淀复用 memory.flush
-  const ui = readFileSync(join(repoDir, '..', '..', 'chonkpilot-plugins', 'memory', 'src', 'lib', 'config_ui.go'), 'utf8')
+  const ui = readFileSync(join(repoDir, '..', 'plugins', 'memory', 'src', 'lib', 'config_ui.go'), 'utf8')
   for (const key of ['memoryEnabledKey', 'memoryMinTokensKey', 'memoryCategoryMaxTokensKey',
     'memorySubsessionKey', 'memoryTriggerKey', 'memorySafetyTokensKey']) {
     assert.ok(ui.includes(key), `配置面须覆盖既有键常量：${key}`)
   }
   assert.match(ui, /data-prj-config-save/, '写回走既有 data-prj-config-save（零新增主题）')
-  const lib = readFileSync(join(repoDir, '..', '..', 'chonkpilot-plugins', 'memory', 'src', 'lib', 'memory.go'), 'utf8')
+  const lib = readFileSync(join(repoDir, '..', 'plugins', 'memory', 'src', 'lib', 'memory.go'), 'utf8')
   assert.match(lib, /flushSubject = "memory\.flush"/, '手动沉淀仍走 memory.flush（字面量不变）')
 
   // 4) 清空语义不变：仍复用 data-memory-save 写空串（不删类别）
@@ -246,7 +246,7 @@ test('⑱ 规范：无 watch/watchEffect；新增样式走主题 token（不硬�
       `${sel} 不得裸写色值（走主题 token）`)
   }
   // 新归属：memory 插件 manifest 声明配置页（插件维护 → 记忆沉淀 → 配置）
-  const manifest = JSON.parse(readRepo('../../chonkpilot-plugins/memory/src/manifest.json'))
+  const manifest = JSON.parse(readRepo('../plugins/memory/src/manifest.json'))
   assert.equal(manifest.ui.selfServe, true, 'memory 插件须自持 webui 资源')
   const view = (manifest.ui.views || []).find((v) => v.id === 'config')
   assert.ok(view, 'memory 插件须声明 id=config 的配置视图')

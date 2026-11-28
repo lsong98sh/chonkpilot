@@ -17,28 +17,28 @@ replace github.com/chonkpilot/chonkpilot-data => ../../../lib/data
 // TURNRUN-1 批次 2：契约类型仓 + 两个独立仓（本地克隆与主仓同级）——开发期本地 replace。
 
 // 开发期依赖策略（2026-10-29）：同机跨仓依赖一律本地 replace；正式发版时统一切回版本号并删除本节。
-replace github.com/lsong98sh/chonkpilot-plugin-framework => ../../../../../chonkpilot-framework/plugin/src
+replace github.com/lsong98sh/chonkpilot-plugin-framework => ../../../../libs/framework/plugin/src
 
-replace github.com/lsong98sh/chonkpilot-util => ../../../../../chonkpilot-util
+replace github.com/lsong98sh/chonkpilot-util => ../../../../libs/util
 
 // TOPO-1锛?026-10-29锛夛細骞冲彴鍩哄骇锛坈ore + 绐楀彛灞傦級宸茶縼鑷?framework/host銆俙r
-replace github.com/lsong98sh/chonkpilot-framework/host => ../../../../../chonkpilot-framework/host/src
+replace github.com/lsong98sh/chonkpilot-framework/host => ../../../../libs/framework/host/src
 
 replace github.com/chonkpilot/chonkpilot-workspace => ../../../lib/workspace
 
 require github.com/lsong98sh/chonkpilot-framework/host v0.0.0
 
-replace github.com/lsong98sh/chonkpilot-agent => ../../../../../chonkpilot-agent
+replace github.com/lsong98sh/chonkpilot-agent => ../../../../libs/agent
 
-replace github.com/lsong98sh/chonkpilot-agent/chat => ../../../../../chonkpilot-agent/chat/src
+replace github.com/lsong98sh/chonkpilot-agent/chat => ../../../../libs/agent/chat/src
 
-replace github.com/lsong98sh/chonkpilot-agent/gateway => ../../../../../chonkpilot-agent/gateway/src
+replace github.com/lsong98sh/chonkpilot-agent/gateway => ../../../../libs/agent/gateway/src
 
-replace github.com/lsong98sh/chonkpilot-agent/router => ../../../../../chonkpilot-agent/router/src
+replace github.com/lsong98sh/chonkpilot-agent/router => ../../../../libs/agent/router/src
 
-replace github.com/lsong98sh/chonkpilot-agent/session => ../../../../../chonkpilot-agent/session/src
+replace github.com/lsong98sh/chonkpilot-agent/session => ../../../../libs/agent/session/src
 
-replace github.com/lsong98sh/chonkpilot-agent/types => ../../../../../chonkpilot-agent/types/src
+replace github.com/lsong98sh/chonkpilot-agent/types => ../../../../libs/agent/types/src
 
 require (
 	github.com/gorilla/websocket v1.5.3 // indirect

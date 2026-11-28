@@ -30,7 +30,7 @@ import {
   createViewRegistry,
   registerViews,
 } from '../src/layout/view-registry.js'
-import mq from '../../../../chonkpilot-framework/host/web/src/utils/mq.js'
+import mq from '../../../libs/framework/host/web/src/utils/mq.js'
 import { EventNames } from '../src/events/event-names.js'
 import { readSrc } from './support/feSource.mjs'
 
@@ -44,7 +44,7 @@ const {
   migrateDoc,
   parseFreeDoc,
   toFreeString,
-} = await import('../../../../chonkpilot-framework/host/web/src/layout/persist.js')
+} = await import('../../../libs/framework/host/web/src/layout/persist.js')
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SRC = (rel) => readSrc(rel)
@@ -191,7 +191,7 @@ test('② 顶栏「待办」= 中性 kind → 插件页（framework 不感知插
   )
   // framework 菜单仍发中性主题（保持「配置」右侧位置 + v8 迁移不动）。
   const persist = readFileSync(
-    join(HERE, '../../../../chonkpilot-framework/host/web/src/layout/persist.js'),
+    join(HERE, '../../../libs/framework/host/web/src/layout/persist.js'),
     'utf8',
   )
   assert.match(persist, /pmq\('preview-tab-open',\s*\{\s*kind:\s*'todo'\s*\}\)/, 'framework 菜单只发 kind:todo')
@@ -496,7 +496,7 @@ test('⑤ 装配入口：layout/index.js 只注入宿主实现（mq/views/persis
 
 test('⑥ 集成：注册表 + 默认文档 → 引擎装配成功、渲染树可用、保存前校验零错误', async () => {
   setActivePinia(createPinia())
-  const { createLayoutEngine } = await import('../../../../chonkpilot-framework/host/web/src/layout-free/engine.js')
+  const { createLayoutEngine } = await import('../../../libs/framework/host/web/src/layout-free/engine.js')
   const fake = Object.fromEntries(EXPECTED_VIEWS.map((k) => [k, { name: `Fake_${k}` }]))
   registerViews(EXPECTED_VIEWS.map((k) => ({ key: k, component: fake[k] })), 'builtin')
   const persisted = []

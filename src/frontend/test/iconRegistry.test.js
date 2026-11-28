@@ -17,13 +17,13 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, relative } from 'node:path'
-import { icons, iconGroups } from '../../../../chonkpilot-framework/host/web/src/components/icon/icons.js'
+import { icons, iconGroups } from '../../../libs/framework/host/web/src/components/icon/icons.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..')
 const SRC = join(ROOT, 'src')
 // 平台基座源码（图标注册表 / 布局引擎 / 通用控件已迁出主仓，TOPO-1 §2.22.2）
-const FW_SRC = join(HERE, '..', '..', '..', '..', 'chonkpilot-framework', 'host', 'web', 'src')
+const FW_SRC = join(HERE, '..', '..', '..', 'libs', 'framework', 'host', 'web', 'src')
 
 function walk(dir, out = []) {
   for (const e of readdirSync(dir, { withFileTypes: true })) {

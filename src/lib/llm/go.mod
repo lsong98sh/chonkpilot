@@ -50,14 +50,14 @@ require github.com/lsong98sh/chonkpilot-plugin-framework v0.1.3
 
 // 开发期依赖策略（2026-10-29）：同机跨仓依赖一律本地 replace；正式发版时统一切回版本号并删除本节。
 replace (
-	github.com/lsong98sh/chonkpilot-plugin-framework => ../../../../chonkpilot-framework/plugin/src
+	github.com/lsong98sh/chonkpilot-plugin-framework => ../../../libs/framework/plugin/src
 	// chonkpilot-util 为上述两仓的传递依赖（mqmatch / pathx / textx 等）：缺此 replace 时
 	// 本模块的 `go vet` / `go test` 会因 go.sum 缺项而直接失败（构建单体的 src/desktop 已含同款 replace）。
-	github.com/lsong98sh/chonkpilot-util => ../../../../chonkpilot-util
+	github.com/lsong98sh/chonkpilot-util => ../../../libs/util
 )
 
 // TOPO-1（2026-10-29）：平台基座（core + 窗口层）已迁至 framework/host。
-replace github.com/lsong98sh/chonkpilot-framework/host => ../../../../chonkpilot-framework/host/src
+replace github.com/lsong98sh/chonkpilot-framework/host => ../../../libs/framework/host/src
 
 replace github.com/chonkpilot/chonkpilot-workspace => ../workspace
 
@@ -67,20 +67,20 @@ require (
 	github.com/lsong98sh/chonkpilot-util v0.0.0
 )
 
-replace github.com/lsong98sh/chonkpilot-agent => ../../../../chonkpilot-agent
+replace github.com/lsong98sh/chonkpilot-agent => ../../../libs/agent
 
 // M-P2.1：新运行时（agent/src）作为 data/agentstore 的依赖，开发期本地 replace。
-replace github.com/lsong98sh/chonkpilot-agent/agent => ../../../../chonkpilot-agent/agent/src
+replace github.com/lsong98sh/chonkpilot-agent/agent => ../../../libs/agent/agent/src
 
-replace github.com/lsong98sh/chonkpilot-agent/chat => ../../../../chonkpilot-agent/chat/src
+replace github.com/lsong98sh/chonkpilot-agent/chat => ../../../libs/agent/chat/src
 
-replace github.com/lsong98sh/chonkpilot-agent/gateway => ../../../../chonkpilot-agent/gateway/src
+replace github.com/lsong98sh/chonkpilot-agent/gateway => ../../../libs/agent/gateway/src
 
-replace github.com/lsong98sh/chonkpilot-agent/router => ../../../../chonkpilot-agent/router/src
+replace github.com/lsong98sh/chonkpilot-agent/router => ../../../libs/agent/router/src
 
-replace github.com/lsong98sh/chonkpilot-agent/session => ../../../../chonkpilot-agent/session/src
+replace github.com/lsong98sh/chonkpilot-agent/session => ../../../libs/agent/session/src
 
-replace github.com/lsong98sh/chonkpilot-agent/types => ../../../../chonkpilot-agent/types/src
+replace github.com/lsong98sh/chonkpilot-agent/types => ../../../libs/agent/types/src
 
 require (
 	github.com/lsong98sh/chonkpilot-agent/agent v0.0.0
