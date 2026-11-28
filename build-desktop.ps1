@@ -1,4 +1,4 @@
-﻿# build-desktop.ps1：ChonkPilot 桌面单体（GUI）构建（无参数）
+﻿# build-desktop.ps1：ChonkPilot 唯一构建入口（全量构建 → dist\）
 #
 # 命名（2026-09-21，D-27 形态命名重整）：本脚本原名 `build-standalone-gui.ps1`；
 #   形态名 `standalone` → **`desktop`（桌面单体）**，产物目录 `dist/standalone/` → `dist/desktop/`。
@@ -16,19 +16,19 @@
 #
 # 产物（仓库根 dist\，2026-11-02 目录扁平化：不再有 dist\desktop / dist\other / dist\initdata）：
 #   ├── chonkpilot.exe                      # webview2 宿主
-#   ├── chonkpilot-remote-server.exe        # 远端服务（H5/后台管理已 embed；源 = 同级仓 chonkpilot-plugins/remote）
+#   ├── chonkpilot-remote-server.exe        # 远端服务（H5/后台管理已 embed；源 = 同仓 plugins/remote）
 #   ├── chonkpilot-remote-server.db         # 远端服务 SQLite 库（首启自动建；构建末尾执行一次 user list 生成）
 #   ├── themes/themes.css                   # 主题资产（源 src/initdata/themes，覆盖式同步；运行期可编辑）
-#   └── capability/                         # 契约 + 出厂场景 + manifest 插件
-#       ├── prompts/<...>/*.prompt.md
-#       ├── tools/<cat>/*.tool.md
-#       ├── resources/<...>/*.resource.md
-#       ├── skills/<...>/*.skill.md
-#       ├── agents/                         # 智能体契约（*.agent.md，扁平；源 src/initdata/capability/agents）
-#       ├── system/                         # 非原语系统文档全量（源 src/initdata/capability/system，OP-02）
-#       ├── scenarios/<场景id>/…            # 出厂场景（源 src/initdata/capability/scenarios，覆盖式同步）
-#       └── plugins/<id>/plugin.ini + <exe>  # 插件（启动描述源 src/initdata/capability/plugins，exe 由 build-plugins.ps1 产出）
-#                                           # ⚠️ Go 插件把 webui + manifest embed 进 exe（唯一源 = chonkpilot-plugins/<id>/），
+#   ├── capability/                         # 契约 + 出厂场景
+#   │   ├── prompts/<...>/*.prompt.md
+#   │   ├── tools/<cat>/*.tool.md
+#   │   ├── resources/<...>/*.resource.md
+#   │   ├── skills/<...>/*.skill.md
+#   │   ├── agents/                         # 智能体契约（*.agent.md，扁平；源 src/initdata/capability/agents）
+#   │   ├── system/                         # 非原语系统文档全量（源 src/initdata/capability/system，OP-02）
+#   │   └── scenarios/<场景id>/…            # 出厂场景（源 src/initdata/capability/scenarios，覆盖式同步）
+#   └── plugins/<id>/plugin.ini + <exe>     # 插件（启动描述源 src/initdata/capability/plugins，exe 由本脚本直接构建）
+#                                           # ⚠️ Go 插件把 webui + manifest embed 进 exe（唯一源 = plugins/<id>/src/webui/），
 #                                           #    产物内**不带** <id>/webui/ 与 manifest.json；demo-python 为样例（product=false，不随产物投放）
 #
 # **不再产出**（2026-11-02 按用户口径精简：重复/历史形态全部移除）：
@@ -39,8 +39,12 @@
 #
 # **出厂数据唯一源** = src/initdata/（capability/{prompts,tools,resources,skills,agents,scenarios,system}），不再 embed
 # （例外：system/ 另经 embed 落点编入 data 模块，供磁盘缺失兜底，见 [0.5/7]）。
-# 全量组件：业务能力**全部进程外**（`capability/plugins/<id>/`，由 build-plugins.ps1 产出）；
+# 全量组件：业务能力**全部进程外**（`capability/plugins/<id>/`，由本脚本直接构建插件与引擎）；
 #   压缩已内建在会话侧（SESSION-1，2026-10-23：`src/lib/llm/server/compress.go`，无独立插件 / exe）。
+#
+# **单一构建脚本（2026-11-28 清理）**：原 `build-plugins.ps1` / `build-codegraph.ps1` /
+#   `build-vfts.ps1` / `build-mcp-server.ps1` / `build-mcp-gateway.ps1` 已删除；插件与引擎
+#   在本脚本内直接构建到 `dist\plugins\<id>\`，不再经 `build\plugin-apps\` staging。
 # 用法：.\build-desktop.ps1 [-Debug]
 #
 # -Debug：调试构建（附带 `-tags debugport`），使 GUI 单体壳编入 `--test-port` 测试通道
@@ -52,9 +56,11 @@ $ErrorActionPreference = "Stop"
 # 注意：不采信外部 GOROOT —— 本机 shell 常预置 `e:\GoDev\go`（旧版），若沿用会导致
 # 「go.mod requires go >= 1.26.0」校验失败，故此处直接固定。
 $env:GOROOT = "e:\GoDev\go1.26"
-$env:Path = (Join-Path $env:GOROOT "bin") + ";" + $env:Path
+$env:CHONK_MSYS64_BIN = "e:\GoDev\msys64\ucrt64\bin"
+$env:Path = (Join-Path $env:GOROOT "bin") + ";" + $env:CHONK_MSYS64_BIN + ";" + $env:Path
 $env:GOPROXY = "https://goproxy.cn,direct"
 $env:GOTOOLCHAIN = "local"
+$env:CGO_ENABLED = "1"   # codegraph / vfts 引擎（tree-sitter + zvec）必须 CGO
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 # GUI 单体壳的编译标签：-Debug 时附加 debugport（编入 --test-port 测试通道）。
@@ -73,6 +79,15 @@ $initScenarios = Join-Path $root "src\initdata\capability\scenarios"
 $initCap = Join-Path $root "src\initdata\capability"
 # 远端服务（同仓外挂：plugins\remote；由本脚本调用其 build.ps1 后拷入 dist 根）
 $remoteRepo = [System.IO.Path]::GetFullPath((Join-Path $root "plugins\remote"))
+# 插件源码根 + zvec C-API（codegraph / vfts 引擎 CGO 链接）
+$pluginsRepo = Join-Path $root "plugins"
+$zvec = Join-Path $pluginsRepo "codegraph\src\engines\vfts\third_party\zvec"
+$zvecLib = Join-Path $zvec "windows_amd64"
+$env:CGO_CFLAGS = "-I$($zvec.Replace('\','/'))/include"
+$env:CGO_LDFLAGS = "-L$($zvecLib.Replace('\','/')) -lzvec_c_api"
+if (-not (Test-Path (Join-Path $zvecLib "zvec_c_api.dll"))) {
+    throw "zvec 运行库缺失：$zvecLib\zvec_c_api.dll"
+}
 # 版本 = 日期时间戳（无独立版本源，见头注）
 
 # ── 破坏性操作防护（2026-10-11；本仓曾发生误删用户主目录事故，见 .trae/rules 全局规则）──
@@ -90,14 +105,43 @@ function Remove-SafeItem {
     Remove-Item -LiteralPath $p -Recurse:$Recurse -Force
 }
 
-# 调用子构建脚本：子脚本以 throw（$ErrorActionPreference=Stop 下即终止）或 exit 传播失败；
-# 此处以 $? 与 $LASTEXITCODE 双判并统一 throw（仅靠 $LASTEXITCODE 在子脚本未 exit 时可能陈旧/误导）。
-function Invoke-ChildBuild {
-    param([Parameter(Mandatory)][string]$ScriptName)
-    & (Join-Path $root $ScriptName)
-    if (-not $? -or $LASTEXITCODE -ne 0) {
-        throw "$ScriptName 失败 (LASTEXITCODE=$LASTEXITCODE)"
-    }
+# ── 插件 / 引擎构建（原 build-plugins.ps1，2026-11-28 并入；产物直投 dist\plugins\<id>\）──
+# 插件源码根：plugins/<id>/src（Go 源码 + webui，manifest 与 webui 均 //go:embed 进 exe）；
+# memory / history 的 Go 业务包在同目录 <id>/src/lib。zvec C-API 环境在脚本头部统一设置。
+function Build-Plugin {
+    param(
+        [Parameter(Mandatory)][string]$Mod,      # 源码目录（绝对路径）
+        [Parameter(Mandatory)][string]$ID,       # 插件 id（= dist\plugins 下的目录名）
+        [Parameter(Mandatory)][string]$ExeName   # 产物 exe 名
+    )
+    $dst = Join-Path $plgDst $ID
+    if (-not (Test-Path $dst)) { throw "插件目录缺失（plugin.ini 未铺）: $dst" }
+    Push-Location $Mod
+    try {
+        go mod tidy
+        if ($LASTEXITCODE -ne 0) { throw "go mod tidy failed: $Mod" }
+        go build -o (Join-Path $dst $ExeName) .
+        if ($LASTEXITCODE -ne 0) { throw "build failed: $Mod -> $ExeName" }
+    } finally { Pop-Location }
+    $exe = Get-Item (Join-Path $dst $ExeName)
+    Write-Host ("    ok: {0} ({1} MB)" -f $exe.Name, [math]::Round($exe.Length / 1MB, 1))
+}
+
+# 引擎：GUI 子系统常驻 + 托盘（browser / desktop 各一个），windowsgui 无控制台。
+function Build-Engine {
+    param(
+        [Parameter(Mandatory)][string]$Mod,
+        [Parameter(Mandatory)][string]$ID,
+        [Parameter(Mandatory)][string]$ExeName
+    )
+    $dst = Join-Path $plgDst $ID
+    Push-Location $Mod
+    try {
+        go build -ldflags "-H windowsgui" -o (Join-Path $dst $ExeName) .
+        if ($LASTEXITCODE -ne 0) { throw "build engine failed: $Mod -> $ExeName" }
+    } finally { Pop-Location }
+    $exe = Get-Item (Join-Path $dst $ExeName)
+    Write-Host ("    ok: {0} ({1} MB)" -f $exe.Name, [math]::Round($exe.Length / 1MB, 1))
 }
 
 # -- 0) 生成消息面键常量（契约唯一源 = docs/spec/60-reference/61-messages.schema.json） --
@@ -259,7 +303,7 @@ try {
 #   历史产物 dist\desktop / dist\other / dist\initdata 与根下其它 exe/dll 全部清掉，
 #   保证 dist 根恒为：chonkpilot.exe · chonkpilot-remote-server.exe(+.db) · themes\ · capability\。
 Write-Host "==> [2.5/7] clean legacy layout artifacts"
-foreach ($legacyDir in @((Join-Path $dist "desktop"), (Join-Path $dist "other"), (Join-Path $dist "initdata"), (Join-Path $dist "plugin-apps"))) {
+foreach ($legacyDir in @((Join-Path $dist "desktop"), (Join-Path $dist "other"), (Join-Path $dist "initdata"), (Join-Path $dist "plugin-apps"), (Join-Path $root "build"))) {
     if (Test-Path -LiteralPath $legacyDir) {
         Write-Host "    [清理] 旧布局目录: $legacyDir"
         Remove-SafeItem -LiteralPath $legacyDir -Recurse
@@ -311,12 +355,12 @@ $serverToolsLegacy = Join-Path $capDst "tools\server"
 if (Test-Path $serverToolsLegacy) { Remove-SafeItem -LiteralPath $serverToolsLegacy -Recurse }
 Write-Host "    ok: capability/tools/server 已移除（core 无域工具契约）"
 
-# -- 4.5) 插件（PLUGIN-1）：启动描述来自 src/initdata（plugin.ini），exe 由 build-plugins.ps1 产出 --
-#   插件目录 = dist/capability/plugins/<id>/（plugin.ini + exe 同目录；目录名 = 插件 id）。
+# -- 4.5) 插件与引擎：启动描述来自 src/initdata（plugin.ini），exe 由本脚本直接构建 --
+#   插件目录 = dist/plugins/<id>/（plugin.ini + exe 同目录；目录名 = 插件 id）。
 #   Go 插件的 manifest 已 `//go:embed` 进 exe（随 `plugin.hello` 上报）→ 产物**不带** manifest.json。
 #   ⚠️ PLUGIN-UI-1：Go 插件全部 `ui.selfServe: true`（webui 已 embed 在插件 exe 内，唯一源 =
-#   `chonkpilot-plugins/<id>/webui/`），产物内**不得**出现 `<id>/webui/`。
-Write-Host "==> [4/7] stage plugins (plugin.ini + exe)"
+#   `plugins/<id>/src/webui/`），产物内**不得**出现 `<id>/webui/`。
+Write-Host "==> [4/7] build plugins -> dist/plugins"
 $initPlugins = Join-Path $root "src\initdata\capability\plugins"
 if (Test-Path $initPlugins) {
     $plgDst = Join-Path $dist "plugins"
@@ -328,7 +372,7 @@ if (Test-Path $initPlugins) {
     $demoPlg = Join-Path $plgDst "demo-python"
     if (Test-Path $demoPlg) { Remove-SafeItem -LiteralPath $demoPlg -Recurse }
     # 自持 webui（PLUGIN-UI-1）：Go 插件全部把 webui embed 在 exe 内（唯一源 =
-    # `chonkpilot-plugins/<id>/webui/`），产物内**不得**出现 `<id>/webui/`。
+    # `plugins/<id>/src/webui/`），产物内**不得**出现 `<id>/webui/`。
     # 2026-11-18：manifest 已随 exe 内嵌，不再读目录内 manifest.json 判定 selfServe —— 直接清理。
     Get-ChildItem -Path $plgDst -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
         $ckWebui = Join-Path $_.FullName "webui"
@@ -337,8 +381,52 @@ if (Test-Path $initPlugins) {
             Write-Host ("    selfServe: " + $_.Name + "（webui 由插件 exe 自持，产物不带 webui/）")
         }
     }
-    Invoke-ChildBuild "build-plugins.ps1"
-    Write-Host "    ok: capability/plugins/"
+    # 旧实例占用 exe/dll → 先停（插件由宿主拉起，构建前应已关闭宿主）
+    Get-Process -Name "chonkpilot-web", "chonkpilot-plugin-codegraph", "chonkpilot-memory", "chonkpilot-history" -ErrorAction SilentlyContinue | Stop-Process -Force
+
+    Write-Host "    [1/13] web"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "web\src") -ID "web" -ExeName "chonkpilot-web.exe"
+
+    Write-Host "    [2/13] codegraph（codegraph + vfts 引擎，CGO）"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "codegraph\src") -ID "codegraph" -ExeName "chonkpilot-plugin-codegraph.exe"
+    Copy-Item (Join-Path $zvecLib "zvec_c_api.dll") (Join-Path $plgDst "codegraph") -Force
+    Write-Host "    ok: zvec_c_api.dll"
+
+    Write-Host "    [3/13] browser（桥接层 + 引擎）"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "browser\src") -ID "browser" -ExeName "chonkpilot-plugin-browser.exe"
+    Build-Engine -Mod (Join-Path $pluginsRepo "browser\src\engine") -ID "browser" -ExeName "chonkpilot-browser-plugin.exe"
+
+    Write-Host "    [4/13] desktop（桥接层 + 引擎）"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "desktop\src") -ID "desktop" -ExeName "chonkpilot-plugin-desktop.exe"
+    Build-Engine -Mod (Join-Path $pluginsRepo "desktop\src\engine") -ID "desktop" -ExeName "chonkpilot-desktop-plugin.exe"
+
+    # file 插件的工具契约：唯一源 = plugins/file/src/tools/file（运行时从 <pluginRoot>/tools/file/ 解析）。
+    Write-Host "    [5/13] file（文件系列 11 工具）"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "file\src") -ID "file" -ExeName "chonkpilot-plugin-file.exe"
+    $fileContractsSrc = Join-Path $pluginsRepo "file\src\tools\file"
+    $fileContractsDst = Join-Path $plgDst "file\tools\file"
+    if (-not (Test-Path $fileContractsSrc)) { throw "file 契约缺失：$fileContractsSrc" }
+    New-Item -ItemType Directory -Force -Path $fileContractsDst | Out-Null
+    Copy-Item (Join-Path $fileContractsSrc "*.tool.md") $fileContractsDst -Force
+    Write-Host ("    ok: tools/file (" + (Get-ChildItem $fileContractsDst -File).Count + " 契约)")
+
+    Write-Host "    [6/13] task"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "task\src") -ID "task" -ExeName "chonkpilot-plugin-task.exe"
+    Write-Host "    [7/13] crontab"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "crontab\src") -ID "crontab" -ExeName "chonkpilot-plugin-crontab.exe"
+    Write-Host "    [8/13] todo"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "todo\src") -ID "todo" -ExeName "chonkpilot-plugin-todo.exe"
+    Write-Host "    [9/13] mcp"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "mcp\src") -ID "mcp" -ExeName "chonkpilot-plugin-mcp.exe"
+    Write-Host "    [10/13] memory"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "memory\src") -ID "memory" -ExeName "chonkpilot-memory.exe"
+    Write-Host "    [11/13] history"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "history\src") -ID "history" -ExeName "chonkpilot-history.exe"
+    Write-Host "    [12/13] remote（远程接入客户端）"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "remote\client") -ID "remote" -ExeName "chonkpilot-plugin-remote.exe"
+    Write-Host "    [13/13] session"
+    Build-Plugin -Mod (Join-Path $pluginsRepo "session\src") -ID "session" -ExeName "chonkpilot-plugin-session.exe"
+    Write-Host "    ok: dist/plugins/"
 } else {
     Write-Host "    skip（src/initdata/capability/plugins 不存在）"
 }
@@ -357,12 +445,12 @@ Copy-Item (Join-Path $initScenarios "*") $scnDst -Recurse -Force
 $scnCount = (Get-ChildItem $scnDst -Recurse -File | Measure-Object).Count
 Write-Host "    ok: capability/scenarios/ ($scnCount files)"
 
-# -- 6) 远端服务（chonkpilot-remote-server.exe）：调用同级仓 build.ps1 后拷入 dist 根 --
+# -- 6) 远端服务（chonkpilot-remote-server.exe）：调用 plugins/remote/build.ps1 后拷入 dist 根 --
 #    2026-11-02：远端服务随桌面发行根一起投放（H5 + 后台管理页已 embed）；
 #    数据库 chonkpilot-remote-server.db 由 exe 自己落「exe 所在目录」，此处跑一次 user list 生成。
 Write-Host "==> [6/7] build chonkpilot-remote-server.exe"
 if (-not (Test-Path (Join-Path $remoteRepo "build.ps1"))) {
-    Write-Host "    [警告] 同级仓缺失: $remoteRepo（跳过远端服务投放）"
+    Write-Host "    [警告] 远端服务源码缺失: $remoteRepo（跳过远端服务投放）"
 } else {
     & (Join-Path $remoteRepo "build.ps1")
     if (-not $? -or $LASTEXITCODE -ne 0) { throw "remote build.ps1 失败 (LASTEXITCODE=$LASTEXITCODE)" }

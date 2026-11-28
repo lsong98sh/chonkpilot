@@ -4,26 +4,24 @@
 #   权威源（出厂数据源 = src/initdata/capability）：
 #        {skills|prompts|resources} <- src/initdata/capability/<prim>（2026-10-01 P2 扁平化：旧 knowledge/<prim> 已删）
 #        tools/                     <- src/initdata/capability/tools（**可选**：core 工具面为 0，D-71/2026-11-04；
-#                                      工具契约唯一源 = chonkpilot-plugins/<plugin>/src/tools/<cat>/，不回灌 core 根）
-#   部署副本（mcp-server 运行时扫描的 capability/）由 build-mcp-server.ps1 覆盖式拷贝而来。
-#   executor **不再内嵌契约**（`--help` 亦从磁盘 capability/tools/<cat>/ 读）→ 无 embed 副本可漂移。
+#                                      工具契约唯一源 = plugins/<plugin>/src/tools/<cat>/，不回灌 core 根）
+#  部署副本（mcp-server 运行时扫描的 capability/）由 build-desktop.ps1 覆盖式拷贝而来。
+#  executor **不再内嵌契约**（`--help` 亦从磁盘 capability/tools/<cat>/ 读）→ 无 embed 副本可漂移。
 # 直接手改部署目录 capability/ 会让副本与源分叉（曾现于 file_diff.tool.md：改完静默分叉、无人察觉）。
 # 本脚本把源**覆盖式**同步回 capability/，先打印将被改动的文件清单（含漂移项），再逐文件核对哈希。
 #
-# 部署副本（D-28 产物分区，见 [41 D-28]）：
-#   other   = dist/other/capability    （mcp-server / mcp-gateway 共用，权威副本）
-#   desktop = dist/desktop/capability  （桌面单体发行根；唯一形态，无 dist/server）
+# 部署副本（2026-11-28 单脚本后唯一目标）：
+#   desktop = dist/capability  （构建产物根；不再有 dist/other 协议部署区）
 #
 # 用法：
-#   .\sync-contracts.ps1                        # 默认：dist/other + dist/desktop 都同步
-#   .\sync-contracts.ps1 -Dist desktop          # 只同步 dist/desktop（也接受 other）
+#   .\sync-contracts.ps1                        # 默认：同步 dist/capability
 #   .\sync-contracts.ps1 -Check                 # 只报漂移，不写盘（有漂移时退出码 1）
 #
 # 幂等：重复执行无副作用；只写 4 类契约 md（*.tool.md/*.skill.md/*.prompt.md/*.resource.md），
 # 不触碰 capability/ 下的 executor exe。
 param(
-    [ValidateSet("other", "desktop", "dist-other", "dist-desktop")]
-    [string[]]$Dist = @("other", "desktop"),
+    [ValidateSet("desktop", "dist-desktop")]
+    [string[]]$Dist = @("desktop"),
     [switch]$Check
 )
 $ErrorActionPreference = "Stop"
@@ -32,7 +30,6 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 # 发行目标 -> capability 目录
 $allTargets = [ordered]@{
-    "other" = Join-Path $root "dist\other\capability"
     "desktop" = Join-Path $root "dist\capability"
 }
 $targetNames = @()
@@ -65,7 +62,7 @@ foreach ($prim in @("skills", "prompts", "resources")) {
     $sourceCats += $prim
 }
 # 与构建的**有意剔除**对齐（否则 -Check 恒报假漂移）：
-#   skills/se/**    = 未发布草稿（build-desktop.ps1 / build-mcp-server.ps1 显式删除）
+#   skills/se/**    = 未发布草稿（build-desktop.ps1 显式删除）
 #   tools/file|server = 插件化 / core 域工具退场（不进 core capability 根）
 $excludePrefixes = @("skills\se\", "tools\file\", "tools\server\")
 foreach ($k in @($map.Keys)) {
@@ -86,7 +83,7 @@ foreach ($n in $targetNames) {
     Write-Host ""
     Write-Host "==> target [$n] $cap"
     if (-not (Test-Path $cap)) {
-        Write-Host "    skip: capability 不存在（首次请先跑 .\build-mcp-server.ps1）"
+        Write-Host "    skip: capability 不存在（首次请先跑 .\build-desktop.ps1）"
         continue
     }
 
@@ -156,7 +153,7 @@ foreach ($n in $targetNames) {
 # -- 3) executor 侧：**不再内嵌契约**（`--help` 亦从磁盘 capability/tools/<cat>/ 读）→ 无 embed 副本 --
 Write-Host ""
 Write-Host "==> executor 侧（不再 embed：`--help` 从磁盘 capability/tools/<cat>/ 读同一份契约）"
-Write-Host "    无内嵌副本可漂移；改了 src/initdata 契约 → 跑 .\build-mcp-server.ps1 重铺 capability 即可。"
+Write-Host "    无内嵌副本可漂移；改了 src/initdata 契约 → 跑 .\build-desktop.ps1 重铺 capability 即可。"
 
 Write-Host ""
 if ($Check -and $checkDrift -gt 0) {
