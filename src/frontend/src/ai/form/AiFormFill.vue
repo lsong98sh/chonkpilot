@@ -1,15 +1,17 @@
 <template>
   <div class="ai-fill">
     <button type="button" class="ai-fill-trigger" @click="openPanel">
-      <span aria-hidden="true">🤖</span> {{ t('aiForm.trigger') }}
+      <Icon name="bot" :size="14" /> {{ t('aiForm.trigger') }}
     </button>
 
     <Teleport to="body">
       <div v-if="open" class="af-mask" @click.self="closePanel">
         <section class="af-panel" role="dialog" :aria-label="t('aiForm.title')">
           <header class="af-head">
-            <div class="af-title"><span aria-hidden="true">🤖</span><b>{{ t('aiForm.title') }}</b></div>
-            <button type="button" class="af-close" :aria-label="t('aiForm.close')" @click="closePanel">✕</button>
+            <div class="af-title"><Icon name="bot" :size="15" /><b>{{ t('aiForm.title') }}</b></div>
+            <button type="button" class="af-close" :aria-label="t('aiForm.close')" @click="closePanel">
+              <Icon name="close" :size="13" />
+            </button>
           </header>
 
           <div class="af-tabs">
@@ -85,6 +87,7 @@
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { useI18n } from 'vue-i18n'
+import { Icon } from '@ckfw/components/icon/index.js'
 import SchemaTree from './SchemaTree.vue'
 
 const { t } = useI18n()

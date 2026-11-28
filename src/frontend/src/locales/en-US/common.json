@@ -57,6 +57,8 @@
   "title": "Title",
   "code": "Code",
   "preview": "Preview",
+  "preview_maximize": "Maximize preview (Esc to restore)",
+  "preview_restore": "Restore preview",
   "source": "Source",
   "model": "Model",
   "system": "System",

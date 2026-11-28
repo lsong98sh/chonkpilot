@@ -366,23 +366,29 @@ test('④ SessionTreeNode：停止图标（≥3）走 --danger token', () => {
   console.log('[contrast] session-tree stop =', JSON.stringify(nums))
 })
 
-test('④ TaskDetailView 状态圆点走主题 token（图形 ≥3:1，三主题）', () => {
+test('④ TaskDetailView 状态改用任务树同一映射（图标 + token，覆盖 8 态）', () => {
   const src = stripComments(read('components/task/TaskDetailView.vue'))
-  assert.doesNotMatch(src, /#(52c41a|f5222d|bfbfbf)/i, '状态圆点不得再硬编码色值')
-  assert.match(src, /\.td-status\.is-done\s*\{\s*background:\s*var\(--success\)/, 'done 圆点须走 --success')
-  assert.match(src, /\.td-status\.is-error\s*\{\s*background:\s*var\(--danger\)/, 'error 圆点须走 --danger')
-  assert.match(src, /\.td-status\.is-stopped\s*\{\s*background:\s*var\(--text-muted\)/, 'stopped 圆点须走 --text-muted')
+  // 不再自绘状态圆点 / 硬编码色值；改用 useTaskStatus 的唯一映射（含 detached / pending 等全态）
+  assert.doesNotMatch(src, /#(52c41a|f5222d|bfbfbf)/i, '状态不得硬编码色值')
+  assert.match(src, /resolveTaskState\(\{ status: status\.value, state:/, '展示态须走 resolveTaskState（detached 细化）')
+  assert.match(src, /stateMetaFor\(statusState\.value\)/, '状态元数据须走 stateMetaFor（与任务树同源）')
+  assert.match(src, /:color="statusMeta\.color"/, '状态图标颜色须取映射 meta（主题 token）')
+
+  // 三主题下状态语义色的对比度（映射表里 done/error 分别取 --success / --danger）
+  const metaSrc = read('composables/useTaskStatus.js')
+  assert.match(metaSrc, /done:\s*\{[^}]*color:\s*'var\(--success\)'/, 'done 须走 --success')
+  assert.match(metaSrc, /error:\s*\{[^}]*color:\s*'var\(--danger\)'/, 'error 须走 --danger')
+  assert.match(metaSrc, /stopped:\s*\{[^}]*color:\s*'var\(--text-muted\)'/, 'stopped 须走 --text-muted')
 
   const nums = {}
   for (const [name, tk] of Object.entries(THEMES)) {
-    // 最不利底 = --bg-primary / --bg-secondary 取低者
     for (const token of ['--success', '--danger', '--text-muted']) {
       const c = Math.min(contrast(tk[token], tk['--bg-primary']), contrast(tk[token], tk['--bg-secondary']))
       nums[`${token}@${name}`] = c.toFixed(2)
-      assert.ok(c >= 3, `${name} 状态圆点 ${token} 对比度 ${c.toFixed(2)} < 3`)
+      assert.ok(c >= 3, `${name} 状态图标 ${token} 对比度 ${c.toFixed(2)} < 3`)
     }
   }
-  console.log('[contrast] td-status dots =', JSON.stringify(nums))
+  console.log('[contrast] td-status icons =', JSON.stringify(nums))
 })
 
 test('④ 全仓扫描：批 1 清理过的硬编码浅色不再出现（src/**/*.{vue,js,ts,css}）', () => {

@@ -43,20 +43,20 @@
         :title="$t('chatSearch.prev')"
         :disabled="total === 0"
         @click="$emit('prev')"
-      >↑</button>
+      ><Icon name="chevron-up" :size="12" /></button>
       <button
         type="button"
         class="session-find-icon-btn"
         :title="$t('chatSearch.next')"
         :disabled="total === 0"
         @click="$emit('next')"
-      >↓</button>
+      ><Icon name="chevron-down" :size="12" /></button>
       <button
         type="button"
         class="session-find-icon-btn"
         :title="$t('chatSearch.close')"
         @click="$emit('close')"
-      >✕</button>
+      ><Icon name="close" :size="12" /></button>
     </div>
     <div v-if="open && olderHint" class="session-find-hint">{{ $t('chatSearch.older_hint') }}</div>
   </div>

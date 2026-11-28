@@ -34,7 +34,7 @@
      与页签非激活文字（经下方 --tab-inactive-fg 转引）；实测对比度见 20-gui §12.8。 */
   --fg-primary: var(--text-primary);
   --fg-important: var(--danger);
-  --fg-secondary: #6f6a5a;   /* 暖灰偏黄；--bg-primary #f8f9fa 上 5.1:1（用户给 #7a7566 仅 4.04 → 压深） */
+  --fg-secondary: #5f6b7a;   /* 中性冷灰（原暖灰 #6f6a5a 与蓝色主色不协调，2026-11-27 调整）；--bg-primary #f8f9fa 上 5.2:1 */
   --fg-disabled: #adb5bd;
   --fg-link: var(--accent);
   --accent: #4361ee;
@@ -75,7 +75,7 @@
      向 #a6adc8 一带提亮（#1e1e2e 上 7.37:1，见 20-gui §12.8） */
   --text-muted: #a6adc8;
   /* 语义文字色覆写：仅覆写非别名项（--fg-primary/important/link 引 var(...) 自动跟随主题） */
-  --fg-secondary: #b8b2a0;   /* 暖灰偏黄（暗色提亮版）；--bg-secondary #181825 上 7.9:1 */
+  --fg-secondary: #b6c2d4;   /* 中性冷灰（暗色版，2026-11-27）；--bg-secondary #181825 上 7.8:1 */
   --fg-disabled: #6c7086;
   --accent: #89b4fa;
   --accent-hover: #74c7ec;
@@ -112,7 +112,7 @@
      原 #93a8c8 在状态栏面上仅 4.16，低于 4.5；见 20-gui §12.8） */
   --text-muted: #a0b5d4;
   /* 语义文字色覆写：仅覆写非别名项（--fg-primary/important/link 引 var(...) 自动跟随主题） */
-  --fg-secondary: #c9c3b2;   /* 暖灰偏黄（nord 提亮版）；--bg-secondary #3b4252 上 5.8:1 */
+  --fg-secondary: #c3ccd9;   /* 中性冷灰（nord 版，2026-11-27）；--bg-secondary #3b4252 上 6.4:1 */
   --fg-disabled: #7b8699;
   --accent: #88c0d0;
   --accent-hover: #8fbcbb;

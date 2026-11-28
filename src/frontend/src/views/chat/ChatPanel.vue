@@ -66,7 +66,7 @@
               :class="{ on: defaultScenarioId === GENERAL_SCENARIO }"
               :title="$t('config.setDefaultScenario')"
               v-mq:[EventNames.scenarioSetDefault].stop.click="{ id: GENERAL_SCENARIO }"
-            >★</span>
+            ><Icon name="star-filled" :size="12" /></span>
           </div>
           <div
             v-for="s in scenarioOptions"
@@ -83,7 +83,7 @@
               :class="{ on: defaultScenarioId === s.id }"
               :title="$t('config.setDefaultScenario')"
               v-mq:[EventNames.scenarioSetDefault].stop.click="{ id: s.id }"
-            >★</span>
+            ><Icon name="star-filled" :size="12" /></span>
           </div>
         </div>
       </Popover>
@@ -157,9 +157,14 @@
     <!-- 继续/重试操作区（输入区上方，**左对齐**）：turn 未完成 →"继续"（**文本按钮**）；存在中断工具 →"重试"；空回复提示。
          显示条件（A7，2026-09-24 用户口径）：正常回复后不显示 / 会话进行中（isLoading）不显示 —— 仅"需要继续"时出现。 -->
     <div
-      v-if="(messageListRef?.showContinue || messageListRef?.lastInterruptedPair || messageListRef?.emptyReplyHint) && !messageListRef?.isLoading"
+      v-if="(messageListRef?.showContinue || messageListRef?.lastInterruptedPair || messageListRef?.emptyReplyHint || turnOutcomeText) && (!messageListRef?.isLoading || messageListRef?.turnOutcome === 'stopping')"
       class="turn-actions"
     >
+      <!-- 终态文案：取消 / 断链中断 / 截断 分开表达（不再合并成同一种观感） -->
+      <span v-if="turnOutcomeText" class="turn-outcome">
+        <Icon :name="turnOutcomeIcon" :size="12" />
+        {{ turnOutcomeText }}
+      </span>
       <span v-if="messageListRef?.emptyReplyHint" class="empty-reply-hint">{{ $t('chat.empty_reply') }}</span>
       <Button v-if="messageListRef?.showContinue" text size="small" class="continue-btn" v-mq:[EventNames.chatContinue].click>
         {{ $t('common.continue') }}
@@ -327,6 +332,25 @@ const currentSessionId = computed(() => props.bound || props.chatOnly
   ? (props.sessionId || boundSessionId || null)
   : (activeSession.value.sessionId || null))
 const messageListRef = ref(null)
+// 轮次终态文案（MessageList 暴露 turnOutcome）：stopping / cancelled / interrupted / incomplete
+const turnOutcomeText = computed(() => {
+  switch (messageListRef.value?.turnOutcome) {
+    case 'stopping': return t('chat.turn_stopping')
+    case 'cancelled': return t('chat.turn_cancelled')
+    case 'interrupted': return t('chat.turn_interrupted')
+    case 'incomplete': return t('chat.turn_incomplete')
+    default: return ''
+  }
+})
+const turnOutcomeIcon = computed(() => {
+  switch (messageListRef.value?.turnOutcome) {
+    case 'stopping': return 'loading'
+    case 'cancelled': return 'stop'
+    case 'interrupted': return 'refresh'
+    case 'incomplete': return 'warning-filled'
+    default: return 'info'
+  }
+})
 const isInitializing = ref(true) // prevent rapid sends before initSession completes
 
 // ── 单聊（子聊天）会话元信息（F1 / F9）──
@@ -1311,7 +1335,7 @@ onUnmounted(() => {
   max-height: 160px;
   overflow: auto;
   border-radius: 4px;
-  background: var(--bg-tertiary);
+  background: var(--bg-primary);
   color: var(--text-secondary);
   font-size: 11px;
 }
@@ -1393,8 +1417,8 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 4px 8px;
-  min-height: 28px;
+  height: var(--panel-header-height, 28px);
+  padding: 0 8px;
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.8px;
@@ -1427,6 +1451,15 @@ onUnmounted(() => {
   gap: 8px;
   padding: 4px 8px;
 }
+.turn-outcome {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .empty-reply-hint {
   font-size: 12px;
   color: var(--text-muted, #999);

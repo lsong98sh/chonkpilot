@@ -280,6 +280,10 @@ function fmtSize(n) {
   max-height: 55%;
   overflow: auto;
 }
+/* 横向滚动交给 .dsl-table-wrap（否则 wrapper 自成滚动祖先，b-table 的 sticky 表头失效） */
+.dsl-table-wrap :deep(.b-table-wrapper) {
+  overflow-x: visible;
+}
 .dsl-cell-status {
   display: inline-flex;
   align-items: center;

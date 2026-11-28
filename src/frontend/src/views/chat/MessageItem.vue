@@ -8,10 +8,8 @@
     <div v-if="showHeader && message.type !== 'error' && message.type !== 'user-notify' && (message.role === 'assistant' || message.role === 'user' || message.role === 'tool' || message.type === 'tool_pair')" class="speaker-line" :class="message.role === 'tool_pair' ? 'assistant' : message.role">
       <template v-if="message.role === 'assistant' || message.type === 'tool_pair'">
         <span class="speaker-icon assistant">
-            <svg style="width: 1em; height: 1em; vertical-align: middle; fill: currentcolor; overflow: hidden;" viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg">
-              <path d="M209.408 76.8c-27.093333-1.408-52.821333 1.92-76.501333 11.776-21.888 9.130667-34.090667 28.586667-39.893334 45.184-5.845333 16.554667-7.552 32.981333-8.021333 50.261333-0.896 34.474667 4.096 72.746667 10.752 110.08 11.861333 66.432 26.538667 116.010667 30.293333 128.896-20.053333 42.666667-40.704 92.074667-40.704 150.4 0 109.866667 49.962667 203.989333 128.256 267.434667C291.84 904.277333 397.397333 938.666667 512 938.666667c114.901333 0 220.373333-35.669333 298.496-99.584C888.618667 775.168 938.666667 681.429333 938.666667 573.397333c0-55.04-18.261333-105.216-40.746667-150.613333 3.541333-12.8 17.706667-62.549333 28.842667-129.109333 6.229333-37.333333 10.794667-75.648 9.472-110.165334-0.64-17.28-2.474667-33.706667-8.490667-50.176-5.973333-16.512-18.346667-35.712-40.149333-44.757333-47.317333-19.712-102.314667-12.8-160.085334 5.76-50.474667 16.213333-100.693333 45.824-142.677333 85.845333C560.768 175.36 536.533333 170.666667 512 170.666667a42.666667 42.666667 0 0 0-0.085333 0c-24.448 0.085333-48.64 4.096-72.661334 8.32a374.869333 374.869333 0 0 0-144.938666-85.504c-29.312-9.045333-57.770667-15.232-84.906667-16.64z m-36.693333 91.136c15.232-4.181333 53.333333-6.186667 96.426666 7.168 46.250667 14.293333 94.592 41.472 125.696 76.373333a42.666667 42.666667 0 0 0 41.386667 13.269334A342.528 342.528 0 0 1 512 256h0.085333c24.746667 0 50.176 3.328 74.410667 9.685333a42.666667 42.666667 0 0 0 42.666667-12.842666c31.36-35.242667 79.104-62.72 124.416-77.226667 42.453333-13.653333 79.786667-11.904 94.72-7.68 1.109333 4.394667 2.346667 9.557333 2.688 18.816 0.938667 23.808-2.688 58.581333-8.405334 92.842667-11.434667 68.522667-30.293333 135.424-30.293333 135.424a42.666667 42.666667 0 0 0 3.413333 31.744c22.4 42.112 37.632 85.632 37.632 126.634666 0 82.346667-35.968 149.888-96.853333 199.68C695.637333 822.869333 609.152 853.333333 512 853.333333c-97.450667 0-183.978667-29.653333-244.650667-78.848C206.634667 725.333333 170.666667 658.133333 170.666667 573.44c0-41.941333 17.578667-84.906667 38.4-128.213333a42.666667 42.666667 0 0 0 2.517333-30.592s-19.626667-66.858667-31.829333-135.424c-6.101333-34.261333-10.069333-69.12-9.386667-92.928 0.213333-9.002667 1.408-13.909333 2.389333-18.346667z"/>
-              <path d="M341.333333 554.666667a42.666667 42.666667 0 0 0-42.666666 42.666666v21.333334a42.666667 42.666667 0 0 0 42.666666 42.666666 42.666667 42.666667 0 0 0 42.666667-42.666666V597.333333a42.666667 42.666667 0 0 0-42.666667-42.666666zM682.666667 554.666667a42.666667 42.666667 0 0 0-42.666667 42.666666v21.333334a42.666667 42.666667 0 0 0 42.666667 42.666666 42.666667 42.666667 0 0 0 42.666666-42.666666V597.333333a42.666667 42.666667 0 0 0-42.666666-42.666666zM480 650.666667a42.666667 42.666667 0 0 0-30.165333 72.832l32 32a42.666667 42.666667 0 0 0 60.330666 0l32-32a42.666667 42.666667 0 0 0-30.165333-72.832z"/>
-            </svg>
+          <!-- 助手头像统一走 Icon 注册表（bot），不再内联 3000+ 字符 SVG -->
+          <Icon name="bot" :size="14" />
         </span>
         <span class="speaker-name">{{ $t('chat.speaker_chonk') }}</span>
       </template>
@@ -40,7 +38,7 @@
         <span class="section-label">{{ $t('chat.section_thinking') }}</span>
         <span class="header-spacer" />
         <Tooltip :content="$t('common.copy')" placement="top" :show-after="600">
-          <Icon name="copy-document" :size="13" class="copy-icon" :title="$t('common.copy')" v-mq:[EventNames.msgCopyText].click.stop="{ id: message.id }" />
+          <Icon name="copy-document" :size="13" class="copy-icon" v-mq:[EventNames.msgCopyText].click.stop="{ id: message.id }" />
         </Tooltip>
         <span v-if="loadingMore" class="loading-icon">{{ $t('common.loading') }}</span>
       </div>
@@ -85,11 +83,13 @@
             :class="{ spinning: toolStatusMeta.spin, pulsing: toolStatusMeta.pulse }"
           />
         </span>
-        <span v-if="message.status === 'pending'" class="status-badge pending">{{ $t('chat.status_pending') }}</span>
-        <span v-else-if="message.status === 'failed'" class="status-badge failed">{{ $t('chat.status_failed') }}</span>
-        <span v-else-if="message.status === 'done'" class="status-badge done">{{ $t('chat.status_done') }}</span>
-        <span v-else-if="message.status === 'interrupted'" class="status-badge interrupted">{{ $t('chat.status_interrupted') }}</span>
-        <span v-else-if="message.status === 'cancelled'" class="status-badge cancelled">{{ $t('chat.status_cancelled') }}</span>
+        <span v-if="displayStatus === 'pending'" class="status-badge pending">{{ $t('chat.status_pending') }}</span>
+        <span v-else-if="displayStatus === 'failed'" class="status-badge failed">{{ $t('chat.status_failed') }}</span>
+        <span v-else-if="displayStatus === 'done'" class="status-badge done">{{ $t('chat.status_done') }}</span>
+        <span v-else-if="displayStatus === 'interrupted'" class="status-badge interrupted">{{ $t('chat.status_interrupted') }}</span>
+        <span v-else-if="displayStatus === 'cancelled'" class="status-badge cancelled">{{ $t('chat.status_cancelled') }}</span>
+        <span v-else-if="displayStatus === 'cancelling'" class="status-badge cancelling">{{ $t('chat.status_cancelling') }}</span>
+        <span v-else-if="displayStatus === 'unknown'" class="status-badge unknown">{{ $t('chat.status_unknown') }}</span>
         <!-- 工具 _meta.async（I-60）：随消息回带。auto/async/sync 保留文字徽标；
              manual（可转异步）不再显示文字，改为下方可点击图标（点击 = 转异步）。 -->
         <span
@@ -143,13 +143,13 @@
           <Icon name="stop" :size="11" />
         </button>
         <Tooltip :content="$t('common.copy')" placement="top" :show-after="600">
-          <Icon name="copy-document" :size="13" class="copy-icon" :title="$t('common.copy')" v-mq:[EventNames.msgCopyTool].click.stop="{ id: message.id }" />
+          <Icon name="copy-document" :size="13" class="copy-icon" v-mq:[EventNames.msgCopyTool].click.stop="{ id: message.id }" />
         </Tooltip>
         <span v-if="loadingMore" class="loading-icon">...</span>
       </div>
       <div v-if="!collapsed" class="section-body">
         <div class="brief-line">
-          <span class="brief-text">{{ message.brief || message.simplified || message.tool }}</span>
+          <span class="brief-text" :title="message.brief || message.simplified || message.tool">{{ message.brief || message.simplified || message.tool }}</span>
           <span v-if="!showingFull" class="more-link" v-mq:[EventNames.msgShowFull].click.stop="{ id: message.id }">{{ moreLabel }}</span>
           <span v-if="loadingMore" class="loading-icon">{{ $t('common.loading') }}</span>
         </div>
@@ -172,7 +172,7 @@
 
     <div v-else-if="message.type === 'user-notify'" class="notify-row">
       <!-- 图标去重：历史消息 content 自带"🔔 "前缀（旧后端格式）时不再重复显示样式图标 -->
-      <span v-if="!noticeHasBell" class="notify-icon">🔔</span>
+      <span v-if="!noticeHasBell" class="notify-icon"><Icon name="bell" :size="13" /></span>
       <div class="notify-body">
         <div class="message-content" v-html="renderedContent" />
         <div class="notify-time">{{ formattedTime }}</div>
@@ -217,6 +217,7 @@ import { useToolProgress } from '../../composables/useToolProgress'
 import { useTaskView } from '../../composables/useTaskView'
 import { registerMessageActions } from '../../composables/useMessageActions'
 import { stateMetaFor } from '../../composables/useTaskStatus'
+import { normalizeToolStatus } from '../../utils/toolStatus'
 import { getFileUrl } from '../../api/file'
 import { classifyError } from '../../utils/errorMessage'
 
@@ -260,7 +261,7 @@ const asyncMode = computed(() => (props.message._meta && props.message._meta.asy
 // tool_pair 运行中且可转后台：manual 工具 + 有 LLM tool-call id 且未结束（pending/running）。
 // 判定以消息本地 _meta.async 为主（I-60），无 _meta 时回落全局 tools-list 缓存。
 const canBackground = computed(() => {
-  const s = props.message.status
+  const s = displayStatus.value
   const localManual = !!props.message._meta && props.message._meta.async === 'manual'
   return (s === 'pending' || s === 'running') && !!props.message.tool_call_id &&
     (localManual || isManualTool(props.message.tool))
@@ -278,7 +279,7 @@ const detachTitle = computed(() => {
 // 停止（取消）入口：**所有在飞工具**（pending/running）都有。
 // 优先 LLM tool_call_id（服务端反查归一），无则回退 message.task_id（server 任务节点 id）。
 const canCancel = computed(() => {
-  const s = props.message.status
+  const s = displayStatus.value
   return (s === 'pending' || s === 'running') &&
     !!(props.message.task_id || props.message.tool_call_id)
 })
@@ -338,13 +339,15 @@ const toolPairTitle = computed(() => {
 
 // chat tool-call 状态图标：与任务树共用 TASK_STATE_META；执行中/转异步/等待/完成/失败/终止
 // 全部用图标 + title，文字 badge 保留作可读性。
-const toolStatusKey = computed(() => {
-  const s = String(props.message.status || '').toLowerCase()
-  if (s === 'detached' || props.message.state === 'detached') return 'detached'
-  if (s === 'failed' || s === 'error') return 'error'
-  if (s === 'pending' || s === 'running' || s === 'done' || s === 'cancelled' || s === 'interrupted') return s
-  return 'running'
+// **归一职责在 utils/toolStatus.normalizeToolStatus**：wire/DB 的 `completed` → `done`，
+// 未知态 → `unknown`（不再 fail-open 成运行中）。
+const displayStatus = computed(() => {
+  const s = normalizeToolStatus(props.message.status)
+  // 转后台的兼容来源：部分事件只写 message.state（status 缺失/陈旧）
+  if (s === 'unknown' && props.message.state === 'detached') return 'detached'
+  return s
 })
+const toolStatusKey = computed(() => (displayStatus.value === 'failed' ? 'error' : displayStatus.value))
 const toolStatusMeta = computed(() => stateMetaFor(toolStatusKey.value))
 
 // 工具进度 title（GATEWAY-2 L8）：下行事件 `mcp-tools-progress` → `进度 N%`。
@@ -594,16 +597,24 @@ async function stopTool() {
     return
   }
   stopping.value = true
+  // 乐观中间态：立即显示「停止中」，服务端终态（cancelled/failed/done）到达后由
+  // onToolPairUpdate 覆盖；失败则恢复原状态，避免卡片永远停在停止中。
+  const prevStatus = props.message.status
+  props.message.status = 'cancelling'
   try {
     const payload = callId ? { tool_call_id: callId } : { task_id: taskId }
     const res = await mq.emit(EventNames.taskStop, payload)
     const backend = res && res.backend
     const errs = backend && Array.isArray(backend.errors) ? backend.errors : []
     if (errs.length > 0 || (backend && backend.ok === false)) {
+      props.message.status = prevStatus
       uiMessage.error(t('chat.tool_stop_failed', { error: errs[0] || 'no ack' }))
       return
     }
     hideTimeout()
+  } catch (e) {
+    props.message.status = prevStatus
+    throw e
   } finally {
     stopping.value = false
   }
@@ -758,7 +769,7 @@ const formattedTime = computed(() => {
   padding: 8px 12px;
   border-radius: 6px;
   background: rgba(255, 193, 7, 0.10);
-  border-left: 3px solid #f0ad4e;
+  border-left: 3px solid var(--warning);
 }
 
 .notify-icon {
@@ -1083,6 +1094,15 @@ const formattedTime = computed(() => {
 
 .status-badge.cancelled {
   background: color-mix(in srgb, var(--text-secondary) 12%, var(--bg-tertiary));
+}
+
+/* 未知状态（fail-closed）：低饱和中性底，避免看起来像「进行中」 */
+.status-badge.cancelling {
+  background: color-mix(in srgb, var(--warning) 22%, var(--bg-tertiary));
+}
+
+.status-badge.unknown {
+  background: color-mix(in srgb, var(--text-muted) 16%, var(--bg-tertiary));
 }
 
 /* 工具 _meta.async 徽标（I-60）：auto/async/sync 文字徽标（manual 改用图标入口） */

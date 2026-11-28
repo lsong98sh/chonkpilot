@@ -28,14 +28,18 @@ export const TASK_STATE_META = {
   // 既有 4 态：图标 / 配色 / 动画均与改造前逐值一致，行为保持不变
   running:     { icon: 'loading',             color: 'var(--accent)',         spin: true,  pulse: false, label: 'taskView.state_running' },
   error:       { icon: 'circle-close-filled', color: 'var(--danger)',         spin: false, pulse: false, label: 'taskView.state_error' },
-  done:        { icon: 'circle-check-filled', color: '#67c23a',               spin: false, pulse: false, label: 'taskView.state_done' },
-  stopped:     { icon: 'circle-close-filled', color: '#bfbfbf',               spin: false, pulse: false, label: 'taskView.state_stopped' },
+  done:        { icon: 'circle-check-filled', color: 'var(--success)',               spin: false, pulse: false, label: 'taskView.state_done' },
+  stopped:     { icon: 'circle-close-filled', color: 'var(--text-muted)',               spin: false, pulse: false, label: 'taskView.state_stopped' },
   // 新增（I-94）
   detached:    { icon: 'arrow-right',         color: 'var(--text-secondary)', spin: false, pulse: false, label: 'taskView.state_detached' },
-    pending:     { icon: 'clock',               color: '#bfbfbf',               spin: false, pulse: false, label: 'taskView.state_pending' },
-  interrupted: { icon: 'refresh',             color: '#bfbfbf',               spin: false, pulse: false, label: 'taskView.state_interrupted' },
+    pending:     { icon: 'clock',               color: 'var(--text-muted)',               spin: false, pulse: false, label: 'taskView.state_pending' },
+  interrupted: { icon: 'refresh',             color: 'var(--text-muted)',               spin: false, pulse: false, label: 'taskView.state_interrupted' },
   // 任务层真实取消态是 cancelled（旧链路的 stopped 为历史死值，此处两者同貌保留）
-  cancelled:   { icon: 'circle-close-filled', color: '#bfbfbf',               spin: false, pulse: false, label: 'taskView.state_cancelled' },
+  cancelled:   { icon: 'circle-close-filled', color: 'var(--text-muted)',               spin: false, pulse: false, label: 'taskView.state_cancelled' },
+  // 停止中（仅工具卡本地乐观态）：转圈 + 警示色，与服务端终态 cancelled 区分
+  cancelling:  { icon: 'loading',             color: 'var(--warning)',        spin: true,  pulse: false, label: 'taskView.state_cancelling' },
+  // 未知（工具卡专用 fail-closed 态）：中性问号，绝不伪装运行中
+  unknown:     { icon: 'help',                color: 'var(--text-muted)',     spin: false, pulse: false, label: 'taskView.state_unknown' },
   // 未知 / 空闲：不渲染图标
   idle:        { icon: '',                    color: '',                      spin: false, pulse: false, label: '' },
 }

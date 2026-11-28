@@ -1282,15 +1282,15 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 4px 8px;
-  min-height: 28px;
+  height: var(--panel-header-height, 28px);
+  padding: 0 8px;
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.8px;
   color: var(--text-muted);
   text-transform: uppercase;
   border-bottom: 1px solid var(--border);
-  background: var(--bg-tertiary);
+  background: var(--bg-primary);
   flex-shrink: 0;
 }
 .header-path {

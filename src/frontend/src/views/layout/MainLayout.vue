@@ -52,6 +52,7 @@ import LfViewPool from '@ckfw/layout-free/components/layout/LfViewPool.vue'
 import { getLayoutEngine, getLayoutPersist } from '@ckfw/layout/index.js'
 import { useProfileStore } from '@ckfw/layout/profiles.js'
 import { extractFreeDoc, toFreeString } from '@ckfw/layout/persist.js'
+import { localizeBarLabels } from '../../layout/barLabels.js'
 
 // ── 外壳尺寸（顶栏 / 状态栏固定高）────────────────────────────
 const TOOLBAR_H = readRootPx('--toolbar-height', FALLBACK_TOOLBAR_HEIGHT)
@@ -72,13 +73,18 @@ function applyFreeLayout(layoutState) {
   const doc = extractFreeDoc(layoutState)
   if (doc) persist.adopt(engine.state.config, layoutState)
   else persist.adoptDefault(engine.state.config)
+  // 默认栏条目文案 → i18n key（旧文档里的中文 label 在渲染期按当前语言显示）
+  localizeBarLabels(engine.state.config)
 }
 
 // 默认文档：setup 期即灌 → 首帧就是容器（不等 init-data 往返）
 {
   const persist = getLayoutPersist()
   const engine = getLayoutEngine()
-  if (persist && engine) persist.adoptDefault(engine.state.config)
+  if (persist && engine) {
+    persist.adoptDefault(engine.state.config)
+    localizeBarLabels(engine.state.config)
+  }
 }
 
 // 退出兜底：Alt+F4 / WM_CLOSE 关闭路径不触发后端 window-close 事件，

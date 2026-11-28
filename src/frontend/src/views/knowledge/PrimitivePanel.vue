@@ -107,8 +107,12 @@
               <div v-for="(row, i) in customRows" :key="i" class="pf-meta-row">
                 <Input v-model="row.k" size="small" placeholder="key" :disabled="isLockedKey(row.k)" />
                 <Input v-model="row.v" size="small" placeholder="value" />
-                <Button v-if="!isLockedKey(row.k)" text size="small" @click="removeCustomRow(row)">✕</Button>
-                <span v-else class="pf-lock" :title="t('knowledgeList.locked_key_hint')">🔒</span>
+                <Button v-if="!isLockedKey(row.k)" text size="small" @click="removeCustomRow(row)">
+                  <Icon name="close" :size="12" />
+                </Button>
+                <span v-else class="pf-lock" :title="t('knowledgeList.locked_key_hint')">
+                  <Icon name="lock" :size="12" />
+                </span>
               </div>
               <Button text size="small" class="pf-add" @click="form.metaRows.push({ k: '', v: '' })">
                 <Icon name="plus" :size="12" /> {{ t('knowledgeList.add_row') }}

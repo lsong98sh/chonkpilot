@@ -89,5 +89,6 @@
   "type_agent": "Agent",
   "no_sessions": "No sessions",
   "add_workdir": "Add workdir",
+  "remove_workdir": "Remove project",
   "mode_workspaces": "Workspaces"
 }

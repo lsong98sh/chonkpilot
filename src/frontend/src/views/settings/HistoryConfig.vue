@@ -360,6 +360,10 @@ onUnmounted(() => {
   overflow-y: auto;
   padding-top: 12px;
 }
+/* 横向滚动交给页签内容区，保证 b-table 表头 sticky 生效 */
+.history-tab-content :deep(.b-table-wrapper) {
+  overflow-x: visible;
+}
 .form-layout {
   display: flex;
   flex-wrap: wrap;

@@ -23,34 +23,20 @@
       @drop.stop.prevent="onDrop($event)"
     >
       <span v-if="node.is_dir" class="arrow" @click.stop="$emit('toggle', node)">
-        <svg
-          v-if="!node.expanded"
-          width="10" height="10" viewBox="0 0 16 16" fill="currentColor"
+        <!-- 展开箭头：统一走 Icon 注册表（chevron 系列），不再内联 SVG -->
+        <Icon
+          :name="node.expanded ? 'chevron-down' : 'chevron-right'"
+          :size="10"
           class="arrow-icon"
-        >
-          <path d="M5.5 3.5L10.5 8L5.5 12.5" stroke="currentColor" stroke-width="1.5"
-                fill="none" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-        <svg
-          v-else
-          width="10" height="10" viewBox="0 0 16 16" fill="currentColor"
-          class="arrow-icon expanded"
-        >
-          <path d="M3.5 5.5L8 10.5L12.5 5.5" stroke="currentColor" stroke-width="1.5"
-                fill="none" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
+        />
       </span>
       <span v-else class="arrow-placeholder" />
 
-      <!-- Directory icons -->
+      <!-- Directory icons：关闭 / 打开使用注册表 folder / folder-opened -->
       <Icon v-if="node.is_dir" :name="node.expanded ? 'folder-opened' : 'folder'" :size="14" :color="getIconColor(node)" class="node-icon" />
       <!-- DB config icon (special file) -->
       <span v-else-if="isDBConfig(node)" class="node-icon">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" :stroke="getIconColor(node)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <ellipse cx="12" cy="5" rx="9" ry="3" />
-          <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3" />
-          <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
-        </svg>
+        <Icon name="database" :size="14" :color="getIconColor(node)" />
       </span>
       <!-- Regular file icon（按扩展名取 file-icon-vectors 图标，未知类型回退通用文件图标） -->
       <FileIcon v-else :name="node.label" :size="14" class="node-icon" />

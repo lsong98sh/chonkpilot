@@ -339,9 +339,10 @@ test('C1 滚动范式铺开：4 个设置页正文承担两轴滚动、表格不
   // ContextConfig 既有口径保留：长表单正文整体滚一次，压缩内容记录列表仍自身内滚
   assert.match(read('views/settings/ContextConfig.vue'),
     /\.compress-records \{[\s\S]*?overflow-y: auto;[\s\S]*?\}/, '压缩记录列表须自身内滚（既有口径保留）')
-  // SecurityConfig 表头吸顶随正文滚动容器保留
-  assert.match(read('views/settings/SecurityConfig.vue'),
-    /\.table-wrap :deep\(\.b-table-th\) \{[\s\S]*?position: sticky;[\s\S]*?\}/, '表头吸顶须保留')
+  // 表头吸顶改为 Table 组件内建单一实现（2026-11-27）：各页不再重复声明，
+  // 页面只需把横向滚动交给正文（wrapper overflow-x: visible，见上一条断言）。
+  const tableSrc = readFileSync(join(here, '..', '..', '..', '..', 'chonkpilot-framework', 'host', 'web', 'src', 'components', 'ui', 'Table.vue'), 'utf8')
+  assert.match(tableSrc, /\.b-table-th \{[\s\S]*?position: sticky;[\s\S]*?top: 0;/, 'b-table 须内建表头吸顶')
 })
 
 // ═══════════════════════════════════════════════════════════════
@@ -378,7 +379,7 @@ test('A7 显示条件：会话进行中不显示；正常回复完成即收起�
   // 正常回复完成（有输出的 complete）→ 收起
   const complete = ml.match(/if \(emptyReply\) \{[\s\S]*?\n\}/)
   assert.ok(complete, '未找到 onLlmComplete 空回复/正常分支')
-  assert.match(complete[0], /else if \(!wasError && !wasInterrupted\) \{[\s\S]*?showContinue\.value = false/, '正常回复后须收起「继续」')
+  assert.match(complete[0], /else if \(!wasError && !wasInterrupted(?:OrCancelled)?\) \{[\s\S]*?showContinue\.value = false/, '正常回复后须收起「继续」')
   // 新一轮/续写起点即收起（会话进行中不显示）
   const sendFn = fnBody(ml, 'doSend')
   assert.ok(sendFn, '未找到 doSend')
@@ -388,7 +389,9 @@ test('A7 显示条件：会话进行中不显示；正常回复完成即收起�
   assert.ok(contFn, '未找到 sendSameTurnContinue')
   assert.match(contFn, /showContinue\.value = false/, '续写起点须收起「继续」')
   // 面板侧兜底：loading 时不渲染
-  assert.match(read('views/chat/ChatPanel.vue'), /&& !messageListRef\?\.isLoading/, '会话进行中须不显示操作区')
+  const panel = read('views/chat/ChatPanel.vue')
+  assert.match(panel, /!messageListRef\?\.isLoading/, '会话进行中须默认不显示操作区')
+  assert.match(panel, /turnOutcome === 'stopping'/, '仅「停止中」允许在 isLoading 期间显示')
 })
 
 // ═══════════════════════════════════════════════════════════════

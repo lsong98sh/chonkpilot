@@ -199,6 +199,8 @@ const autoScroll = ref(true)
 const isAtTop = ref(true)
 // 继续按钮：最后 turn 未完成（失败/取消/中断/重试耗尽）时显示，仅主 chat
 const showContinue = ref(false)
+// 轮次终态（取消 / 断链中断 / 截断）：仅用于 UI 文案区分，不参与「继续」显隐判定
+const turnOutcome = ref('')
 // 空回复提示（S21）：llm-complete status=completed 但本 turn 无任何 assistant 输出
 const emptyReplyHint = ref(false)
 // 本 turn 是否已产生任何 assistant 输出（文本/推理/工具调用/工具结果）：
@@ -790,6 +792,7 @@ async function sendSameTurnContinue() {
   // 乐观停止状态随新一轮复位（否则本轮 llm-complete 会被上一轮的 converged 吞掉）
   resetTurnInterruptState(turnInterruptState)
   interruptedLocally.value = false
+  turnOutcome.value = ''
   // 续写即新一轮动作（会话进行中）→ 收起「继续」/空回复提示（A7）
   showContinue.value = false
   emptyReplyHint.value = false
@@ -1067,6 +1070,7 @@ async function doSend(batch) {
   // 乐观停止状态随新一轮复位（否则本轮 llm-complete 会被上一轮的 converged 吞掉）
   resetTurnInterruptState(turnInterruptState)
   interruptedLocally.value = false
+  turnOutcome.value = ''
   // 新一轮开始（会话进行中）→ 不显示「继续」/空回复提示（A7：正常回复后/进行中都不显示）
   showContinue.value = false
   emptyReplyHint.value = false
@@ -1210,6 +1214,7 @@ function onMessageCancel(data) {
   if (!turnId && !sid) return
   lastTurnCanceled.value = true
   userCanceled = true
+  turnOutcome.value = 'stopping'
   // 顺序：先本地置态（UI 立即响应），再发 llm-cancel
   finishTurnLocallyInterrupted()
   confirmTurnCancel({ turnId, sessionId: sid })
@@ -1436,7 +1441,16 @@ function onLlmComplete(d) {
   //   message/code 携带，无独立 llm-error 主题）；interrupted↔cancelled（用户取消/中断）。
   const wasIncomplete = d.status === 'incomplete'
   const wasError = d.status === 'error'
-  const wasInterrupted = d.status === 'interrupted' || d.status === 'cancelled'
+  // 取消 ≠ 断链中断（docs agent-chat/中途插话设计方案）：分别落到不同 UI 文案；
+  // 两者都保留手动「继续」入口，但只有断链/截断参与自动续写。
+  const wasCancelled = d.status === 'cancelled' || d.status === 'canceled'
+  const wasInterrupted = d.status === 'interrupted'
+  const wasInterruptedOrCancelled = wasInterrupted || wasCancelled
+  turnOutcome.value = wasCancelled
+    ? 'cancelled'
+    : wasInterrupted
+      ? 'interrupted'
+      : wasIncomplete ? 'incomplete' : ''
   // 回复未写完（finish_reason 权威信号：length 超长截断 / insufficient_system_resource
   // 资源不足中断 / interrupted turn 级失败）
   const unfinished = wasIncomplete || isUnfinishedTurn(d)
@@ -1454,7 +1468,7 @@ function onLlmComplete(d) {
   // 错误终态（含 retryable=true）**不再**由前端触发自动续写——重试由后端可见重试承担
   //（session-retry → 提示条「正在重试 n/N」），次数用尽即终态：只在下方提示条显示错误，
   // 并给手动「继续」入口。否则前端静默续写会让"重试"重新变成不可见。
-  const autoRetry = unfinished && !wasError && !isEmptyReplyErr && !userCanceled && !props.viewer
+  const autoRetry = unfinished && !wasError && !isEmptyReplyErr && !userCanceled && !wasCancelled && !props.viewer
   const emptyReply = !turnHadOutput && !notifyTurn.value && (d.status === 'complete' || isEmptyReplyErr)
   if (wasError && !isEmptyReplyErr) {
     if (autoRetry) {
@@ -1483,13 +1497,13 @@ function onLlmComplete(d) {
   if (emptyReply) {
     emptyReplyHint.value = true
     showContinue.value = true
-  } else if (!wasError && !wasInterrupted) {
+  } else if (!wasError && !wasInterruptedOrCancelled) {
     // 正常回复完成（有输出的 complete）：**不需要「继续」** → 收起（A7：正常回复后不显示；
     // 此前只置位不收起，会把上一轮失败留下的按钮一直挂着）
     showContinue.value = false
   }
   // 失败/取消（非自动续写）→ 评估显示"继续"；正常完成（complete）无需评估，直接不显示
-  if (wasError || wasInterrupted) {
+  if (wasError || wasInterruptedOrCancelled) {
     assessContinueState()
     // 不可恢复错误（如 401 API Key，lastTurnRetryable=false）→ 直接显示「继续」供手动重试
     // （Error 气泡带 content 会让 lastTurnIncomplete 启发式误判为"有输出"，需强制置位）。
@@ -1622,11 +1636,16 @@ onUnmounted(() => {
   resetMessages()
 })
 
-defineExpose({ scrollTop, scrollBottom, isLoading, showContinue, lastInterruptedPair, emptyReplyHint, onRetryToolClick, activeSessionId, currentTurnId, interruptedLocally, scrollToMessage, revealMessage })
+defineExpose({ scrollTop, scrollBottom, isLoading, showContinue, turnOutcome, lastInterruptedPair, emptyReplyHint, onRetryToolClick, activeSessionId, currentTurnId, interruptedLocally, scrollToMessage, revealMessage })
 </script>
 
 <style scoped>
 .top-indicator {
+  /* 吸顶：滚动加载更早消息时提示条不会随内容滚走（审查 2026-11-27） */
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-secondary);
   text-align: center;
   padding: 8px;
   color: var(--text-muted, #888);

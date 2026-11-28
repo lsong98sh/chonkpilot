@@ -57,13 +57,20 @@ defineProps({
   color: var(--text-primary);
 }
 .td-head {
+  /* 页头吸顶：详情页自身是滚动容器（.task-detail overflow:auto），时间线过长时
+     「去设置」与状态徽标不会被滚出视界（审查 2026-11-27）。负 margin 抵消父级内距，
+     保证吸顶后与内容区左右对齐、不露缝。 */
+  position: sticky;
+  top: 0;
+  z-index: 1;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  padding-bottom: 10px;
+  padding: 12px 16px 10px;
   border-bottom: 1px solid var(--border);
-  margin-bottom: 12px;
+  margin: -12px -16px 12px;
+  background: var(--bg-primary);
 }
 .td-head-icon {
   flex-shrink: 0;

@@ -17,12 +17,12 @@
           @click="selectAsk(item.ask_id)"
         >
           <span class="ask-list-top">
-            <span class="ask-list-dir">{{ dirName(item.work_dir) }}</span>
+            <span class="ask-list-dir" :title="dirName(item.work_dir)">{{ dirName(item.work_dir) }}</span>
             <span v-if="isExpired(item)" class="ask-list-badge">{{ $t('chat.ask_center_expired') }}</span>
             <span class="ask-list-time">{{ timeLabel(item) }}</span>
           </span>
-          <span class="ask-list-summary">{{ summaryOf(item) }}</span>
-          <span class="ask-list-question">{{ item.question }}</span>
+          <span class="ask-list-summary" :title="summaryOf(item)">{{ summaryOf(item) }}</span>
+          <span class="ask-list-question" :title="item.question">{{ item.question }}</span>
         </button>
         <div v-if="items.length === 0" class="ask-list-empty">{{ $t('chat.ask_center_empty') }}</div>
       </aside>

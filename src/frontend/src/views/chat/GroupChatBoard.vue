@@ -43,7 +43,7 @@
           >
             <span class="gb-avatar-ring" />
             <span class="gb-avatar-name">{{ agentDisplayName(p.agent) }}</span>
-            <span class="gb-avatar-mark">✓</span>
+            <span class="gb-avatar-mark"><Icon name="check" :size="11" /></span>
           </button>
         </div>
         <div class="gb-stream">

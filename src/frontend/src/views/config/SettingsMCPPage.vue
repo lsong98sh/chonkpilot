@@ -222,6 +222,10 @@ onUnmounted(() => unsubs.forEach(fn => fn()))
   overflow-y: auto;
   padding: 8px 0;
 }
+/* 横向滚动交给 .page-body（与 LLM / 工具异步页同范式），保证 b-table 表头 sticky 生效 */
+.page-body :deep(.b-table-wrapper) {
+  overflow-x: visible;
+}
 .config-toolbar-actions {
   display: flex;
   align-items: center;

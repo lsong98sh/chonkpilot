@@ -140,5 +140,47 @@
     "statusDisabled": "已禁用",
     "autoRetryExhausted": "自动重试已达 {n} 次，可点击「重试」手动再试。",
     "retry": "重试"
+  },
+  "bar": {
+    "open": "打开",
+    "settings": "配置",
+    "todo": "待办",
+    "todoOpen": "打开待办面板",
+    "settingsLlm": "LLM 配置",
+    "settingsMcp": "MCP 配置",
+    "settingsToolAsync": "工具异步",
+    "settingsToolSandbox": "工具沙箱",
+    "settingsPaths": "路径配置",
+    "settingsParams": "参数配置",
+    "settingsProject": "项目配置",
+    "settingsPlugins": "插件维护",
+    "theme": "主题",
+    "themeLight": "浅色",
+    "themeDark": "深色",
+    "language": "语言",
+    "scenario": "场景",
+    "sessions": "会话",
+    "taskDetail": "任务详情",
+    "taskDetailTip": "任务详情（显示 / 隐藏任务区）"
+  },
+  "profiles": {
+    "title": "布局：{name}",
+    "fallback": "布局",
+    "new": "新建布局…",
+    "edit": "编辑当前布局",
+    "rename": "重命名当前布局…",
+    "delete": "删除当前布局",
+    "deleteConfirm": "再次点击确认删除",
+    "restore": "恢复初始布局",
+    "refreshing": "正在刷新插件…",
+    "ok": "确定"
+  },
+  "ckStore": {
+    "tip": "CK Store（本窗口注册的状态 getter）",
+    "refresh": "刷新",
+    "refreshing": "刷新中…",
+    "close": "关闭",
+    "empty": "当前窗口没有注册项",
+    "emptyValue": "空"
   }
 }

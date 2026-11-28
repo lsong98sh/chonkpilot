@@ -66,7 +66,7 @@
         </select>
 
         <Button v-if="row.depth > 0" size="small" text type="danger" class="jse-act" @click="onRemove(row)">
-          ✕
+          <Icon name="close" :size="12" />
         </Button>
 
         <!-- 关键字 chip：文案只留**关键字名**，值一律由 Tooltip 承载（悬停可见，支持换行）。 -->
@@ -82,7 +82,7 @@
               @click="onKeywordChip(row, k)"
             >
               <span class="jse-enum-text">{{ k }}</span>
-              <button type="button" class="jse-enum-x" :title="$t('jsonSchema.remove_keyword')" @click.stop="onRemoveKeyword(row, k)">✕</button>
+              <button type="button" class="jse-enum-x" :title="$t('jsonSchema.remove_keyword')" @click.stop="onRemoveKeyword(row, k)"><Icon name="close" :size="11" /></button>
             </span>
           </Tooltip>
         </span>
@@ -91,7 +91,7 @@
           <Tooltip :content="chipTooltip(row, 'enum')">
             <span class="jse-enum jse-enum-editable" @click="onEditEnum(row)">
               <span class="jse-enum-text">enum</span>
-              <button type="button" class="jse-enum-x" :title="$t('jsonSchema.remove_keyword')" @click.stop="onRemoveKeyword(row, 'enum')">✕</button>
+              <button type="button" class="jse-enum-x" :title="$t('jsonSchema.remove_keyword')" @click.stop="onRemoveKeyword(row, 'enum')"><Icon name="close" :size="11" /></button>
             </span>
           </Tooltip>
         </span>
@@ -106,6 +106,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Input, Textarea, Button, Tooltip, promptInput, promptList } from '@ckfw/components/ui/index.js'
+import { Icon } from '@ckfw/components/icon/index.js'
 import {
   SCHEMA_TYPES, keywordSuggestions, inferType, parseSchemaText, serializeSchema, validateSchema,
   removeNode, addProperty, renameProperty, setNodeType, toggleRequired,

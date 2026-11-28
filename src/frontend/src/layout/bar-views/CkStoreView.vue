@@ -6,7 +6,7 @@
   getter 抛错的行显示错误文本，不影响其它行。
 -->
 <template>
-  <button class="cs-btn" type="button" title="CK Store（本窗口注册的状态 getter）" @mousedown.stop @click="toggle">
+  <button class="cs-btn" type="button" :title="$t('layoutFree.ckStore.tip')" @mousedown.stop @click="toggle">
     <Icon name="collection" :size="14" />
   </button>
 
@@ -18,12 +18,14 @@
         <span class="cs-count">{{ rows.length }}</span>
         <span class="cs-grow" />
         <button class="cs-act" type="button" :disabled="loading" @click="evaluate">
-          {{ loading ? '刷新中…' : '刷新' }}
+          {{ loading ? $t('layoutFree.ckStore.refreshing') : $t('layoutFree.ckStore.refresh') }}
         </button>
-        <button class="cs-act" type="button" title="关闭" @click="close">✕</button>
+        <button class="cs-act" type="button" :title="$t('layoutFree.ckStore.close')" @click="close">
+          <Icon name="close" :size="13" />
+        </button>
       </header>
       <div class="cs-body">
-        <div v-if="!rows.length" class="cs-empty">当前窗口没有注册项</div>
+        <div v-if="!rows.length" class="cs-empty">{{ $t('layoutFree.ckStore.empty') }}</div>
         <div v-for="r in rows" :key="r.key" class="cs-row">
           <div class="cs-key" :title="r.key">{{ r.key }}</div>
           <div class="cs-val" :class="{ err: !!r.error }" :title="r.error || r.text">
@@ -37,17 +39,19 @@
 
 <script setup>
 import { ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Icon } from '@ckfw/components/icon/index.js'
 import { ckStore } from '../../utils/ckStore'
 
+const { t } = useI18n()
 const open = ref(false)
 const loading = ref(false)
 const rows = ref([])
 
 /** 值的展示文本（对象 / 数组走 JSON；空值显示「空」）。 */
 function format(v) {
-  if (v === null || v === undefined) return '空'
-  if (typeof v === 'string') return v || '空'
+  if (v === null || v === undefined) return t('layoutFree.ckStore.emptyValue')
+  if (typeof v === 'string') return v || t('layoutFree.ckStore.emptyValue')
   if (typeof v === 'number' || typeof v === 'boolean') return String(v)
   try {
     return JSON.stringify(v)

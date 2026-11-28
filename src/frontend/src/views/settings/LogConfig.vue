@@ -19,7 +19,7 @@
           <Select
             :model-value="level"
             :options="levelOptions"
-            aria-label="logLevel"
+            :aria-label="$t('projectConfig.log_level_label')"
             @update:model-value="onLevelChange"
           />
         </div>

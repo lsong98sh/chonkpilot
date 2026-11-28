@@ -62,7 +62,9 @@
         <Icon v-else name="document" :size="13" />
         <span class="attach-name" :title="a.name">{{ a.name }}</span>
         <span v-if="a.pending" class="attach-status">{{ $t('chat.uploading') }}</span>
-        <span v-else class="attach-remove" :title="$t('common.delete')" @click.stop="removeAttachment(i)">✕</span>
+        <span v-else class="attach-remove" :title="$t('common.delete')" @click.stop="removeAttachment(i)">
+          <Icon name="close" :size="12" />
+        </span>
       </div>
     </div>
 
@@ -102,7 +104,9 @@
       <div v-if="selectedPrompt" class="prompt-tags">
         <Tag size="small" type="warning" :title="selectedPrompt.path">
           <span class="prompt-tag-name">{{ promptTagOf(selectedPrompt.name) }}</span>
-          <span class="prompt-tag-remove" :title="$t('chat.prompt_remove')" @click.stop="removePrompt">✕</span>
+          <span class="prompt-tag-remove" :title="$t('chat.prompt_remove')" @click.stop="removePrompt">
+            <Icon name="close" :size="12" />
+          </span>
         </Tag>
       </div>
     </div>

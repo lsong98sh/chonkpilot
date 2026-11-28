@@ -3,10 +3,11 @@
     <div v-for="p in projects" :key="p.workDir" class="ws-project">
       <div class="ws-project-row" :title="p.workDir" @click="toggle(p.workDir)">
         <Icon :name="isExpanded(p.workDir) ? 'arrow-down' : 'arrow-right'" class="ws-caret" />
-        <Icon name="folder-opened" class="ws-icon" />
+        <!-- 项目 = 目录：展开/折叠必须对应 folder-opened / folder（原实现恒为 folder-opened） -->
+        <Icon :name="isExpanded(p.workDir) ? 'folder-opened' : 'folder'" class="ws-icon" />
         <span class="ws-label">{{ p.label }}</span>
         <span class="ws-count" v-if="runningCount(p)">{{ runningCount(p) }}</span>
-        <Icon name="close" class="ws-remove" title="移除项目" @click.stop="removeProject(p.workDir)" />
+        <Icon name="close" class="ws-remove" :title="$t('fileTree.remove_workdir')" @click.stop="removeProject(p.workDir)" />
       </div>
       <div v-show="isExpanded(p.workDir)" class="ws-sessions">
         <div

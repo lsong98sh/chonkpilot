@@ -19,7 +19,7 @@
           <Select
             :model-value="rounds"
             :options="roundOptions"
-            aria-label="group_chat.max_rounds"
+            :aria-label="$t('projectConfig.groupchat_max_rounds_label')"
             @update:model-value="onRoundsChange"
           />
         </div>

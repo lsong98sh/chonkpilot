@@ -89,5 +89,6 @@
   "type_agent": "智能体",
   "no_sessions": "暂无会话",
   "add_workdir": "添加 workdir",
+  "remove_workdir": "移除项目",
   "mode_workspaces": "工作区"
 }

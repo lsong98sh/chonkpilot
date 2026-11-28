@@ -40,11 +40,11 @@ test('既有 4 态：图标 / 配色 / 动画逐值不变', () => {
   )
   assert.deepEqual(
     { ...TASK_STATE_META.done },
-    { icon: 'circle-check-filled', color: '#67c23a', spin: false, pulse: false, label: 'taskView.state_done' }
+    { icon: 'circle-check-filled', color: 'var(--success)', spin: false, pulse: false, label: 'taskView.state_done' }
   )
   assert.deepEqual(
     { ...TASK_STATE_META.stopped },
-    { icon: 'circle-close-filled', color: '#bfbfbf', spin: false, pulse: false, label: 'taskView.state_stopped' }
+    { icon: 'circle-close-filled', color: 'var(--text-muted)', spin: false, pulse: false, label: 'taskView.state_stopped' }
   )
 })
 

@@ -57,6 +57,8 @@
   "title": "标题",
   "code": "代码",
   "preview": "预览",
+  "preview_maximize": "放大预览区（Esc 还原）",
+  "preview_restore": "还原预览区",
   "source": "来源",
   "model": "模型",
   "system": "系统",

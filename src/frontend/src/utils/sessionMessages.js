@@ -3,6 +3,7 @@ import { message } from '@ckfw/components/ui/index.js'
 import { i18n } from '../plugins/i18n'
 import { classifyError } from './errorMessage'
 import { mergeHistoryWithLocals, withoutDuplicates } from './sessionMerge'
+import { normalizeToolStatus } from './toolStatus'
 
 function computeContentSize(callArgs, result) {
   let sz = 0
@@ -30,7 +31,9 @@ function dbMsgToView(dbMsg) {
   if (dbMsg.type === 'tool_pair') {
     const simplified = dbMsg.simplified || ''
     const resultSimplified = dbMsg.result_simplified || ''
-    const status = dbMsg.status || 'done'
+    // 落库词表是 completed（kernel.ToolStatusCompleted），前端展示词是 done —— 历史消息在
+    // 进入视图前统一归一，避免「已完成的工具卡重载后显示运行中」（审查 2026-11-27）。
+    const status = normalizeToolStatus(dbMsg.status || 'done')
     const resultSuccess = dbMsg.result_success !== false
     // brief 落库即 purpose（LLM 必填的调用理由），作为标题/摘要的基底
     const purpose = dbMsg.brief || ''

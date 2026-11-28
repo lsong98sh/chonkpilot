@@ -73,7 +73,11 @@
             >
               <Icon :name="subchatsExpanded(session) ? 'arrow-down' : 'arrow-right'" :size="12" />
             </button>
-            <div v-if="editingId !== session.session_id" class="session-title">{{ session.title || $t('chat.untitled') }}</div>
+            <div
+              v-if="editingId !== session.session_id"
+              class="session-title"
+              :title="session.title || $t('chat.untitled')"
+            >{{ session.title || $t('chat.untitled') }}</div>
             <!-- 就地改名（与文件改名同范式）：Enter 提交 / Esc 取消 / 失焦提交；交互不触发会话选中 -->
             <Input
               v-else
@@ -108,7 +112,7 @@
             >
               <Icon name="mouse-pointer-click" :size="12" />
             </span>
-            <span class="session-id">#{{ session.session_id?.slice(0, 8) }}</span>
+            <span class="session-id" :title="session.session_id">#{{ session.session_id?.slice(0, 8) }}</span>
           </div>
         </div>
         <div v-if="subchatsExpanded(session)" class="session-subchats">
@@ -123,7 +127,11 @@
           >
             <!-- 单聊 / 群聊**图标区分**（群聊 §4 D41：下挂入口与单聊完全统一，唯一区别 = 图标） -->
             <Icon :name="isGroupChatKind(c.kind) ? 'group' : 'chat-dot-round'" :size="12" class="session-subchat-icon" />
-            <span class="session-subchat-name" :class="{ ready: c.lifecycle === SUBCHAT_READY }">{{ subChatName(c) }}</span>
+            <span
+              class="session-subchat-name"
+              :class="{ ready: c.lifecycle === SUBCHAT_READY }"
+              :title="subChatName(c)"
+            >{{ subChatName(c) }}</span>
             <span class="session-subchat-state">{{ $t(subChatStateKey(c.lifecycle)) }}</span>
           </div>
         </div>

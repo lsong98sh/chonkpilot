@@ -140,5 +140,47 @@
     "statusDisabled": "Disabled",
     "autoRetryExhausted": "Automatic retry stopped after {n} attempts. Click Retry to try again.",
     "retry": "Retry"
+  },
+  "bar": {
+    "open": "Open",
+    "settings": "Settings",
+    "todo": "To-do",
+    "todoOpen": "Open to-do panel",
+    "settingsLlm": "LLM",
+    "settingsMcp": "MCP",
+    "settingsToolAsync": "Tool Async",
+    "settingsToolSandbox": "Tool Sandbox",
+    "settingsPaths": "Paths",
+    "settingsParams": "Parameters",
+    "settingsProject": "Project",
+    "settingsPlugins": "Plugins",
+    "theme": "Theme",
+    "themeLight": "Light",
+    "themeDark": "Dark",
+    "language": "Language",
+    "scenario": "Scenarios",
+    "sessions": "Sessions",
+    "taskDetail": "Task Detail",
+    "taskDetailTip": "Task detail (show / hide task area)"
+  },
+  "profiles": {
+    "title": "Layout: {name}",
+    "fallback": "Layout",
+    "new": "New layout…",
+    "edit": "Edit current layout",
+    "rename": "Rename current layout…",
+    "delete": "Delete current layout",
+    "deleteConfirm": "Click again to confirm delete",
+    "restore": "Restore default layout",
+    "refreshing": "Refreshing plugins…",
+    "ok": "OK"
+  },
+  "ckStore": {
+    "tip": "CK Store (state getters registered by this window)",
+    "refresh": "Refresh",
+    "refreshing": "Refreshing…",
+    "close": "Close",
+    "empty": "No entries registered in this window",
+    "emptyValue": "empty"
   }
 }

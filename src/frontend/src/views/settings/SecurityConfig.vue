@@ -230,12 +230,7 @@ onUnmounted(() => _unsubs.forEach(fn => fn()))
 .table-wrap :deep(.b-table-wrapper) {
   overflow-x: visible;
 }
-/* 自研 Table：表头吸顶（原 .b-table-inline thead sticky 等价）+ 操作列点击区域 */
-.table-wrap :deep(.b-table-th) {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-}
+/* 自研 Table 的表头吸顶已内建在 @ckfw Table 组件（b-table-th sticky），此处不再重复声明 */
 .table-wrap :deep(.b-table-td .b-btn) {
   min-width: 52px;
   margin: 2px;

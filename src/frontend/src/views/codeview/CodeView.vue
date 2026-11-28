@@ -1,5 +1,5 @@
 <template>
-  <div ref="rootRef" class="code-view" :class="{ empty: !tabs.length }">
+  <div ref="rootRef" class="code-view" :class="{ empty: !tabs.length, 'is-maximized': previewMaximized }">
     <template v-if="tabs.length">
       <div class="tab-panels">
         <div
@@ -130,14 +130,29 @@
       </div>
       <!-- 底部页签栏（公共 TabBar：溢出折叠/右键关闭/双击固定）
            右键菜单四项统一走 MQ（preview-tab-close-*，下方 onMounted 订阅）；此处只接页签自身交互事件 -->
-      <TabBar
-        :model-value="activeKey"
-        :tabs="tabItems"
-        position="bottom"
-        :ctx-topics="previewTabCtxTopics"
-        @update:model-value="setActiveKey"
-        @close="closeTab"
-        @pin="pinTabByKey"
+      <div class="preview-tabbar-row">
+        <TabBar
+          :model-value="activeKey"
+          :tabs="tabItems"
+          position="bottom"
+          :ctx-topics="previewTabCtxTopics"
+          @update:model-value="setActiveKey"
+          @close="closeTab"
+          @pin="pinTabByKey"
+        />
+        <!-- 预览区最大化 / 还原（审查 2026-11-27）：配置页在默认 330px 预览区里表格无法阅读，
+             提供整窗临时放大，不改布局文档、不影响其它面板。Esc 还原。 -->
+        <button
+          type="button"
+          class="preview-max-btn"
+          :class="{ active: previewMaximized }"
+          :title="previewMaximized ? $t('common.preview_restore') : $t('common.preview_maximize')"
+          :aria-label="previewMaximized ? $t('common.preview_restore') : $t('common.preview_maximize')"
+          @click="togglePreviewMaximized"
+        >
+          <Icon :name="previewMaximized ? 'minimize' : 'maximize'" :size="13" />
+        </button>
+      </div>
       />
     </template>
     <div v-else class="empty-state">
@@ -227,6 +242,14 @@ const props = defineProps({
 // 功能 tab:  { key, kind:'settings'|'scenario', name, fullTitle }
 const tabs = ref([])
 const activeKey = ref(null)
+// 预览区最大化（临时整窗放大，不改布局文档）：Esc / 再点按钮还原
+const previewMaximized = ref(false)
+function togglePreviewMaximized() {
+  previewMaximized.value = !previewMaximized.value
+}
+function onPreviewMaxKeydown(e) {
+  if (e.key === 'Escape' && previewMaximized.value) previewMaximized.value = false
+}
 let keySeq = 0
 function nextKey() { return 'tab-' + (++keySeq) }
 function basename(path) {
@@ -604,6 +627,7 @@ function closeTab(key) {
     const next = tabs.value[Math.min(idx, tabs.value.length - 1)]
     setActiveKey(next ? next.key : null)
   }
+  if (!tabs.value.length) previewMaximized.value = false
   persistOpenedFiles()
 }
 
@@ -617,6 +641,7 @@ function closeTabs(keys) {
     const next = tabs.value[tabs.value.length - 1]
     setActiveKey(next ? next.key : null)
   }
+  if (!tabs.value.length) previewMaximized.value = false
   persistOpenedFiles()
 }
 
@@ -954,6 +979,7 @@ function cleanupDrag() {
 const _mqUnsubs = []
 
 onMounted(() => {
+  window.addEventListener('keydown', onPreviewMaxKeydown)
   _mqUnsubs.push(mq.on(EventNames.fileOpen, handleFileOpen))
   _mqUnsubs.push(mq.on(EventNames.fileChanged, onFileChanged))
   _mqUnsubs.push(mq.on(EventNames.previewTabOpen, handleTabOpen))
@@ -986,6 +1012,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', onPreviewMaxKeydown)
   for (const fn of _mqUnsubs) fn()
   _mqUnsubs.length = 0
   onImgMouseUp()
@@ -1015,6 +1042,51 @@ onUnmounted(() => {
 .code-view.empty {
   align-items: center;
   justify-content: center;
+}
+
+/* 预览区最大化：固定覆盖应用内容区（保留顶栏 / 状态栏可见），不改布局文档 */
+.code-view.is-maximized {
+  position: fixed;
+  top: var(--toolbar-height, 44px);
+  left: 0;
+  right: 0;
+  bottom: var(--statusbar-height, 24px);
+  height: auto; /* 覆盖 .code-view 的 height:100%，让 top/bottom 决定高度 */
+  z-index: 700;
+  background: var(--bg-primary);
+  box-shadow: 0 0 0 1px var(--border), 0 12px 40px rgba(0, 0, 0, 0.18);
+}
+
+/* 底部页签行：TabBar + 最大化按钮（按钮固定在最右，不参与页签溢出计算） */
+.preview-tabbar-row {
+  display: flex;
+  align-items: stretch;
+  flex-shrink: 0;
+  height: var(--panel-header-height, 28px);
+  background: var(--bg-secondary);
+  border-top: 1px solid var(--border);
+}
+.preview-tabbar-row :deep(.tb-bar) {
+  flex: 1;
+  min-width: 0;
+  border-top: none;
+}
+.preview-max-btn {
+  flex-shrink: 0;
+  width: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.preview-max-btn:hover,
+.preview-max-btn.active {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .tab-panels {
@@ -1199,221 +1271,6 @@ onUnmounted(() => {
 /* 代码预览左右半个字留白 */
 .code-preview-pad {
   padding: 0 0.5em;
-}
-
-/* ── 底部 tab 栏 ── */
-.preview-tabs {
-  display: flex;
-  align-items: center;
-  gap: 0;
-  padding: 2px 6px;
-  background: var(--bg-secondary);
-  border-top: 1px solid var(--border);
-  flex-shrink: 0;
-  height: 26px;
-  position: relative;
-}
-
-/* 超出容器宽度的 tab：absolute 脱离布局（不占位不滚动），visibility 隐藏，
-   保留布局框使 offsetWidth 可测（recompute 基于真实宽度收敛） */
-.preview-tab.tabs-hidden {
-  position: absolute;
-  visibility: hidden;
-  pointer-events: none;
-  z-index: -1;
-}
-
-/* tab 过多时折叠到右侧 "..."（ResizeObserver 计算可见数，不滚动） */
-.preview-tabs-inner {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.preview-tabs-more {
-  flex-shrink: 0;
-  width: 30px;
-  height: 20px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 4px;
-  cursor: pointer;
-  color: var(--text-secondary);
-}
-.preview-tabs-more:hover,
-.preview-tabs-more.open {
-  background: var(--bg-hover, rgba(0, 0, 0, 0.06));
-  color: var(--text-primary);
-}
-
-.preview-tabs-more-pop {
-  position: fixed;
-  right: 12px;
-  bottom: 34px;
-  width: 260px;
-  max-height: 320px;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-surface, #fff);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
-  z-index: 3000;
-  overflow: hidden;
-}
-.more-pop-title {
-  flex-shrink: 0;
-  padding: 7px 12px;
-  font-size: 12px;
-  color: var(--text-secondary);
-  border-bottom: 1px solid var(--border);
-}
-/* 最多显示约 10 条，超出滚动 */
-.more-pop-list {
-  overflow-y: auto;
-  max-height: 280px;
-}
-.more-tab-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  cursor: pointer;
-  font-size: 13px;
-  color: var(--text-secondary);
-}
-.more-tab-item:hover {
-  background: var(--bg-hover, rgba(0, 0, 0, 0.04));
-}
-.more-tab-item.active {
-  color: var(--accent);
-}
-.more-tab-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.more-tab-close {
-  width: 14px;
-  height: 14px;
-  line-height: 12px;
-  text-align: center;
-  border-radius: 3px;
-  color: var(--text-secondary);
-  flex-shrink: 0;
-}
-.more-tab-close:hover {
-  background: rgba(0, 0, 0, 0.08);
-  color: var(--danger, #e53e3e);
-}
-
-.preview-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 8px;
-  height: 22px;
-  max-width: 180px;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 12px;
-  color: var(--text-secondary);
-  background: transparent;
-  flex-shrink: 0;
-  border: 1px solid transparent;
-  white-space: nowrap;
-}
-
-/* 临时页签标题用斜体区分（FP：单击打开的页签为临时页签） */
-.preview-tab.is-temporary .preview-tab-name {
-  font-style: italic;
-}
-
-.preview-tab:hover {
-  background: var(--bg-hover, rgba(0, 0, 0, 0.04));
-}
-
-.preview-tab.active {
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  border-color: var(--border);
-}
-
-.preview-tab-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.preview-tab-close {
-  width: 14px;
-  height: 14px;
-  line-height: 12px;
-  text-align: center;
-  border-radius: 3px;
-  font-size: 12px;
-  color: var(--text-muted);
-  flex-shrink: 0;
-  /* 默认隐藏，仅在 hover 标签时显示，避免误点关闭 */
-  visibility: hidden;
-  opacity: 0;
-  transition: opacity 0.12s;
-}
-
-.preview-tab:hover .preview-tab-close {
-  visibility: visible;
-  opacity: 1;
-}
-
-.preview-tab-close:hover {
-  background: var(--danger);
-  color: var(--bg-primary);
-  visibility: visible;
-  opacity: 1;
-}
-
-/* tab 右键菜单 */
-.tab-context-menu {
-  position: fixed;
-  z-index: 1000;
-  min-width: 140px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15);
-  padding: 4px;
-}
-
-.tab-context-item {
-  padding: 6px 12px;
-  border-radius: 4px;
-  font-size: 13px;
-  color: var(--text-primary);
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.tab-context-item:hover {
-  background: var(--bg-hover, rgba(0, 0, 0, 0.06));
-}
-
-.tab-context-item.danger {
-  color: var(--danger);
-}
-
-.tab-context-item.danger:hover {
-  background: color-mix(in srgb, var(--danger) 10%, transparent);
-}
-
-.tab-context-sep {
-  height: 1px;
-  margin: 4px 8px;
-  background: var(--border);
 }
 
 .unsupported-state {

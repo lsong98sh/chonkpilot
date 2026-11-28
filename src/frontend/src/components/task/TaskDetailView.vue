@@ -10,7 +10,17 @@
           <Icon name="arrow-left" :size="11" />
         </span>
         <Icon :name="iconName" :size="13" :color="iconColor" />
-        <span class="td-status" :class="statusClass"></span>
+        <span
+          v-if="statusMeta.icon"
+          class="td-status"
+          :title="statusMeta.label ? $t(statusMeta.label) : null"
+        >
+          <Icon
+            :name="statusMeta.icon"
+            :size="12"
+            :color="statusMeta.color"
+          />
+        </span>
         <span class="td-title">{{ displayName }}</span>
         <span v-if="isClosed" class="td-closed-tag">{{ $t('taskView.closed_label') }}</span>
         <span class="td-meta">
@@ -25,6 +35,13 @@
         <div v-if="hasArgs" class="td-args">
           <div class="td-section-title">{{ $t('taskView.args') }}</div>
           <pre class="td-args-pre">{{ argsText }}</pre>
+          <Button
+            v-if="argsTruncated && !argsExpanded"
+            text
+            size="small"
+            class="td-show-full"
+            @click="argsExpanded = true"
+          >{{ $t('taskView.show_full') }}</Button>
         </div>
         <!-- 最终结果（tasks.done.result_summary，终态结果全文）：仅 summary 时也显示 -->
         <div v-if="resultSections.finalResult" class="td-result-block">
@@ -70,6 +87,7 @@ import Icon from '@ckfw/components/icon/Icon.vue'
 import { Button } from '@ckfw/components/ui/index.js'
 import { EventNames } from '../../events/event-names'
 import { useTaskView } from '../../composables/useTaskView'
+import { resolveTaskState, stateMetaFor } from '../../composables/useTaskStatus'
 import { taskResultSections } from '../../utils/taskResult'
 import mq from '@ckfw/utils/mq.js'
 
@@ -107,15 +125,22 @@ const hasArgs = computed(() => {
 // 最终结果（result_summary）与运行输出（output）分区；相同内容只展示一次
 const resultSections = computed(() => taskResultSections(task.value))
 
-const argsText = computed(() => {
+const ARGS_TRUNCATE = 4000
+const argsExpanded = ref(false)
+const argsFullText = computed(() => {
   if (!hasArgs.value) return ''
   try {
-    const s = JSON.stringify(task.value.args, null, 2)
-    // 截断后缀走 i18n（taskView.truncated_suffix），避免 zh 界面混英文（E-44）
-    return s.length > 4000 ? s.slice(0, 4000) + t('taskView.truncated_suffix') : s
+    return JSON.stringify(task.value.args, null, 2)
   } catch (e) {
     return String(task.value.args)
   }
+})
+const argsTruncated = computed(() => argsFullText.value.length > ARGS_TRUNCATE)
+const argsText = computed(() => {
+  if (!argsTruncated.value || argsExpanded.value) return argsFullText.value
+  // 截断后缀走 i18n（taskView.truncated_suffix），避免 zh 界面混英文（E-44）；
+  // 提供「查看全文」入口（原实现 4000 字符后无处看全文）。
+  return argsFullText.value.slice(0, ARGS_TRUNCATE) + t('taskView.truncated_suffix')
 })
 
 const iconName = computed(() => {
@@ -140,19 +165,12 @@ const displayName = computed(() =>
   node.value?.title || task.value?.purpose || task.value?.name || task.value?.tool_name || props.taskId || '')
 
 const status = computed(() => node.value?.status || task.value?.status || 'idle')
-
-const statusClass = computed(() => {
-  switch (status.value) {
-    case 'running':
-      return 'is-running'
-    case 'done':
-      return 'is-done'
-    case 'error':
-      return 'is-error'
-    default:
-      return 'is-stopped'
-  }
-})
+// 展示态：与任务树共用同一归一（detached 被塌缩成 running 时回读层权威 state），
+// 不再用「running/done/error 以外一律灰点」的残缺映射（审查 2026-11-27）。
+const statusState = computed(() =>
+  resolveTaskState({ status: status.value, state: node.value?.state || task.value?.state })
+)
+const statusMeta = computed(() => stateMetaFor(statusState.value))
 
 // 终止：服务端恒按子树级联（§〇.7）
 const stopPayload = computed(() => ({ task_id: nodeId.value }))
@@ -195,9 +213,11 @@ function fmtElapsed(sec) {
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px;
+  height: var(--panel-header-height, 28px);
+  padding: 0 8px;
   font-size: 12px;
   border-bottom: 1px solid var(--border);
+  background: var(--bg-primary);
   flex-shrink: 0;
 }
 .td-back {
@@ -224,29 +244,9 @@ function fmtElapsed(sec) {
   color: var(--text-primary);
 }
 .td-status {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
   flex-shrink: 0;
-}
-.td-status.is-running {
-  background: var(--accent);
-  animation: td-pulse 1s ease-in-out infinite;
-}
-.td-status.is-done {
-  /* 状态圆点（7px 装饰）走主题 token：原硬编码 #52c41a / #f5222d / #bfbfbf
-     在 dark/nord 下不随主题（与 .td-error 同批口径，见 20-gui §12.8） */
-  background: var(--success);
-}
-.td-status.is-error {
-  background: var(--danger);
-}
-.td-status.is-stopped {
-  background: var(--text-muted);
-}
-@keyframes td-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
 }
 .td-meta {
   display: flex;
@@ -337,6 +337,10 @@ function fmtElapsed(sec) {
   word-break: break-all;
   max-height: 240px;
   overflow-y: auto;
+}
+.td-show-full {
+  align-self: flex-start;
+  margin-top: 4px;
 }
 .td-footer {
   display: flex;

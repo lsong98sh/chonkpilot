@@ -15,17 +15,17 @@
           :class="{ active: p.id === store.activeId }"
           @click="switchTo(p.id)"
         >
-          <span class="lp-tick">{{ p.id === store.activeId ? '✓' : '' }}</span>
+          <span class="lp-tick"><LfIcon v-if="p.id === store.activeId" name="check" :size="11" /></span>
           <span class="lp-nm">{{ p.name }}</span>
         </button>
 
         <div class="lp-sep" />
         <button type="button" class="lp-item" :disabled="!store.canCreate" @click="newLayout">
-          新建布局…
+          {{ $t('layoutFree.profiles.new') }}
         </button>
-        <button type="button" class="lp-item" @click="editCurrent">编辑当前布局</button>
+        <button type="button" class="lp-item" @click="editCurrent">{{ $t('layoutFree.profiles.edit') }}</button>
         <button type="button" class="lp-item" :disabled="!store.active" @click="startRename">
-          重命名当前布局…
+          {{ $t('layoutFree.profiles.rename') }}
         </button>
         <button
           type="button"
@@ -33,10 +33,10 @@
           :disabled="!store.active"
           @click="removeCurrent"
         >
-          {{ confirmDelete ? '再次点击确认删除' : '删除当前布局' }}
+          {{ confirmDelete ? $t('layoutFree.profiles.deleteConfirm') : $t('layoutFree.profiles.delete') }}
         </button>
         <button v-if="store.activeIsSeed" type="button" class="lp-item" @click="restore">
-          恢复初始布局
+          {{ $t('layoutFree.profiles.restore') }}
         </button>
       </div>
 
@@ -44,7 +44,7 @@
       <div v-if="refreshing" class="lp-mask" @mousedown.stop>
         <div class="lp-mask-card">
           <LfIcon name="loading" :size="14" class="lp-spin" />
-          <span>正在刷新插件…</span>
+          <span>{{ $t('layoutFree.profiles.refreshing') }}</span>
         </div>
       </div>
 
@@ -56,7 +56,7 @@
           @keydown.enter.prevent="commitRename"
           @keydown.esc="cancelRename"
         />
-        <button type="button" class="lp-ok" @click="commitRename">确定</button>
+        <button type="button" class="lp-ok" @click="commitRename">{{ $t('layoutFree.profiles.ok') }}</button>
       </div>
     </Teleport>
   </div>
@@ -64,6 +64,7 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import {
   useProfileStore,
   switchLayoutProfile,
@@ -76,6 +77,7 @@ import {
 import { refreshPluginsHard } from '../../../packages/plugin-ui/src/index.js'
 import { message } from '@ckfw/components/ui/index.js'
 
+const { t } = useI18n()
 const store = useProfileStore()
 const root = ref(null)
 const btnRef = ref(null)
@@ -87,8 +89,8 @@ const confirmDelete = ref(false)
 /** 打开编辑框 / 新建对话框前的插件重扫（PLUGIN-LOAD-1 D2）；期间遮罩禁操作（D5）。 */
 const refreshing = ref(false)
 
-const activeName = computed(() => store.active?.name || '布局')
-const btnTitle = computed(() => `布局：${activeName.value}`)
+const activeName = computed(() => store.active?.name || t('layoutFree.profiles.fallback'))
+const btnTitle = computed(() => t('layoutFree.profiles.title', { name: activeName.value }))
 
 /** 弹层定位：贴着按钮右下（fixed，Teleport 到 body 后仍跟随窗口） */
 const POP_MIN_WIDTH = 200
