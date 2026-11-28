@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>待办</title>
+  <link rel="stylesheet" href="/shared/ck-theme.css" />
+  <link rel="stylesheet" href="/themes.css" />
+  <script src="/shared/ck-theme.js"></script>
+  <style>
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      font: 13px/1.5 var(--ck-font-sans);
+      color: var(--ck-text);
+      background: var(--ck-bg);
+      overflow: hidden;
+    }
+    .todo-page {
+      height: 100%;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 8px 10px;
+      box-sizing: border-box;
+      overflow: hidden;
+    }
+    .todo-head { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+    .todo-title-row { display: flex; align-items: center; gap: 6px; color: var(--ck-text-muted); }
+    .todo-title { font-size: 13px; font-weight: 600; color: var(--ck-text); }
+    .todo-count {
+      font-size: 12px; color: var(--ck-text-muted);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .todo-add-row { display: flex; align-items: center; gap: 6px; }
+    .todo-add-input { flex: 1; min-width: 0; }
+    input, button { font: inherit; color: inherit; }
+    input[type="text"], input[type="search"] {
+      padding: 5px 8px;
+      border: 1px solid var(--ck-border);
+      border-radius: var(--ck-radius);
+      background: transparent;
+      outline: none;
+    }
+    input[type="text"]:focus, input[type="search"]:focus { border-color: var(--ck-accent); }
+    button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+      padding: 5px 10px;
+      border: 1px solid var(--ck-border);
+      border-radius: var(--ck-radius);
+      background: var(--ck-surface);
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--ck-accent); color: var(--ck-accent); }
+    button.primary {
+      background: var(--ck-accent);
+      border-color: var(--ck-accent);
+      color: var(--ck-accent-fg);
+    }
+    button.primary:hover:not(:disabled) { color: var(--ck-accent-fg); opacity: 0.9; }
+    button:disabled { opacity: 0.45; cursor: default; }
+    button.icon-btn {
+      padding: 3px 5px; border-color: transparent; background: transparent;
+      color: var(--ck-text-muted);
+    }
+    button.icon-btn:hover { color: var(--ck-text); background: var(--ck-hover); }
+
+    .todo-filter-row {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+      flex-shrink: 0; padding-bottom: 6px;
+      border-bottom: 1px solid var(--ck-border);
+    }
+    .todo-filter {
+      padding: 3px 9px; border-radius: 999px;
+      font-size: 12px; color: var(--ck-text-muted);
+      background: var(--ck-surface); border: 1px solid var(--ck-border);
+    }
+    .todo-filter:hover { color: var(--ck-accent); }
+    .todo-filter.active {
+      color: var(--ck-accent); border-color: var(--ck-accent);
+      background: var(--ck-accent-bg);
+    }
+    .todo-search { flex: 1 1 120px; min-width: 100px; max-width: 220px; margin-left: auto; }
+
+    .todo-error {
+      flex-shrink: 0; padding: 4px 8px;
+      border-radius: var(--ck-radius);
+      font-size: 12px; color: var(--ck-danger);
+      background: var(--ck-surface); border: 1px solid var(--ck-border);
+      overflow-wrap: anywhere;
+    }
+
+    .todo-list {
+      list-style: none; margin: 0; padding: 0;
+      flex: 1; min-height: 0; overflow: auto;
+    }
+    .todo-item {
+      display: flex; align-items: center; gap: 6px;
+      padding: 5px 4px;
+      border-bottom: 1px solid var(--ck-border);
+      border-radius: var(--ck-radius);
+    }
+    .todo-item:hover { background: var(--ck-hover); }
+    .todo-check {
+      flex-shrink: 0; width: 14px; height: 14px; margin: 0;
+      accent-color: var(--ck-accent); cursor: pointer;
+    }
+    .todo-text {
+      flex: 1; min-width: 0;
+      font-size: 13px; line-height: 1.4;
+      color: var(--ck-text);
+      overflow-wrap: anywhere;
+      cursor: default;
+    }
+    .todo-item.is-done .todo-text { color: var(--ck-text-muted); text-decoration: line-through; }
+    .todo-edit-input { flex: 1; min-width: 0; }
+
+    .todo-empty {
+      flex: 1; display: flex; align-items: center; justify-content: center;
+      padding: 12px; font-size: 12px; color: var(--ck-text-muted); text-align: center;
+    }
+
+    .todo-foot {
+      flex-shrink: 0; display: flex; justify-content: flex-end;
+      padding-top: 4px; border-top: 1px solid var(--ck-border);
+    }
+    .flex-end { margin-left: auto; }
+  </style>
+</head>
+<body>
+  <div class="todo-page">
+    <div class="todo-head">
+      <div class="todo-title-row">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3">
+          <path d="M5.5 4.5h8M5.5 8h8M5.5 11.5h8" stroke-linecap="round" />
+          <path d="M2 4.5l1 1 1.5-1.7M2 9.5l1 1 1.5-1.7" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span class="todo-title" id="title">待办</span>
+        <span class="todo-count" id="count"></span>
+      </div>
+
+      <div class="todo-add-row">
+        <input id="draft" class="todo-add-input" type="text" maxlength="2000" />
+        <button id="add" class="primary" disabled>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+            <circle cx="8" cy="8" r="6.2" /><path d="M8 5.2v5.6M5.2 8h5.6" stroke-linecap="round" />
+          </svg>
+          <span id="add-label">添加</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="todo-filter-row">
+      <button class="todo-filter active" data-filter="all"><span class="label">全部</span> <span class="num">0</span></button>
+      <button class="todo-filter" data-filter="active"><span class="label">未完成</span> <span class="num">0</span></button>
+      <button class="todo-filter" data-filter="done"><span class="label">已完成</span> <span class="num">0</span></button>
+      <input id="query" class="todo-search" type="search" />
+    </div>
+
+    <div id="error" class="todo-error" hidden></div>
+    <div id="loading" class="todo-empty">加载中…</div>
+    <ul id="list" class="todo-list" hidden></ul>
+    <div id="empty" class="todo-empty" hidden></div>
+
+    <div id="foot" class="todo-foot" hidden>
+      <button id="clear">清除已完成</button>
+    </div>
+  </div>
+
+  <script>
+    // ── i18n（与主仓 todo.json 同文案；语言取自宿主 localStorage，同源可读） ──
+    const DICT = {
+      zh: {
+        title: '待办',
+        add_placeholder: '添加待办（Enter 添加，Esc 清空）',
+        add: '添加',
+        filter_all: '全部',
+        filter_active: '未完成',
+        filter_done: '已完成',
+        search_placeholder: '搜索待办',
+        count: '共 {total} 条 · 未完成 {active} · 已完成 {done}',
+        toggle: '标记完成 / 未完成',
+        edit: '编辑',
+        save: '保存',
+        cancel: '取消',
+        delete: '删除',
+        clear_done: '清除已完成',
+        empty: '暂无待办',
+        empty_search: '没有匹配的待办',
+        loading: '加载中…',
+        error_load: '待办加载失败',
+        error_save: '待办保存失败',
+        error_empty: '待办内容不能为空',
+        error_too_long: '待办内容不能超过 {max} 个字符',
+        error_too_large: '待办条目总量超过存储上限，请删除部分条目',
+        error_not_found: '该待办已不存在（可能被其他窗口删除）',
+        error_no_instance: '缺少项目实例（请从项目窗口打开待办页）',
+      },
+      en: {
+        title: 'Todo',
+        add_placeholder: 'Add a todo (Enter to add, Esc to clear)',
+        add: 'Add',
+        filter_all: 'All',
+        filter_active: 'Active',
+        filter_done: 'Done',
+        search_placeholder: 'Search todos',
+        count: '{total} total · {active} active · {done} done',
+        toggle: 'Toggle done',
+        edit: 'Edit',
+        save: 'Save',
+        cancel: 'Cancel',
+        delete: 'Delete',
+        clear_done: 'Clear completed',
+        empty: 'No todos yet',
+        empty_search: 'No matching todos',
+        loading: 'Loading…',
+        error_load: 'Failed to load todos',
+        error_save: 'Failed to save todos',
+        error_empty: 'Todo text cannot be empty',
+        error_too_long: 'Todo text cannot exceed {max} characters',
+        error_too_large: 'Todo list exceeds the storage limit — delete some items',
+        error_not_found: 'This todo no longer exists (removed by another window)',
+        error_no_instance: 'Missing project instance — open Todo from a project window',
+      },
+    };
+    let locale = 'zh';
+    try {
+      const saved = String(localStorage.getItem('chonkpilot-locale') || '');
+      if (saved.toLowerCase().startsWith('en')) locale = 'en';
+    } catch (_) { /* 忽略：默认中文 */ }
+    document.documentElement.lang = locale === 'en' ? 'en' : 'zh-CN';
+
+    function t(key, params) {
+      const s = (DICT[locale] && DICT[locale][key]) || DICT.zh[key] || key;
+      return String(s).replace(/\{(\w+)\}/g, (_, k) => (params && params[k] != null ? params[k] : ''));
+    }
+
+    // ── 常量 / 状态 ──
+    const MAX_TEXT = 2000;
+    const STORE_KEY = 'plugins.todo.prjusr.items';
+    const instanceId = new URLSearchParams(location.search).get('instance_id') || '';
+
+    let items = [];
+    let filter = 'all';
+    let query = '';
+    let loading = true;
+    let error = '';
+    let editingId = '';
+    let editDraft = '';
+    let busy = 0;
+
+    const $ = (id) => document.getElementById(id);
+    const titleEl = $('title');
+    const countEl = $('count');
+    const draftEl = $('draft');
+    const addBtn = $('add');
+    const addLabel = $('add-label');
+    const queryEl = $('query');
+    const errorEl = $('error');
+    const loadingEl = $('loading');
+    const listEl = $('list');
+    const emptyEl = $('empty');
+    const footEl = $('foot');
+    const clearBtn = $('clear');
+    const filterBtns = Array.prototype.slice.call(document.querySelectorAll('.todo-filter'));
+
+    function esc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    // ── 静态文案 ──
+    titleEl.textContent = t('title');
+    addLabel.textContent = t('add');
+    draftEl.placeholder = t('add_placeholder');
+    queryEl.placeholder = t('search_placeholder');
+    clearBtn.textContent = t('clear_done');
+    filterBtns.forEach((btn) => {
+      const key = btn.dataset.filter;
+      btn.querySelector('.label').textContent = t('filter_' + key);
+    });
+
+    // ── 数据动作（全部走插件后端，与 LLM 工具同一个 Service） ──
+    async function api(action, payload) {
+      const body = Object.assign({ instance_id: instanceId }, payload || {});
+      const res = await fetch('/plugins/todo/api/' + encodeURIComponent(action), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CK-Plugin-Id': 'todo' },
+        body: JSON.stringify(body),
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* 非 JSON */ }
+      if (!res.ok) {
+        const errors = (data && Array.isArray(data.errors) && data.errors) || ['HTTP ' + res.status];
+        throw new Error(errors.join('; '));
+      }
+      return data;
+    }
+
+    function errText(e) {
+      const msg = String((e && e.message) || e || '');
+      if (msg.indexOf('too_large') >= 0) return t('error_too_large');
+      if (msg.indexOf('too_long') >= 0) return t('error_too_long', { max: MAX_TEXT });
+      if (msg.indexOf('empty') >= 0) return t('error_empty');
+      if (msg.indexOf('not_found') >= 0) return t('error_not_found');
+      if (msg.indexOf('missing_instance') >= 0) return t('error_no_instance');
+      return msg || t('error_save');
+    }
+
+    async function mutate(action, payload) {
+      busy += 1;
+      try {
+        const res = await api(action, payload);
+        if (res && Array.isArray(res.items)) items = res.items;
+        error = '';
+        return true;
+      } catch (e) {
+        error = errText(e);
+        return false;
+      } finally {
+        busy -= 1;
+        render();
+      }
+    }
+
+    async function load(showLoading) {
+      if (!instanceId) {
+        loading = false;
+        error = t('error_no_instance');
+        render();
+        return;
+      }
+      if (showLoading) { loading = true; render(); }
+      try {
+        const res = await api('list', {});
+        if (res && Array.isArray(res.items)) items = res.items;
+        error = '';
+      } catch (e) {
+        error = t('error_load') + ': ' + errText(e);
+      } finally {
+        loading = false;
+        render();
+      }
+    }
+
+    // ── 列表渲染 ──
+    function counts() {
+      let done = 0;
+      for (const it of items) if (it.done) done += 1;
+      return { total: items.length, active: items.length - done, done };
+    }
+
+    function sortItems(list) {
+      return list.slice().sort((a, b) => {
+        if (a.done !== b.done) return a.done ? 1 : -1;
+        if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+        return 0;
+      });
+    }
+
+    function visibleItems() {
+      const q = String(query || '').trim().toLowerCase();
+      return sortItems(items).filter((it) => {
+        if (filter === 'active' && it.done) return false;
+        if (filter === 'done' && !it.done) return false;
+        if (q && String(it.text || '').toLowerCase().indexOf(q) < 0) return false;
+        return true;
+      });
+    }
+
+    const SVG = {
+      edit: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M10.6 2.6l2.8 2.8M2.5 13.5l.4-3.1 7.4-7.4 2.7 2.7-7.4 7.4-3.1.4z" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+      trash: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.5 8.5h7l.5-8.5M6.5 7v4M9.5 7v4" stroke-linecap="round"/></svg>',
+      check: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 8.5l3 3 7-7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+      close: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"/></svg>',
+    };
+
+    function itemHtml(it) {
+      const doneCls = it.done ? ' is-done' : '';
+      const checkbox = '<input class="todo-check" type="checkbox"' + (it.done ? ' checked' : '') +
+        ' title="' + esc(t('toggle')) + '" data-act="toggle">';
+      if (editingId === it.id) {
+        return '<li class="todo-item' + doneCls + '" data-id="' + esc(it.id) + '">' + checkbox +
+          '<input class="todo-edit-input" type="text" maxlength="' + MAX_TEXT + '" value="' + esc(editDraft) + '" data-edit>' +
+          '<button class="icon-btn" title="' + esc(t('save')) + '" data-act="save">' + SVG.check + '</button>' +
+          '<button class="icon-btn" title="' + esc(t('cancel')) + '" data-act="cancel">' + SVG.close + '</button>' +
+          '</li>';
+      }
+      return '<li class="todo-item' + doneCls + '" data-id="' + esc(it.id) + '">' + checkbox +
+        '<span class="todo-text" title="' + esc(it.text) + '" data-act="edit">' + esc(it.text) + '</span>' +
+        '<button class="icon-btn" title="' + esc(t('edit')) + '" data-act="edit">' + SVG.edit + '</button>' +
+        '<button class="icon-btn" title="' + esc(t('delete')) + '" data-act="delete">' + SVG.trash + '</button>' +
+        '</li>';
+    }
+
+    function render() {
+      const c = counts();
+      countEl.textContent = t('count', c);
+      filterBtns.forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.filter === filter);
+        btn.querySelector('.num').textContent = String(
+          btn.dataset.filter === 'all' ? c.total : btn.dataset.filter === 'active' ? c.active : c.done,
+        );
+      });
+      addBtn.disabled = busy > 0 || !draftEl.value.trim();
+
+      errorEl.hidden = !error;
+      errorEl.textContent = error;
+      loadingEl.hidden = !loading;
+      loadingEl.textContent = t('loading');
+
+      const visible = loading ? [] : visibleItems();
+      listEl.hidden = loading || visible.length === 0;
+      emptyEl.hidden = loading || visible.length > 0;
+      if (emptyEl.hidden === false) emptyEl.textContent = items.length ? t('empty_search') : t('empty');
+      if (!listEl.hidden) listEl.innerHTML = visible.map(itemHtml).join('');
+
+      footEl.hidden = c.done === 0;
+      clearBtn.textContent = t('clear_done') + ' (' + c.done + ')';
+
+      if (editingId) {
+        const el = listEl.querySelector('.todo-edit-input');
+        if (el) { el.focus(); el.select(); }
+      }
+    }
+
+    // ── 交互 ──
+    async function add() {
+      const text = draftEl.value;
+      if (!text.trim()) return;
+      if (await mutate('add', { text: text })) {
+        draftEl.value = '';
+        render();
+        draftEl.focus();
+      }
+    }
+    addBtn.addEventListener('click', add);
+    draftEl.addEventListener('input', () => { addBtn.disabled = busy > 0 || !draftEl.value.trim(); });
+    draftEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); add(); }
+      if (e.key === 'Escape') { draftEl.value = ''; render(); }
+    });
+
+    queryEl.addEventListener('input', () => { query = queryEl.value; render(); });
+    filterBtns.forEach((btn) => btn.addEventListener('click', () => {
+      filter = btn.dataset.filter;
+      render();
+    }));
+    clearBtn.addEventListener('click', async () => {
+      await mutate('clear-done', {});
+      if (editingId && !items.some((x) => x.id === editingId)) { editingId = ''; editDraft = ''; render(); }
+    });
+
+    function startEdit(id) {
+      const it = items.find((x) => x.id === id);
+      if (!it) return;
+      editingId = id;
+      editDraft = it.text;
+      render();
+    }
+
+    function cancelEdit() {
+      editingId = '';
+      editDraft = '';
+      render();
+    }
+
+    async function commitEdit(id) {
+      const it = items.find((x) => x.id === id);
+      if (!it) { cancelEdit(); return; }
+      const el = listEl.querySelector('.todo-edit-input');
+      const value = el ? el.value : editDraft;
+      if (!value.trim()) { error = t('error_empty'); render(); return; }
+      if (value.trim() === it.text) { cancelEdit(); return; }
+      editingId = '';
+      editDraft = '';
+      await mutate('update', { id: id, text: value });
+    }
+
+    listEl.addEventListener('change', (e) => {
+      const check = e.target.closest('.todo-check');
+      if (!check) return;
+      const li = check.closest('.todo-item');
+      const it = items.find((x) => x.id === li.dataset.id);
+      if (!it) return;
+      mutate('update', { id: it.id, done: !it.done });
+    });
+
+    listEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act]');
+      if (!btn || btn.dataset.act === 'toggle') return;
+      const li = btn.closest('.todo-item');
+      if (!li) return;
+      const id = li.dataset.id;
+      switch (btn.dataset.act) {
+        case 'edit': startEdit(id); break;
+        case 'save': commitEdit(id); break;
+        case 'cancel': cancelEdit(); break;
+        case 'delete':
+          if (editingId === id) { editingId = ''; editDraft = ''; }
+          mutate('delete', { id: id });
+          break;
+        default: break;
+      }
+    });
+
+    listEl.addEventListener('dblclick', (e) => {
+      const text = e.target.closest('.todo-text');
+      if (!text) return;
+      const li = text.closest('.todo-item');
+      if (li) startEdit(li.dataset.id);
+    });
+
+    listEl.addEventListener('input', (e) => {
+      if (e.target.classList.contains('todo-edit-input')) editDraft = e.target.value;
+    });
+
+    listEl.addEventListener('keydown', (e) => {
+      if (!e.target.classList.contains('todo-edit-input')) return;
+      const li = e.target.closest('.todo-item');
+      if (!li) return;
+      if (e.key === 'Enter') { e.preventDefault(); commitEdit(li.dataset.id); }
+      if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
+    });
+
+    // ── 多窗口同步：订阅宿主的既有 data-prj-config-refresh（按键过滤） ──
+    function matchesRefresh(payload) {
+      const p = payload || {};
+      const ids = Array.isArray(p.ids) && p.ids.length ? p.ids : (p.id ? [p.id] : []);
+      if (!ids.length) return true; // 无键名的旧广播：保守刷新
+      return ids.indexOf(STORE_KEY) >= 0;
+    }
+    let refreshTimer = null;
+    try {
+      const mq = window.top.ckMq.new(window);
+      mq.on('data-prj-config-refresh', (payload) => {
+        if (!matchesRefresh(payload)) return;
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(() => { if (!busy) load(false); }, 120);
+      });
+    } catch (_) { /* 独立打开页面时无宿主 mq：退化为手动刷新（操作后本地已更新） */ }
+
+    // ── 启动 ──
+    render();
+    load(true);
+  </script>
+</body>
+</html>

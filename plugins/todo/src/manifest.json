@@ -1,0 +1,51 @@
+{
+  "schema": "chonkpilot.plugin/v1",
+  "id": "todo",
+  "name": "待办",
+  "version": "1.0.0",
+  "description": "项目-用户级待办：4 个 todo_* 工具 + 预览区待办页（增删改查 / 筛选 / 搜索 / 清除已完成 / 多窗口同步）；数据沿用 plugins.todo.prjusr.items",
+  "icon": "list-checks",
+  "publisher": "chonkpilot",
+  "product": true,
+  "runtime": {
+    "exe": "chonkpilot-plugin-todo.exe",
+    "args": [],
+    "autostart": true,
+    "restart": { "backoff_ms": 1000, "max_backoff_ms": 30000, "max_fails": 3 },
+    "health": { "interval_ms": 15000, "timeout_ms": 3000, "fail_threshold": 3 },
+    "stop": { "grace_ms": 5000 }
+  },
+  "mcp": {
+    "mode": "http",
+    "namespace": "-",
+    "hot_tools": ["todo_list", "todo_add", "todo_update", "todo_delete"],
+    "timeout_sec": 60,
+    "category": "todo",
+    "origin": "builtin"
+  },
+  "config": { "scope": "plugin" },
+  "ui": {
+    "selfServe": true,
+    "views": [
+      {
+        "id": "main",
+        "title": "待办",
+        "icon": "list-checks",
+        "entry": "webui/todo.html",
+        "containers": ["preview", "tab", "drawer", "dialog"],
+        "default_size": { "width": 420, "height": 560 }
+      }
+    ],
+    "menus": [],
+    "statusbar": [],
+    "rpc": ["list", "add", "update", "delete", "clear-done", "status", "ping"]
+  },
+  "permissions": {
+    "data": [],
+    "hooks": [],
+    "llm": {},
+    "session": [],
+    "ui": { "containers": ["preview", "tab", "drawer", "dialog"] },
+    "network": []
+  }
+}
