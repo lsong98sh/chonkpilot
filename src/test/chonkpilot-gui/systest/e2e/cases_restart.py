@@ -93,7 +93,7 @@ def r_ft_01_expanded_restore(env):
 
     def expanded(rel):
         return env.js("(()=>{const r=document.querySelector(%s);"
-                      "return !!(r&&r.querySelector('.arrow svg.expanded'));})()"
+                      "return !!(r&&r.dataset.expanded==='true');})()"
                       % json.dumps('.tree-row[data-path="%s"]' % env.posix(env.path(rel)))) is True
 
     env.wait(lambda: True if expanded("docs") else None, "重启后 docs 仍展开", timeout=40)

@@ -55,7 +55,7 @@ def wait_tree(rel, present=True, max_wait=15):
 
 def dir_expanded(rel_path):
     """目录是否已展开。"""
-    return c.exists(tree_sel(rel_path) + " .arrow svg.expanded").get("count", 0) > 0
+    return c.exists(tree_sel(rel_path) + "[data-expanded=true]").get("count", 0) > 0
 
 
 def _js(js, timeout=10000):
@@ -74,11 +74,11 @@ def _js(js, timeout=10000):
 def expanded_dirs():
     """当前 DOM 中所有「已展开目录」的 work-dir 相对路径集合（正斜杠）。
 
-    判据 = `.tree-row` 内的 `.arrow svg.expanded`（与 dir_expanded 同一事实源），
+    判据 = `.tree-row[data-expanded=true]`（与 dir_expanded 同一事实源），
     用集合做**精确比对**（既不漏，也不多）。
     """
-    js = ("([...document.querySelectorAll('.tree-row .arrow svg.expanded')]"
-          ".map(s=>{const r=s.closest('.tree-row');return r?r.getAttribute('data-path'):null})"
+    js = ("([...document.querySelectorAll('.tree-row[data-expanded=true]')]"
+          ".map(r=>r.getAttribute('data-path'))"
           ".filter(Boolean))")
     out = set()
     for raw in (_js(js) or []):

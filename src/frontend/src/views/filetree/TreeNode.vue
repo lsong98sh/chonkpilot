@@ -11,6 +11,7 @@
       }"
       :style="{ paddingLeft: 8 + depth * 18 + 'px' }"
       :data-path="node.path"
+      :data-expanded="node.is_dir ? (node.expanded ? 'true' : 'false') : undefined"
       :title="node._tooltip || undefined"
       draggable="true"
       @click="$emit('row-click', node, $event)"

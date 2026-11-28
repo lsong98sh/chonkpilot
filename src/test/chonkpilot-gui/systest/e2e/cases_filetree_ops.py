@@ -49,9 +49,9 @@ def _wait_row(env, rel, present=True, timeout=20, desc=""):
 
 
 def _expanded(env, rel):
-    """目录是否展开（判据 = `.arrow svg.expanded`，空目录同样适用）。"""
+    """目录是否展开（判据 = `.tree-row[data-expanded=true]`，空目录同样适用）。"""
     return env.js("(()=>{const r=document.querySelector(%s);"
-                  "return !!(r&&r.querySelector('.arrow svg.expanded'));})()"
+                  "return !!(r&&r.dataset.expanded==='true');})()"
                   % json.dumps(_sel(env, rel))) is True
 
 

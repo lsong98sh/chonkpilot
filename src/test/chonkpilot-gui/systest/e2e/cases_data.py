@@ -16,14 +16,14 @@ LAYOUT_SIZES = [0.7, 0.3]
 
 
 def _expand_tree(env, rel):
-    """展开文件树目录（幂等，判据 = `.arrow svg.expanded`）。
+    """展开文件树目录（幂等，判据 = `.tree-row[data-expanded=true]`）。
 
     前序测试点可能把资源面板留在「记忆/扩展」模式 → 先切回项目树并等行挂载，避免 no-arrow。
     """
     env.js("window.mq.emit('filetree-mode-select', {mode:'project'}); 'ok'")
     sel = '.tree-row[data-path="%s"]' % env.posix(env.path(rel))
     js = ("(()=>{const r=document.querySelector(%s);"
-          "return !!(r&&r.querySelector('.arrow svg.expanded'));})()" % json.dumps(sel))
+          "return !!(r&&r.dataset.expanded==='true');})()" % json.dumps(sel))
     env.wait(lambda: True if env.js("!!document.querySelector(%s)" % json.dumps(sel)) is True
              else None, "项目树节点 %s 就绪" % rel, timeout=20)
     if env.js(js) is True:
