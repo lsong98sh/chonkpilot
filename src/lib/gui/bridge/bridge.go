@@ -58,6 +58,9 @@ type Bridge struct {
 	callerOnce sync.Once
 	// hwnd 是宿主窗口句柄（main 注入，截图 callCaptureScreen 等本地能力使用）。
 	hwnd uintptr
+	// selectDirMu / selectDirBusy 保证同一窗口同时最多一个原生目录框（owner-modal）。
+	selectDirMu   sync.Mutex
+	selectDirBusy bool
 	// logDir 是 GUI 文件日志目录（main 挂上文件 sink 后注入；随 init-data 只读下发，供前端/用户定位。
 	// 空 = 未挂文件 sink，init-data 字段缺省不出现，等价旧行为）。
 	logDir string
@@ -627,6 +630,10 @@ var frontMethodSubjects = map[string]string{
 	msgkeys.TopicSubchatContinue: msgkeys.TopicSubchatContinue,
 	// 在跑轮次的会话清单（2026-11-03，61 §4.2）：只读内存快照；同为无点分单段主题 → 必须列此白名单。
 	msgkeys.TopicSessionRunningList: msgkeys.TopicSessionRunningList,
+	// 工作区动作（会话置顶/归档、项目置顶/重命名/排序/显示归档，17 §2/§5）：`workspace-action`
+	// 同样是无点分单段主题 → 与 subchat 同理**必须**列此白名单。漏登记时桥静默丢弃 →
+	// 菜单点了无反应（2026-11-29 回归：会话置顶/归档/项目拖拽排序全部失效）。
+	msgkeys.TopicWorkspaceAction: msgkeys.TopicWorkspaceAction,
 }
 
 // capabilityListKeys 客户端能力面 topic → 结果数组键（T-31 桥侧作用域过滤用）。

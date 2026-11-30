@@ -1,7 +1,16 @@
 <template>
-  <div ref="barRef" class="tabbed" :class="[`tabs-${position}`, { vertical: isVertical }]">
-    <!-- 标签栏：外层 overflow:hidden 裁剪，内层 max-content 保持自然宽 -->
-    <div class="tabbar">
+  <div
+    ref="barRef"
+    class="tabbed"
+    :class="[
+      `tabs-${position}`,
+      { vertical: isVertical, 'labels-hidden': labelsHidden },
+      `label-mode-${labelMode}`,
+    ]"
+  >
+    <!-- 标签栏：外层 overflow:hidden 裁剪，内层 max-content 保持自然宽。
+         单页签叶子（如右侧聊天 = 单容器）默认不画标签栏（hide-single-tab，2026-11-29）。 -->
+    <div v-if="showTabbar" class="tabbar">
       <div ref="innerRef" class="tab-scroll">
         <button
           v-for="tab in displayTabs"
@@ -9,10 +18,12 @@
           class="tab"
           :class="{ active: tab.key === activeKey, pinned: tab.pinned }"
           :data-tab-key="tab.key"
+          :data-view-key="tab.viewKey || undefined"
+          :data-layout-id="tab.layoutId || undefined"
           :data-pinned="tab.pinned === true ? 'true' : 'false'"
           :title="tab.title"
           @click="emit('activate', tab)"
-          @dblclick="emit('togglePin', tab)"
+          @dblclick="allowMenu && emit('togglePin', tab)"
           @contextmenu="openCtx(tab, $event)"
         >
           <LfIcon v-if="tab.pinned" class="tab-pin" name="pin" :size="11" />
@@ -20,7 +31,7 @@
           <span class="tab-txt">{{ tab.label }}</span>
           <span v-if="tab.instanceKey" class="tab-key">{{ tab.instanceKey }}</span>
           <button
-            v-if="tab.closable"
+            v-if="tab.closable && allowClose"
             class="tab-close"
             :title="tr('container.tabsClose')"
             @click.stop="emit('close', tab)"
@@ -44,7 +55,7 @@
         <span v-if="hiddenCount" class="tab-more-count">{{ hiddenCount }}</span>
       </div>
 
-      <div v-if="showCloseActive" class="tab-actions">
+      <div v-if="showCloseActive && allowClose" class="tab-actions">
         <button
           class="lf-btn ghost tiny"
           :title="tr('container.tabsCloseActive')"
@@ -85,7 +96,7 @@
             <span class="tab-more-name">{{ tab.label }}</span>
             <span v-if="tab.instanceKey" class="tab-key">{{ tab.instanceKey }}</span>
             <button
-              v-if="tab.closable"
+              v-if="tab.closable && allowClose"
               class="tab-more-close"
               :title="tr('container.tabsClose')"
               @click.stop="emit('close', tab)"
@@ -103,7 +114,7 @@
          同坐标叠在一起 —— 最上面那份可能是 menuIndex = -1 的空菜单，菜单项全灰、点了没反应。 -->
     <Teleport to="body">
       <div
-        v-if="menu.visible && menu.ownerId === ctxOwnerId"
+        v-if="menu.visible && menu.ownerId === ctxOwnerId && allowMenu"
         class="tab-ctx-mask"
         @mousedown="edit.closeTabMenu()"
       >
@@ -168,7 +179,7 @@ import { tr } from '../../deps.js'
  *     （只改内部显示顺序 + 派发选中事件，不改外部传入的 tabs 顺序）。
  */
 const props = defineProps({
-  /** [{ key, label, icon, instanceKey, title, closable, pinned }] */
+  /** [{ key, label, icon, instanceKey, title, closable, pinned, viewKey?, layoutId? }] */
   tabs: { type: Array, default: () => [] },
   /** 当前激活 key（'' = 无） */
   activeKey: { type: String, default: '' },
@@ -182,6 +193,20 @@ const props = defineProps({
   ctxScope: { type: String, default: 'free' },
   /** 作用域所有者 id（自由容器 = 区域 id / 固定容器 = 节点 id） */
   ctxOwnerId: { type: String, default: '' },
+  /** 容器级关闭开关（false = 固定导航页签：不渲染关闭按钮/关闭右键项） */
+  allowClose: { type: Boolean, default: true },
+  /** 容器级页签右键菜单开关（false = 固定导航页签：不弹固定/关闭菜单） */
+  allowMenu: { type: Boolean, default: true },
+  /**
+   * 自适应标签文字：先尝试「图标 + 文字」；整排放不下全部文字时**整栏只显示图标**
+   * （title 仍保留全名）；图标排布仍溢出时再显示 "..." 溢出按钮。
+   * 仅横向（top/bottom）生效；竖向沿用原省略号逻辑。
+   */
+  adaptiveLabels: { type: Boolean, default: false },
+  /** 标签显示模式（v10）：both = 图标+文字；icon = 仅图标；text = 仅文字 */
+  labelMode: { type: String, default: 'both' },
+  /** 单页签时隐藏标签栏（单容器视图，如右侧聊天）：默认开。 */
+  hideSingleTab: { type: Boolean, default: true },
 })
 
 /**
@@ -192,6 +217,11 @@ const emit = defineEmits(['activate', 'close', 'closeActive', 'moveFront', 'togg
 
 const edit = useEditStore()
 const isVertical = computed(() => props.position === 'left' || props.position === 'right')
+/** 标签显示模式（非法值 → both；仅 both 参与自适应） */
+const labelMode = computed(() =>
+  ['both', 'icon', 'text'].includes(props.labelMode) ? props.labelMode : 'both',
+)
+const showTabbar = computed(() => props.tabs.length > 1 || !props.hideSingleTab)
 
 const barRef = ref(null)
 const innerRef = ref(null)
@@ -203,6 +233,10 @@ const morePopStyle = ref({})
 const needMore = ref(false)
 /** 被裁掉的标签数量（按钮角标） */
 const hiddenCount = ref(0)
+/** 自适应文字：true = 整栏只显示图标（文字放不下）；fullWidth = 文字态自然宽（恢复用） */
+const labelsHidden = ref(false)
+let labelsSig = ''
+let labelsFullWidth = 0
 
 const moreOpen = computed(() => edit.tabMore[props.ctxOwnerId] === true)
 const menu = computed(() => edit.tabMenu)
@@ -238,9 +272,62 @@ function recompute() {
   const els = tabEls()
   const last = els[els.length - 1]
   const vertical = isVertical.value
-  const padRight = parseFloat(getComputedStyle(bar).paddingRight) || 0
-  const padBottom = parseFloat(getComputedStyle(bar).paddingBottom) || 0
-  const actionsW = props.showCloseActive ? 30 : 0
+  const cs = getComputedStyle(bar)
+  const padRight = parseFloat(cs.paddingRight) || 0
+  const padLeft = parseFloat(cs.paddingLeft) || 0
+  const padBottom = parseFloat(cs.paddingBottom) || 0
+  const actionsW = props.showCloseActive && props.allowClose ? 30 : 0
+  const availInner = barRect.width - padLeft - padRight - actionsW
+
+  // 自适应文字：整排「图标+文字」放不下 → 整栏只显示图标（title 保名）；
+  // 图标态仍放不下再由下方溢出逻辑出 "..." 按钮。文字态自然宽缓存在 labelsFullWidth，
+  // 容器变宽后按同一阈值恢复（带 2px 滞回，避免来回抖动）。
+  if (vertical && props.adaptiveLabels && labelMode.value === 'both') {
+    // 纵向栏：标签文字会把标签栏撑宽（挤占内容）→ 超过容器宽度 45% 时整栏只显示图标
+    const sig = props.tabs.map((t) => `${t.key}\u0000${t.label || ''}`).join('\u0001')
+    if (sig !== labelsSig) {
+      labelsSig = sig
+      labelsHidden.value = false
+      labelsFullWidth = 0
+    }
+    const natural = inner.getBoundingClientRect().width
+    const cap = Math.max(120, barRect.width * 0.45)
+    if (!labelsHidden.value) {
+      if (natural > cap + 2) {
+        labelsFullWidth = natural
+        labelsHidden.value = true
+        nextTick(recompute)
+        return
+      }
+    } else if (labelsFullWidth > 0 && labelsFullWidth <= cap - 2) {
+      labelsHidden.value = false
+      nextTick(recompute)
+      return
+    }
+  }
+
+  if (!vertical && props.adaptiveLabels && labelMode.value === 'both') {
+    const sig = props.tabs.map((t) => `${t.key}\u0000${t.label || ''}`).join('\u0001')
+    if (sig !== labelsSig) {
+      labelsSig = sig
+      labelsHidden.value = false
+      labelsFullWidth = 0
+    }
+    if (!labelsHidden.value) {
+      const natural = inner.getBoundingClientRect().width
+      if (natural > availInner + 2) {
+        labelsFullWidth = natural
+        labelsHidden.value = true
+        nextTick(recompute)
+        return
+      }
+    } else if (labelsFullWidth > 0 && labelsFullWidth <= availInner - 2) {
+      labelsHidden.value = false
+      nextTick(recompute)
+      return
+    }
+  }
+
   const limit = vertical
     ? barRect.bottom - padBottom
     : barRect.right - padRight - actionsW
@@ -309,6 +396,7 @@ function selectFromMore(tab) {
 
 /* ── 右键菜单 ──────────────────────────────────────────── */
 function openCtx(tab, e) {
+  if (!props.allowMenu) return
   // 打开菜单（写 edit store），并把点击坐标带上 → 由 tab 容器落到菜单位置
   edit.openTabMenu(props.ctxScope, props.ctxOwnerId, tab.key, e.clientX, e.clientY)
 }
@@ -420,7 +508,7 @@ onBeforeUnmount(() => {
   height: 100%;
   min-height: 0;
   min-width: 0;
-  background: #fff;
+  background: var(--lf-panel);
 }
 
 .tabbed.tabs-top,
@@ -450,7 +538,7 @@ onBeforeUnmount(() => {
   flex: none;
   display: flex;
   align-items: stretch;
-  background: #f3f5f9;
+  background: var(--lf-bar);
   border-bottom: 1px solid var(--lf-border);
   min-height: 28px;
   min-width: 28px;
@@ -486,7 +574,7 @@ onBeforeUnmount(() => {
   border: 1px solid transparent;
   border-bottom: none;
   border-radius: 6px 6px 0 0;
-  background: #e8ecf3;
+  background: transparent;
   color: var(--lf-text-weak);
   white-space: nowrap;
   font-size: 12px;
@@ -496,15 +584,15 @@ onBeforeUnmount(() => {
 }
 
 .tab.active {
-  background: #fff;
+  background: var(--lf-panel);
   color: var(--lf-text);
   border-color: var(--lf-border);
   font-weight: 600;
 }
 
 .tab.pinned {
-  background: #dde7ff;
-  border-color: #b9ccff;
+  background: var(--lf-accent-soft);
+  border-color: var(--lf-accent);
 }
 
 .tab.pinned .tab-txt {
@@ -532,6 +620,22 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 自适应文字：整排放不下全部文字 → 只留图标（title 仍是全名） */
+.labels-hidden .tab-txt,
+.labels-hidden .tab-key {
+  display: none;
+}
+
+/* 标签显示模式（v10）：配置强制仅图标 / 仅文字 */
+.label-mode-icon .tab-txt,
+.label-mode-icon .tab-key {
+  display: none;
+}
+
+.label-mode-text .tab-ico {
+  display: none;
 }
 
 .tab-key {
@@ -608,7 +712,7 @@ onBeforeUnmount(() => {
   padding: 0 4px;
   cursor: pointer;
   color: var(--lf-text-weak);
-  background: #f3f5f9;
+  background: var(--lf-bar);
   box-shadow: inset 1px 0 0 var(--lf-border);
 }
 

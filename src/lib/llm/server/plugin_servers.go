@@ -39,9 +39,13 @@ func (s *Server) RegisterPluginServer(ctx context.Context, reg pluginbridge.MCPR
 	if reg.TimeoutSec > 0 {
 		mcp["timeout"] = reg.TimeoutSec
 	}
-	// server 级前置钩子（S5）：gateway 在执行任意工具前同步调用该主题，失败即拒绝。
+	// server 级前置钩子（S5）：gateway 在工具执行前调用该主题，失败即拒绝。
+	// 作用域（2026-11-29）：缺省 self（仅本 server 工具）；global = 全工具面（history 打点）。
 	if subj := strings.TrimSpace(reg.PreHookSubject); subj != "" {
 		mcp["pre_hook_subject"] = subj
+		if scope := strings.TrimSpace(reg.PreHookScope); scope != "" {
+			mcp["pre_hook_scope"] = scope
+		}
 	}
 	_, err := s.emitGateway(ctx, "servers/register", map[string]any{
 		"name":       reg.Name,

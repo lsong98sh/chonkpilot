@@ -3,7 +3,8 @@
 //
 //   - Step：chat.LLMClient 的流式事件 → runpub.StepReply（文本/思维链/工具调用/
 //     usage/finish/retry），同时把文本/思维链增量转给 StepRequest.OnDelta（瞬态通道，
-//     不落库）；
+//     不落库）；生产路径用 policyPlan 装配 chat.StepRequest（各 section 归默认策略写，
+//     结尾 Validate），旧直算路径保留为回退；
 //   - Tools：chat.ToolInvoker → runpub.ToolExecutor（Pending 立即返回；同步结果带
 //     Content/IsError；Dispatch 的 Go error 原样上抛）。
 //
@@ -22,6 +23,7 @@ import (
 	"github.com/lsong98sh/chonkpilot-agent/agent"
 	"github.com/lsong98sh/chonkpilot-agent/agent/runpub"
 	"github.com/lsong98sh/chonkpilot-agent/chat"
+	"github.com/lsong98sh/chonkpilot-agent/policies"
 )
 
 // ── 消息 / 工具调用转换（agent ⇄ chat） ──────────────────────────────
@@ -96,6 +98,9 @@ func chatToolSpecsForNames(all []chat.ToolSpec, names []string) []chat.ToolSpec 
 }
 
 // chatStepRequestFromAgent 把内部 runner 的 StepRequest 转成 chat.StepRequest。
+//
+// 这是**策略装配前的旧直算路径**（保留为 golden/回退）：只填 identity + prompt，
+// 工具按 names 收窄；routing / params / transport 由 LLMClient 的 ChatOptions 模板给出。
 func chatStepRequestFromAgent(req runpub.StepRequest, specs []chat.ToolSpec, instanceID, sessionID string) chat.StepRequest {
 	return chat.StepRequest{
 		InstanceID: instanceID,
@@ -107,18 +112,73 @@ func chatStepRequestFromAgent(req runpub.StepRequest, specs []chat.ToolSpec, ins
 	}
 }
 
-// ── Step：chat.LLMClient → runpub.StepFunc ──────────────────────────
+// agentStepPlan 是一次 turn 的 Step 装配：端口 + 各 section 的默认策略 + 回退口径。
+//
+// Policies 为空 → 旧直算路径（chatStepRequestFromAgent + 参数直传），逐项等价；
+// 非空 → 策略装配路径：identity/prompt 由本函数写入，tools/routing/params/transport 由
+// StepPolicies 写入，结尾 Validate（不把半成品下发）。
+type agentStepPlan struct {
+	InstanceID string
+	SessionID  string
+	Specs      []chat.ToolSpec
+	Policies   policies.StepPolicies
 
-// newAgentStepFuncWithRetry 构造内部 runner 的 StepFunc，并透传报文级重试配置
-// （RetryCount nil = 宿主默认；RetryBudget 0 = 默认，<0 = 关闭预算）。
-func newAgentStepFuncWithRetry(inner chat.LLMClient, specs []chat.ToolSpec, instanceID, sessionID string, retryCount *int, retryBudget time.Duration) runpub.StepFunc {
+	// 回退口径（Policies 为空时生效）：报文级重试配置。
+	RetryCount  *int
+	RetryBudget time.Duration
+}
+
+// stepRequest 构造本次 LLM 请求。
+func (p agentStepPlan) stepRequest(req runpub.StepRequest) (*chat.StepRequest, error) {
+	if p.Policies.Empty() {
+		old := chatStepRequestFromAgent(req, p.Specs, p.InstanceID, p.SessionID)
+		return &old, nil
+	}
+	out := chat.NewStepRequest()
+	out.InstanceID = p.InstanceID
+	out.SessionID = p.SessionID
+	out.TurnID = req.TurnID
+	// per-step actor 覆盖在策略之前写入：RoutingPolicy 只补默认（不覆盖非空 Model）。
+	out.Model = req.Model
+	out.Messages = chatMessagesFromAgent(req.Messages)
+	if err := p.Policies.Apply(p.SessionID, out); err != nil {
+		return nil, err
+	}
+	// 运行器声明的 actor 工具集是请求级运行约束（不是策略）：在策略写目录后收窄。
+	if p.Policies.Tools == nil {
+		out.Prompt().SetTools(policies.FilterTools(p.Specs, req.Tools))
+	} else {
+		out.Prompt().SetTools(policies.FilterTools(out.Prompt().Tools(), req.Tools))
+	}
+	if err := out.Validate(); err != nil {
+		return nil, fmt.Errorf("agentexec: invalid step request: %w", err)
+	}
+	return out, nil
+}
+
+// retryOptions 返回本次报文级重试参数：策略路径以 transport section 为准，回退路径用入参。
+func (p agentStepPlan) retryOptions(req *chat.StepRequest) (*int, time.Duration) {
+	if p.Policies.Empty() {
+		return p.RetryCount, p.RetryBudget
+	}
+	return req.Transport().MaxRetries(), req.Transport().RetryBudget()
+}
+
+// newAgentStepFunc 构造内部 runner 的 StepFunc（生产路径）：按 plan 装配 StepRequest，
+// 报文级重试状态经 req.OnRetry 即时上报。
+func newAgentStepFunc(inner chat.LLMClient, plan agentStepPlan) runpub.StepFunc {
 	return func(ctx context.Context, req runpub.StepRequest) (runpub.StepReply, error) {
 		if inner == nil {
 			return runpub.StepReply{}, errors.New("agentexec: nil LLMClient")
 		}
+		sr, err := plan.stepRequest(req)
+		if err != nil {
+			return runpub.StepReply{}, err
+		}
+		maxRetries, retryBudget := plan.retryOptions(sr)
 		maxAttempts := 0
-		if retryCount != nil {
-			maxAttempts = *retryCount
+		if maxRetries != nil {
+			maxAttempts = *maxRetries
 		}
 		var (
 			mu      sync.Mutex
@@ -141,8 +201,8 @@ func newAgentStepFuncWithRetry(inner chat.LLMClient, specs []chat.ToolSpec, inst
 				}
 			}
 		)
-		ch, err := inner.Step(ctx, chatStepRequestFromAgent(req, specs, instanceID, sessionID), chat.StepOptions{
-			MaxRetries:  retryCount,
+		ch, err := inner.Step(ctx, *sr, chat.StepOptions{
+			MaxRetries:  maxRetries,
 			RetryBudget: retryBudget,
 			OnRetry:     onRetry,
 		})
@@ -158,6 +218,18 @@ func newAgentStepFuncWithRetry(inner chat.LLMClient, specs []chat.ToolSpec, inst
 		mu.Unlock()
 		return reply, nil
 	}
+}
+
+// newAgentStepFuncWithRetry 是旧签名（golden/回退）：无策略装配，参数直传。
+// 生产接线见 newAgentStepFunc；保留本函数供尚未接策略的调用方与回归测试。
+func newAgentStepFuncWithRetry(inner chat.LLMClient, specs []chat.ToolSpec, instanceID, sessionID string, retryCount *int, retryBudget time.Duration) runpub.StepFunc {
+	return newAgentStepFunc(inner, agentStepPlan{
+		InstanceID:  instanceID,
+		SessionID:   sessionID,
+		Specs:       specs,
+		RetryCount:  retryCount,
+		RetryBudget: retryBudget,
+	})
 }
 
 // drainChatStep 聚合一次 step 的流式事件。
@@ -219,6 +291,8 @@ func drainChatStep(ch <-chan chat.StepEvent, onDelta func(runpub.StepDelta)) (ru
 			OutputTokens: done.Usage.CompletionTokens,
 			TotalTokens:  done.Usage.TotalTokens,
 		},
+		// 上游 usage 原始明细（reasoning / cached 等）：内核只透传到 step 事件，宿主计费用。
+		UsageRaw: done.RawUsage,
 	}
 	switch done.Finish {
 	case "length":
@@ -252,6 +326,11 @@ func (e agentToolExecutor) Dispatch(ctx context.Context, call agent.ToolCall) (r
 	out, err := e.inner.Dispatch(ctx, chatToolCallFromAgent(call))
 	if err != nil {
 		return runpub.ToolOutcome{}, err
+	}
+	if out.Denied {
+		// 策略拒绝：工具实现未执行，内核落 ToolDenied；保留宿主给出的拒绝说明
+		// （模型据此改用允许的工具），正文为空时由内核回落固定回执。
+		return runpub.ToolOutcome{Denied: true, Content: out.Result.Content, IsError: true}, nil
 	}
 	if out.Pending {
 		// 异步：结果由宿主稍后投递（Chat.SubmitToolResult）。

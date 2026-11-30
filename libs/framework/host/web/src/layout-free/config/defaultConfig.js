@@ -7,7 +7,7 @@ import { createLeaf, createSplit, uid } from '../utils/layout'
  * 这样「背景色 / 每区背景色 / 条目」三件事在三种栏上是同一套读写路径。
  */
 export function createBar(background = '') {
-  return { background, zoneBackground: { left: '', center: '', right: '' }, items: [] }
+  return { background, zoneBackground: { left: '', center: '', right: '' }, size: 'auto', items: [] }
 }
 
 /** 默认布局：左侧（文件 + 自由 tab 容器），右侧（主对话） */
@@ -45,12 +45,28 @@ export function defaultLayout() {
  *   'view'   视图：栏里内嵌一个 view（如搜索框），需要定义宽 / 高
  */
 export function createBarItem(kind, zone = 'left') {
+  const prefix = kind === 'button' ? 'btn' : kind === 'menu' ? 'menu' : kind === 'image' ? 'img' : kind === 'separator' ? 'sep' : 'view'
   const base = {
-    id: uid(kind === 'button' ? 'btn' : kind === 'menu' ? 'menu' : 'view'),
+    id: uid(prefix),
     kind,
     zone,
     visible: true,
     tooltip: '',
+  }
+  if (kind === 'image') {
+    return {
+      ...base,
+      label: '',
+      src: '',
+      alt: '',
+      width: 'auto',
+      height: 'auto',
+      fit: 'contain',
+      grow: false,
+    }
+  }
+  if (kind === 'separator') {
+    return { ...base, label: '', thickness: 1, color: '', margin: 4 }
   }
   if (kind === 'menu') {
     return { ...base, label: '新菜单', icon: 'menu', style: 'text', command: null, children: [] }
@@ -250,7 +266,9 @@ export function defaultDrawers() {
 
 export function defaultConfig() {
   return {
-    version: 6,
+    version: 10,
+    mainLayoutId: 'main-layout',
+    layouts: {},
     layout: defaultLayout(),
     topToolbar: defaultTopToolbar(),
     statusbar: defaultStatusbar(),

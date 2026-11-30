@@ -51,5 +51,18 @@
   "dsl_preview_empty": "Select a row to view that round",
   "dsl_no_session": "This step has no session",
   "dsl_return_label": "$RETURN result",
-  "dsl_return_file": "File: {name} ({size})"
+  "dsl_return_file": "File: {name} ({size})",
+  "session_info_title": "Title",
+  "session_info_id": "Session ID",
+  "session_info_kind": "Kind",
+  "session_info_status": "Status",
+  "session_info_parent": "Parent session",
+  "session_info_top": "Top session",
+  "session_info_agent": "Agent",
+  "session_info_hint": "This is a tool session from the task tree. The transcript opens read-only in the preview area; you can also open it in a separate window to continue chatting.",
+  "session_view_transcript": "View transcript",
+  "session_open_window": "Open in new window",
+  "session_open_window_failed": "Failed to open chat window",
+  "transcript_title": "Transcript",
+  "transcript_no_session": "No session specified"
 }

@@ -1,5 +1,9 @@
 <template>
-  <div class="bar-strip" :class="[`bar-strip-${position}`, { vertical: isVertical }]">
+  <div
+    class="bar-strip"
+    :class="[`bar-strip-${position}`, { vertical: isVertical }]"
+    :style="thicknessStyle"
+  >
     <LfBarZones
       :name="zonesName"
       :items="items"
@@ -7,6 +11,7 @@
       :background="background"
       :zone-background="zoneBackground"
       :default-side-width="defaultSideWidth"
+      :vertical="isVertical"
     >
       <template #right-extra>
         <slot name="extra" />
@@ -18,6 +23,7 @@
 <script setup>
 import { computed } from 'vue'
 import LfBarZones from './LfBarZones.vue'
+import { parseSize, sizeToCss } from '../../utils/cssSize'
 
 /**
  * 一条可放在**上 / 下 / 左 / 右**四边的工具条。
@@ -25,6 +31,9 @@ import LfBarZones from './LfBarZones.vue'
  * 因此抽屉 / 区域 / 容器的四向工具栏直接复用它。
  *
  * 竖直时（左 / 右）：条目自动变成「仅图标、竖排、紧凑」形态（CSS 覆盖）。
+ *
+ * 厚度（v10）：按摆放方向取高（上/下）或宽（左/右），
+ * 值支持 px / em / rem / auto / fit-content；`auto` = 跟随主题默认厚度。
  */
 const props = defineProps({
   /** 条目列表（含 zone 字段） */
@@ -39,10 +48,23 @@ const props = defineProps({
   /** 每个区背景色 { left, center, right } */
   zoneBackground: { type: Object, default: () => ({ left: '', center: '', right: '' }) },
   defaultSideWidth: { type: Number, default: 200 },
+  /** 整条厚度（表达式）：px / em / rem / auto / fit-content */
+  size: { type: [String, Number], default: 'auto' },
 })
 
 const isVertical = computed(() => props.position === 'left' || props.position === 'right')
 const zonesName = computed(() => `${props.name}-${props.position}`)
+
+/** 厚度：auto → 主题默认（CSS 里的 30px / 34px）；显式值覆盖；fit-content → 贴合内容 */
+const thicknessStyle = computed(() => {
+  const p = parseSize(props.size)
+  if (p.kind === 'invalid' || p.kind === 'auto') return {}
+  const css = sizeToCss(props.size, 'auto')
+  if (p.kind === 'fit') {
+    return isVertical.value ? { width: 'fit-content' } : { height: 'fit-content' }
+  }
+  return isVertical.value ? { width: css } : { height: css }
+})
 </script>
 
 <style scoped>
@@ -123,5 +145,12 @@ const zonesName = computed(() => `${props.name}-${props.position}`)
 .bar-strip.vertical .bar-empty {
   writing-mode: vertical-rl;
   padding: 6px 0;
+}
+
+/* 纵向栏里的分割线翻转：高度 = 厚度，通宽 */
+.bar-strip.vertical .bar-sep {
+  width: auto;
+  height: var(--sep-thickness, 1px);
+  margin: var(--sep-margin, 4px) 0;
 }
 </style>

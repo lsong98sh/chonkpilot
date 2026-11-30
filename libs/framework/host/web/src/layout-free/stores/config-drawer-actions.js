@@ -55,6 +55,22 @@ export function createDrawerActions() {
     },
 
     /** 整体写入抽屉的内容 view 数组（标签页主题带 tabs 时走这里） */
+    /** 抽屉内容 = 子布局（layoutId）XOR 内容 view（tabs） */
+    setDrawerLayoutRef(drawerId, layoutId) {
+      const drawer = this.draft.drawers.find((d) => d.id === drawerId)
+      if (!drawer) return
+      if (layoutId) {
+        if (!this.draft.layouts?.[layoutId]) return
+        drawer.layoutId = layoutId
+      } else {
+        delete drawer.layoutId
+        if (!Array.isArray(drawer.tabs) || !drawer.tabs.length) {
+          drawer.tabs = [{ viewKey: 'file-browser', instanceKey: null, label: '' }]
+        }
+      }
+      this.markDirty()
+    },
+
     setDrawerTabs(drawerId, tabs) {
       const drawer = this.draft.drawers.find((d) => d.id === drawerId)
       if (!drawer) return

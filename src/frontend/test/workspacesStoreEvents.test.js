@@ -35,13 +35,13 @@ function setup() {
 test('bindEvents 返回副本：本地 push 不污染 store 缓存', () => {
   const store = setup()
   const first = store.bindEvents()
-  assert.equal(first.length, 2)
+  assert.equal(first.length, 4)
   assert.notEqual(first, store._unsubs, 'bindEvents 必须返回副本')
 
   const local = () => {}
   first.push(local)
-  assert.equal(store._unsubs.length, 2, '组件本地订阅不得进入 store 缓存')
-  assert.equal(store.bindEvents().length, 2, '再次 bind 仍只有 store 级两条')
+  assert.equal(store._unsubs.length, 4, '组件本地订阅不得进入 store 缓存')
+  assert.equal(store.bindEvents().length, 4, '再次 bind 仍只有 store 级四条')
 
   store.unbindEvents()
 })
@@ -71,6 +71,35 @@ test('bind → unbind → bind 后 workdir-opened 仍能更新 store', async () 
   assert.ok(store.projects[workspaceKey('C:/p0/c')], '重新 bind 后事件应恢复生效')
 
   for (const fn of second) fn()
+  store.unbindEvents()
+})
+
+test('广播驱动唯一写入点：project.changed / session.meta-changed', async () => {
+  const store = setup()
+  store.bindEvents()
+  const wd = 'C:/p0/proj'
+  const key = workspaceKey(wd)
+
+  await mq.emit(EventNames.projectChanged, {
+    projects: [{ work_dir: wd, label: '改后名', pinned: true, show_archived: true, open: false }],
+    order: [wd],
+  })
+  assert.ok(store.projects[key], '项目广播必须建行')
+  assert.equal(store.projects[key].label, '改后名', 'label 由广播写入')
+  assert.equal(store.projects[key].pinned, true)
+  assert.equal(store.projects[key].showArchived, true)
+  assert.deepEqual(store.projectOrder, [key], 'order 由广播写入（norm 口径）')
+
+  store.projects[key].sessions = [{ session_id: 's-bc', archived: false, pinned: false }]
+  await mq.emit(EventNames.sessionMetaChanged, { session_id: 's-bc', archived: true, pinned: true })
+  const row = store.projects[key].sessions[0]
+  assert.equal(row.archived, true, '归档由广播写入')
+  assert.equal(row.pinned, true, '置顶由广播写入')
+
+  // 空闲项目不在广播清单 → 移除（open=false 才删；open 项目保留）。
+  await mq.emit(EventNames.projectChanged, { projects: [], order: [] })
+  assert.equal(store.projects[key], undefined, '广播清单缺失且未打开 → 移除')
+
   store.unbindEvents()
 })
 

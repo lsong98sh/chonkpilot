@@ -34,6 +34,7 @@ import {
 } from '../layout-free/stores/actions.js'
 import { panel } from '../layout-free/components/panel/index.js'
 import { setLayoutDeps } from '../layout-free/deps.js'
+import { EventNames } from '../events/event-names'
 import { getHostDeps } from '../host-deps.js'
 import mq from '../utils/mq.js'
 import { dialog } from '../components/dialog/index.js'
@@ -77,6 +78,8 @@ export function setupLayoutEngine(app) {
     dialog,
     /** 宿主前端状态注册表（阶段1）：layout-free 变量 key 从它动态生成 / 读写。 */
     state: deps.state,
+    /** 布局运行态通知（layout v10）：MQ `layout-state`，作用域 instance（同项目跨窗口）。 */
+    stateNotify: (kind, payload) => mq.emit(EventNames.layoutState, { kind, ...(payload || {}) }),
   })
   engine.install(app)
 

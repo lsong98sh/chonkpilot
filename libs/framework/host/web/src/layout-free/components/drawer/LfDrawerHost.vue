@@ -36,6 +36,7 @@
         :background="toolbarDef(item)?.background ?? ''"
         :zone-background="toolbarDef(item)?.zoneBackground ?? {}"
         :default-side-width="140"
+        :size="toolbarDef(item)?.size"
       />
       <LfBarStrip
         v-if="toolbarItems(item).length && toolbarPosition(item) === 'left'"
@@ -45,26 +46,51 @@
         :background="toolbarDef(item)?.background ?? ''"
         :zone-background="toolbarDef(item)?.zoneBackground ?? {}"
         :default-side-width="120"
+        :size="toolbarDef(item)?.size"
       />
 
       <div class="drawer-body">
-        <div v-if="selectableViews(item).length > 1" class="drawer-tabs">
-          <button
-            v-for="(t, i) in selectableViews(item)"
-            :key="`${t.viewKey}-${t.instanceKey}-${i}`"
-            class="drawer-tab"
-            :class="{ active: activeKey(item) === tabKey(t, i) }"
-            @click="selectTab(item.drawerId, tabKey(t, i))"
-          >
-            <LfIcon :name="viewIcon(t.viewKey)" :size="13" />
-            <span>{{ t.label || viewLabel(t.viewKey) }}</span>
-            <span v-if="t.instanceKey" class="key">{{ t.instanceKey }}</span>
-          </button>
-        </div>
-        <div class="drawer-view">
-          <LfViewHost v-if="currentView(item)" :view-ref="currentView(item)" />
-          <div v-else class="drawer-empty">该抽屉没有可显示的内容。</div>
-        </div>
+        <!-- 抽屉内容 = 子布局（drawer.layoutId）：整个抽屉体渲染子布局根，不再有抽屉页签 -->
+        <template v-if="item.def?.layoutId">
+          <LfLayoutNodeRenderer
+            v-if="rootOf(item.def.layoutId)"
+            :node="rootOf(item.def.layoutId)"
+            :depth="1"
+            :layout-chain="[item.def.layoutId]"
+          />
+          <div v-else class="drawer-empty">
+            {{ tr('container.layoutRefMissing', { layoutId: item.def.layoutId }) }}
+          </div>
+        </template>
+        <template v-else>
+          <div v-if="selectableViews(item).length > 1" class="drawer-tabs">
+            <button
+              v-for="(t, i) in selectableViews(item)"
+              :key="tabKey(t, i)"
+              class="drawer-tab"
+              :class="{ active: activeKey(item) === tabKey(t, i) }"
+              @click="selectTab(item.drawerId, tabKey(t, i))"
+            >
+              <LfIcon :name="iconOf(t)" :size="13" />
+              <span>{{ labelOf(t) }}</span>
+              <span v-if="t.instanceKey" class="key">{{ t.instanceKey }}</span>
+            </button>
+          </div>
+          <div class="drawer-view">
+            <!-- 页签内容 = 子布局（tab.layoutId） -->
+            <LfLayoutNodeRenderer
+              v-if="currentTab(item)?.layoutId && rootOf(currentTab(item).layoutId)"
+              :node="rootOf(currentTab(item).layoutId)"
+              :depth="1"
+              :layout-chain="[currentTab(item).layoutId]"
+            />
+            <div v-else-if="currentTab(item)?.layoutId" class="drawer-empty">
+              {{ tr('container.layoutRefMissing', { layoutId: currentTab(item).layoutId }) }}
+            </div>
+            <LfViewHost v-else-if="currentView(item)" :view-ref="currentView(item)" />
+            <div v-else class="drawer-empty">该抽屉没有可显示的内容。</div>
+          </div>
+        </template>
       </div>
 
       <LfBarStrip
@@ -75,6 +101,7 @@
         :background="toolbarDef(item)?.background ?? ''"
         :zone-background="toolbarDef(item)?.zoneBackground ?? {}"
         :default-side-width="120"
+        :size="toolbarDef(item)?.size"
       />
       <LfBarStrip
         v-if="toolbarItems(item).length && toolbarPosition(item) === 'bottom'"
@@ -84,6 +111,7 @@
         :background="toolbarDef(item)?.background ?? ''"
         :zone-background="toolbarDef(item)?.zoneBackground ?? {}"
         :default-side-width="140"
+        :size="toolbarDef(item)?.size"
       />
     </div>
   </div>
@@ -92,14 +120,24 @@
 <script setup>
 import { computed, reactive } from 'vue'
 import LfViewHost from '../../views/LfViewHost.vue'
+import LfLayoutNodeRenderer from '../layout/LfLayoutNodeRenderer.vue'
 import LfBarStrip from '../../components/bar/LfBarStrip.vue'
 import { useConfigStore } from '../../stores/config'
 import { useRuntimeStore } from '../../stores/runtime'
 import { viewIcon, viewLabel } from '../../config/views'
 import { closeDrawer } from '../../stores/actions'
+import { tabKeyOf } from '../../utils/regions'
+import { useLayoutRefRoot, layoutDisplayName } from '../../composables/layout-ref'
+import { sizeToCss } from '../../utils/cssSize'
+import { tr } from '../../deps.js'
 
 const config = useConfigStore()
 const runtime = useRuntimeStore()
+const resolveRoot = useLayoutRefRoot(false)
+
+function rootOf(layoutId) {
+  return layoutId ? resolveRoot(layoutId) : null
+}
 
 /** 抽屉内当前激活的内容（按抽屉 id 记录，key = tabKey） */
 const activeTab = reactive({})
@@ -121,11 +159,12 @@ const overlayZ = 1400
 
 function drawerStyle(item) {
   const pos = item.def?.position ?? 'right'
-  const size = item.def?.size ?? 360
   const horizontal = pos === 'left' || pos === 'right'
+  // 抽屉尺寸支持 px/em/rem（配置已规范化；非法回落 360px）
+  const size = sizeToCss(item.def?.size ?? 360, '360px')
   return {
     zIndex: 1401,
-    [horizontal ? 'width' : 'height']: `${size}px`,
+    [horizontal ? 'width' : 'height']: size,
   }
 }
 
@@ -174,7 +213,19 @@ function selectableViews(item) {
 }
 
 function tabKey(t, i) {
-  return `${t.viewKey}|${t.instanceKey ?? ''}|${i}`
+  return `${tabKeyOf(t)}|${i}`
+}
+
+/** 页签显示名：优先 tab.label → 视图名（身份）→ 子布局名 */
+function labelOf(t) {
+  if (t.label) return t.label
+  if (t.viewKey) return viewLabel(t.viewKey)
+  return t.layoutId ? layoutDisplayName(config.live, t.layoutId) : ''
+}
+
+function iconOf(t) {
+  if (t.viewKey) return viewIcon(t.viewKey)
+  return t.layoutId ? 'layout-template' : ''
 }
 
 /** 抽屉内切换内容（UI 局部状态，不参与命令层） */
@@ -194,12 +245,16 @@ function activeKey(item) {
   return list.length ? tabKey(list[0], 0) : ''
 }
 
-function currentView(item) {
+/** 当前激活的页签配置（含 layoutId 场景） */
+function currentTab(item) {
   const list = selectableViews(item)
   const key = activeKey(item)
-  const idx = list.findIndex((t, i) => tabKey(t, i) === key)
-  const tab = list[idx]
-  if (!tab) return null
+  return list.find((t, i) => tabKey(t, i) === key) ?? null
+}
+
+function currentView(item) {
+  const tab = currentTab(item)
+  if (!tab || tab.layoutId) return null
   return { viewKey: tab.viewKey, instanceKey: tab.instanceKey ?? null }
 }
 </script>

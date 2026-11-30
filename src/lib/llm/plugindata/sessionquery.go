@@ -675,7 +675,7 @@ type historyResult struct {
 }
 
 // readSessionHistory 按 (before_turn_id, target_messages, target_bytes) 分页读取。
-// 语义对齐 `chonkpilot-agent/session/component/history.go`：从最新轮往回累计，达标停。
+// 语义对齐 `data/internal/sessioncomponent/history.go`：从最新轮往回累计，达标停。
 func readSessionHistory(ctx context.Context, db *data.DB, sessionID, beforeTurnID string, targetMessages, targetBytes int) (historyResult, error) {
 	if targetMessages <= 0 {
 		targetMessages = defaultHistoryMessages

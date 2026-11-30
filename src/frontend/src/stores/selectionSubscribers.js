@@ -12,9 +12,9 @@
  *   - `task-detail-open{ task_id }`        → `selection.activeTask.taskId`（任务详情叠加态）
  *
  * 未纳入本模块的三处写入点（各有其因，见 §3.7 / §6；均**不新增主题**）：
- *   - `explorerMode`   ← `filetree-mode-select` / `filetree-mode-toggle`：**单一写入者**（ExplorerPane
- *     自身），无"各自为政"双源；订阅保留在 ExplorerPane（`setMode` 受理四模式后写 store）——
- *     其四模式受理逻辑为既有源码守卫（`sessionNavCopy.test.js` / `extensionsPane.test.js`）所锁定；
+ *   - `explorerMode`   ← `filetree-mode-select` / `filetree-mode-toggle`：**兼容字段**（旧分段时代）。
+ *     2026-11-28 起左侧激活真相源 = 布局 runtime.activeFixedTab（`layout/leftTabs.js` 适配），
+ *     本字段不再参与渲染；保留供 hostState / 旧测试读取；
  *   - `activeFile` / `activeSelection` ← CodeView 页签本地变更 / 选区变更（本节主题载荷为空，
  *     生产者只能是 CodeView 本体；§6「`selection.activeFile` 镜像时机」）；
  *   - `workDir`        ← `gui.init-data` 应答（**非事件**，无既有主题携带 work_dir）→ 唯一漏斗

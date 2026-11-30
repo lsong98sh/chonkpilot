@@ -10,7 +10,13 @@
   `-webkit-app-region: drag` 提供窗口拖拽区；交互子元素一律 `no-drag`。
 -->
 <template>
-  <div class="toolbar ck-topbar" @dblclick="onTopBarDblClick" @mousedown="onDragStart">
+  <div
+    ref="rootRef"
+    class="toolbar ck-topbar"
+    :style="thicknessStyle"
+    @dblclick="onTopBarDblClick"
+    @mousedown="onDragStart"
+  >
     <div class="ck-brand">
       <img class="ck-brand-logo" src="/chonkpilot.png" alt="ChonkPilot" draggable="false" />
     </div>
@@ -34,7 +40,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted, onUnmounted, ref } from 'vue'
 import LfBarZones from '../layout-free/components/bar/LfBarZones.vue'
 import WindowControls from './bar-views/WindowControls.vue'
 import { EventNames } from '../events/event-names'
@@ -43,6 +49,7 @@ import mq from '../utils/mq'
 import { getLayoutEngine } from './index.js'
 import { getHostDeps } from '../host-deps.js'
 import { useWindowMaximized } from '../components/shell/useWindowMaximized'
+import { parseSize, sizeToCss } from '../layout-free/utils/cssSize'
 
 const engine = getLayoutEngine()
 
@@ -96,8 +103,29 @@ const bar = computed(() =>
 )
 const items = computed(() => bar.value.items ?? [])
 
+/* ── 栏厚度（v10）：按摆放方向取高；px/em/rem 显式，auto 跟随主题，fit-content 贴合内容 ──
+   fit-content / auto 的真实像素由 ResizeObserver 实测后上抛给 MainLayout 的外层分割面板。 */
+const emit = defineEmits(['thickness'])
+const rootRef = ref(null)
+const thicknessStyle = computed(() => {
+  const p = parseSize(bar.value.size)
+  if (p.kind === 'invalid' || p.kind === 'auto') return {}
+  if (p.kind === 'fit') return { height: 'fit-content' }
+  return { height: sizeToCss(bar.value.size, '') }
+})
+let thicknessRo = null
+function reportThickness() {
+  const h = rootRef.value ? Math.ceil(rootRef.value.offsetHeight) : 0
+  if (h > 0) emit('thickness', h)
+}
+
 let uninstall = null
 onMounted(() => {
+  reportThickness()
+  if (typeof ResizeObserver === 'function' && rootRef.value) {
+    thicknessRo = new ResizeObserver(reportThickness)
+    thicknessRo.observe(rootRef.value)
+  }
   // 顶栏动作（业务清单）由主仓注入：framework 不认识任何业务条目（§2.22.2 依赖方向铁律）
   const barActions = getHostDeps().barActions
   uninstall = barActions && typeof barActions.install === 'function' ? barActions.install() : null
@@ -105,6 +133,12 @@ onMounted(() => {
 onUnmounted(() => {
   if (typeof uninstall === 'function') uninstall()
   cleanupDrag()
+})
+onBeforeUnmount(() => {
+  if (thicknessRo) {
+    thicknessRo.disconnect()
+    thicknessRo = null
+  }
 })
 </script>
 

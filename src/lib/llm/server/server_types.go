@@ -13,6 +13,7 @@ import (
 	mcpms "github.com/chonkpilot/chonkpilot-mcp-server/server"
 	tasklayer "github.com/chonkpilot/chonkpilot-task"
 	mcpgateway "github.com/lsong98sh/chonkpilot-agent/gateway"
+	"github.com/lsong98sh/chonkpilot-agent/policies"
 	"github.com/lsong98sh/chonkpilot-agent/router"
 	"github.com/lsong98sh/chonkpilot-agent/session/runner"
 	"github.com/lsong98sh/chonkpilot-framework/host/core/mq"
@@ -68,6 +69,18 @@ type Options struct {
 	// ProjectRoots）已整体删除（认证将来统一到 registry）。
 	Form string
 
+	// Approval 是宿主级远程审批策略（可选；nil = 仅本地规则）。
+	// 与本地 `approval.rules` 链式组合（任一 deny / error → 拒绝），用于接入外部审批服务；
+	// gateway server 级 `pre_hook_subject` 仍由 gateway 自行执行（不在此重复调用）。
+	Approval policies.ApprovalPolicy
+	// ApprovalStore 是审批缓存后端（可选；nil = 进程内实现，重启即失效）。
+	ApprovalStore ApprovalStore
+	// Cost 是计费策略（可选；nil = 不统计 —— 除非项目配置 `cost.prices`）。
+	// 内核只透传 provider/model/usage，价格与币种只存在于宿主。
+	Cost policies.CostPolicy
+	// CostStore 是计费记录后端（可选；nil = 进程内实现，有界保留）。
+	CostStore CostStore
+
 	// InstanceManager 是**共用实例视图**（可选；nil = 本包自建 `instance.New(bus)`）。
 	// P5 步骤 1（SANDBOX-WRITE-1 C15）：入口装配器把**同一份**视图注入 workspace（工作区管理器），
 	// 使 `instance-register/exit` 的投影全进程只有一份（不再各自登记）。
@@ -83,6 +96,12 @@ type Server struct {
 	// provider 注册集经 `reconcileLLMProviders` 与 usr `llms` 对账（见 routercall.go）。
 	rt *router.Router
 	gc *gwClient
+	// routing 是模型路由策略（nil = defaultRoutingPolicy：现有 auto 同档算法）。
+	// 只做候选计算；router 仍只负责"按候选失败切换"。
+	routing RoutingPolicy
+	// retry 是轮次级可重试判定策略（nil = defaultRetryPolicy：现有 LLMError.Retryable）。
+	// 报文级重试仍在 router；本策略只决定"本轮是否可按可重试错误收口"。
+	retry RetryPolicy
 
 	// 内嵌数据服务（persist data 面，61-消息一览 §3）：会话/tasktree/快照/配置落库应答方。
 	data *persist.Service
@@ -197,6 +216,13 @@ type Server struct {
 	// 键 = instKey(turn_instance, session)；批次内 open = 未回答，answered = 已回答未投递。
 	// 轮次正常结束**不**清批次（非阻塞 ask 允许本轮先收尾）；取消 / 实例退出时整批丢弃。
 	askBatches map[string]*askBatch
+	// approvalStoreMu / approvalStoreLocal：审批缓存的进程内默认后端（惰性初始化；
+	// Options.ApprovalStore 注入时不用）。
+	approvalStoreMu    sync.Mutex
+	approvalStoreLocal ApprovalStore
+	// costStoreMu / costStoreLocal：计费记录的进程内默认后端（惰性初始化）。
+	costStoreMu    sync.Mutex
+	costStoreLocal CostStore
 	// delegated：发起轮次 → 委派子轮次句柄（键 = instKey(instance, parent_turn)）。
 	// 委派子代理（task_llm）的 ctx 独立于父轮次正常收尾（见 subllm.go）；父轮次取消 /
 	// task-stop 时经本表级联关闭（多层委派递归）。与 s.mu 同锁。
@@ -322,4 +348,7 @@ type askWaiter struct {
 	autoAnswer string
 	// timer 是显式超时定时器（nil = 无超时）；取走/清理时 Stop，避免泄漏。
 	timer *time.Timer
+	// approval 非空 = 本 ask 是**工具执行审批**确认卡（B5）：答复/超时走审批结算，
+	// 不向 LLM 投递用户答复（见 settleApprovalAnswer / settleApprovalTimeout）。
+	approval *approvalAsk
 }

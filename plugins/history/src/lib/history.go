@@ -117,6 +117,13 @@ type History struct {
 
 	sessMu sync.Mutex // sess 映射
 	sess   map[string]sessRec
+
+	// 工具面可见性（2026-11-29，MCPDeferred 形态）：history_* 只应在「有实例启用且其 workdir
+	// 是 git 仓库」时出现在工具面。由 main 注入回调 → SDK StartMCP/StopMCP 动态登记/注销。
+	visMu      sync.Mutex
+	visFn      func(bool)
+	visCurrent bool // 最近一次回调值（去重，避免配置抖动反复起停 MCP）
+	visSet     bool // 是否已回调过（初始 false 状态也需回调一次以确认不发生）
 }
 
 // sessRec 单会话（含子会话）的链归属（轮末补点用）：根会话 + 所属 workdir + 实例。
@@ -266,6 +273,63 @@ func (h *History) logfWD(workDir string) func(string, ...any) {
 	return h.logf()
 }
 
+// ─── 工具面可见性（MCPDeferred）──────────────────────────────
+
+// SetToolsVisibilityHook 注入「history_* 工具面是否暴露」回调。
+//
+// 调用时机 = 实例/门控/workdir 状态变化后（值变化才回调，幂等）。main 把它接到
+// `pluginsdk.StartMCP` / `StopMCP`：默认关闭或非 git 仓库 → 不登记 MCP（工具面**无**
+// history_*），显式启用且是 git 仓库 → 登记（4 个工具热注册）。与契约一致：
+// 「注册 ≠ hot」之外，本插件更进一步——关闭时连注册都不做（旧内嵌形态的「摘除工具」语义）。
+func (h *History) SetToolsVisibilityHook(fn func(bool)) {
+	if h == nil {
+		return
+	}
+	h.visMu.Lock()
+	h.visFn = fn
+	h.visMu.Unlock()
+	h.notifyToolsVisible()
+}
+
+// ToolsVisible 报告是否应暴露 history_* 工具面：存在「已回读启用（history.enabled=true）
+// 且 workdir 是 git 仓库」的实例。未回读 / 关闭 / 非 git / 无实例 → false（默认关闭）。
+func (h *History) ToolsVisible() bool {
+	if h == nil || h.im == nil {
+		return false
+	}
+	list := h.im.List()
+	h.gateMu.Lock()
+	defer h.gateMu.Unlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, inst := range list {
+		if !h.gate[inst.ID] {
+			continue
+		}
+		if ws := h.works[filepath.Clean(inst.WorkDir)]; ws != nil && ws.hasGit {
+			return true
+		}
+	}
+	return false
+}
+
+// notifyToolsVisible 计算当前可见性并（值变化时）回调注入函数。
+func (h *History) notifyToolsVisible() {
+	if h == nil {
+		return
+	}
+	visible := h.ToolsVisible()
+	h.visMu.Lock()
+	fn := h.visFn
+	changed := !h.visSet || h.visCurrent != visible
+	h.visCurrent = visible
+	h.visSet = true
+	h.visMu.Unlock()
+	if changed && fn != nil {
+		fn(visible)
+	}
+}
+
 // ─── 门控（history.enabled）────────────────────────────────
 
 // gateFromValue 判定 prj-config history.enabled 的配置值是否启用文件历史。
@@ -312,6 +376,8 @@ func (h *History) onInstanceRegister(_ string, payload []byte) {
 		h.ensureWork(ev.WorkDir)
 	}
 	h.gateEnabled(ev.InstanceID) // 触发（或复用）回读
+	// 新实例可能扩大工具面（启用 + git）；读回是异步的，readGate 还会再评估一次。
+	h.notifyToolsVisible()
 }
 
 // onInstanceExit 实例退出 → 回收 gate/sess 映射：删该实例的门控项 + 清其名下会话归属。
@@ -335,6 +401,8 @@ func (h *History) onInstanceExit(_ string, payload []byte) {
 		}
 	}
 	h.sessMu.Unlock()
+	// 实例退出可能收回工具面（其后再无「启用 + git」实例）→ 需要注销 MCP。
+	h.notifyToolsVisible()
 }
 
 // readGate 经 data-prj-config-load 回读 history.enabled：只有显式 "true" 落 gate=true；
@@ -356,6 +424,8 @@ func (h *History) readGate(instanceID string) {
 		h.setEnabled(rec.WorkDir, enabled)
 	}
 	h.readOpts(instanceID)
+	// 门控落定 → 工具面（启用 + git 才暴露；关闭/非 git 摘除）。
+	h.notifyToolsVisible()
 }
 
 // readOpts 回读保留参数（history.checkpoint_keep / history.checkpoint_ttl_days）。
@@ -482,6 +552,8 @@ func (h *History) onPrjConfigRefresh(_ context.Context, _ string, v *mq.Value) e
 			}
 		}
 	}
+	// 批量键可能含 history.enabled（gate 已在上方更新）→ 统一评估一次工具面可见性。
+	h.notifyToolsVisible()
 	return nil
 }
 

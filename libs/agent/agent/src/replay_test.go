@@ -224,7 +224,7 @@ func TestConformanceReplayModeTransitionsAndGroup(t *testing.T) {
 		s := c.Snapshot()
 		return s.Chat.Mode == ChatModeGroup && len(s.Chat.Members) == 2
 	})
-	// round_robin：连续两轮 p1 → p2。
+	// 内核不再轮转：无 mention 时连续两轮都取首目标 p1；发言顺序归宿主 groupdecide。
 	for i := 1; i <= 2; i++ {
 		if _, err := c.Send(Text(fmt.Sprintf("turn-%d", i))); err != nil {
 			t.Fatal(err)
@@ -234,7 +234,7 @@ func TestConformanceReplayModeTransitionsAndGroup(t *testing.T) {
 	if got := c.Snapshot().Turns[0].Participant; got != "p1" {
 		t.Fatalf("group turn 1 participant = %q", got)
 	}
-	if got := c.Snapshot().Turns[1].Participant; got != "p2" {
+	if got := c.Snapshot().Turns[1].Participant; got != "p1" {
 		t.Fatalf("group turn 2 participant = %q", got)
 	}
 

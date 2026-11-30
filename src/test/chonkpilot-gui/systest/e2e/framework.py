@@ -36,6 +36,10 @@ if _SYSTEST not in sys.path:
     sys.path.insert(0, _SYSTEST)
 
 import harness as _h  # noqa: E402
+try:  # B7：DOM 快照/变动断言（同包；直接运行单文件时退回顶层导入）
+    from . import ui_snapshot as _snap  # noqa: E402
+except ImportError:  # pragma: no cover
+    import ui_snapshot as _snap  # noqa: E402
 
 STAGES = ("empty", "seeded", "restart", "destructive")
 _STAGE_ORDER = {"empty": 0, "seeded": 1, "restart": 2, "destructive": 3}
@@ -243,6 +247,30 @@ class Env:
         """只记录证据，不做判定。"""
         self.evidence.append({"check": name, "ok": True, "detail": detail, "note": True})
         print("    [info] %s%s" % (name, (" — " + str(detail)) if detail else ""), flush=True)
+
+    # ── DOM 快照 / 变动断言（B7）──
+    def snap(self):
+        """操作前建立 DOM 基线（投影存页面 window.__e2eProj；返回基线摘要）。"""
+        return self.jsj(_snap.js_begin())
+
+    def snap_diff(self, name, expect_change=True):
+        """比较当前 DOM 与上一次 snap() 基线；写 evidence 并断言（默认要求有变化）。"""
+        r = self.jsj(_snap.js_diff())
+        r = r if isinstance(r, dict) else {}
+        changed = bool(r.get("changed"))
+        detail = json.dumps(r, ensure_ascii=False)
+        if expect_change:
+            self.check(name, changed, detail)
+        else:
+            self.check(name, not changed, detail)
+        return r
+
+    def snap_run(self, name, fn, expect_change=True):
+        """执行一次操作（fn）并在前后做 DOM 快照 diff；返回 fn 的结果。"""
+        self.snap()
+        out = fn()
+        self.snap_diff(name, expect_change=expect_change)
+        return out
 
     # ── 常用读面 ──
     def usr(self):
@@ -508,8 +536,33 @@ class Runner:
         self._shared = self.env.shared
         # 测试点可直接发一轮 LLM（llm-start → turn-start → llm-complete）
         self.env.run_turn = self.run_turn
+        # 插件工具面就绪闸门（2026-11-30）：插件为**独立进程**、逐个拉起；全新构建的 exe 首次执行
+        # 会被 Defender 扫描 → 冷启动可达 1–2 分钟（run11 三例假失败：群聊 subchat-state / 智能体
+        # 候选工具 / MCP hot_tools）。就绪判据用 tools-list 的基线工具集合（与 S-PLUG-01 同源），
+        # 避免各用例各自等插件而互相抢跑；超时视为环境问题明确失败（不静默放行）。
+        self._wait_tool_surface()
         print("[e2e] GUI #%d 就绪 port=%d ws=%s" % (self.gui_starts, self.handle.port,
                                                     self.workspace), flush=True)
+
+    # 基线工具（file/task/mcp 三插件各一）——插件平台完整拉起的最小可观测集合。
+    REQUIRED_TOOLS = ("file_read", "file_write", "task_run", "mcp_find")
+
+    def _wait_tool_surface(self, timeout=180):
+        def probe():
+            tools = ((self.env.req("tools-list", {}) or {}).get("tools") or [])
+            names = {t.get("name") for t in tools if isinstance(t, dict)}
+            return set(self.REQUIRED_TOOLS) <= names
+        try:
+            self.env.wait(probe, "插件工具面就绪（%s）" % "/".join(self.REQUIRED_TOOLS),
+                          timeout=timeout)
+            print("[e2e] 插件工具面已就绪", flush=True)
+            return True
+        except Exception as e:
+            # 不把「启动环境慢」升级为整轮 SKIP（会掩盖真实用例结果）：告警后继续，
+            # 依赖插件的用例各自失败并带明确证据。
+            print("[e2e] WARN 插件工具面 %ss 内未就绪：%s → 继续（用例将暴露具体缺项）"
+                  % (timeout, e), flush=True)
+            return False
 
     def _stop_gui(self):
         if self.handle is not None:

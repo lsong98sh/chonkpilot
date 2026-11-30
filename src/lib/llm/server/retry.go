@@ -375,6 +375,8 @@ func (s *Server) recoverTurnCtx(instanceID, session, turn string, scopes ...faca
 		}
 		denyTools[nextRunTool] = struct{}{}
 	}
+	// 工具前置门禁的配置快照（每轮一次读；与压缩/占位符配置同源）。
+	prjListForGate, _ := s.readPrjConfigList(instanceID)
 	tc := &turnCtx{
 		server:    s,
 		req:       req,
@@ -395,6 +397,9 @@ func (s *Server) recoverTurnCtx(instanceID, session, turn string, scopes ...faca
 		denyTools:         denyTools,
 		maxToolIterations: llmMaxIter,
 		compressTrigger:   compressTriggerTokensOf(s.prjConfigValues(instanceID, compressTriggerTokensKey)),
+		compaction:        s.compactionSettings(instanceID, compressTriggerTokensOf(s.prjConfigValues(instanceID, compressTriggerTokensKey))),
+		gate:              s.newToolGate(prjListForGate),
+		cost:              s.costFor(prjListForGate),
 		// 重试/恢复的 turn 强制全量拼接（即使落在"非完整区"范围）。
 		forceFull: true,
 		// 恢复轮标记（A4-P4b-0：恢复轮走消息 loop；断链由

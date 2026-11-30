@@ -64,7 +64,7 @@
 import { computed } from 'vue'
 import { useEditStore } from '../stores/edit'
 import { useConfigStore } from '../stores/config'
-import { findNode, isLeaf, isSplit } from '../utils/layout'
+import { findNodeInDoc, isLeaf, isSplit } from '../utils/layout'
 import { runContextMenuAction, closeContextMenu } from '../stores/actions'
 import { tr } from '../deps.js'
 
@@ -72,7 +72,7 @@ const edit = useEditStore()
 const config = useConfigStore()
 
 const nodeId = computed(() => edit.contextMenu.nodeId)
-const node = computed(() => findNode(config.draft.layout, nodeId.value))
+const node = computed(() => findNodeInDoc(config.draft, nodeId.value))
 const isContainer = computed(() => !!node.value && isSplit(node.value))
 /** 区域显隐（WIN-025）：仅叶子可隐藏 */
 const isArea = computed(() => !!node.value && isLeaf(node.value))

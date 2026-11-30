@@ -1,27 +1,31 @@
 <template>
   <div class="ws-content">
-    <div v-if="tabs.length" class="ws-tabs">
-      <div
-        v-for="tab in tabs"
-        :key="tab.tabId"
-        class="ws-tab"
-        :class="{ active: tab.tabId === active.tabId }"
-        :title="tab.workDir"
-        @click="store.activateTab(tab.tabId)"
-      >
-        <span class="ws-tab-label">{{ tab.title || (tab.sessionId ? tab.sessionId.slice(0, 8) : $t('common.new_session')) }}</span>
-        <Icon v-if="tab.closeable" name="close" class="ws-tab-close" @click.stop="store.closeTab(tab.tabId)" />
-      </div>
-    </div>
     <div class="ws-body">
-      <ChatPanel
-        v-if="activeTab"
-        :key="activeTab.tabId"
-        :session-id="activeTab.sessionId"
-        :work-dir="activeTab.workDir"
-        :data-dir="dataDirOf(activeTab.workDir)"
-        bound
-      />
+      <!-- 最多 3 个 ChatPanel 实例（LRU），同一时刻只显示 1 个：
+           切换 = v-show 显隐（不重建可见态），超出 3 个最久未用的实例卸载（内存有界）。
+           每个实例只读自己页签的 session（follow-selection=false），不再互相抢会话。 -->
+      <template v-if="mountedTabs.length">
+        <div
+          v-for="tab in mountedTabs"
+          :key="tab.tabId"
+          v-show="tab.tabId === active.tabId"
+          class="ws-pane"
+          :data-tab-id="tab.tabId"
+          :data-session-id="tab.sessionId"
+          :data-session-title="tab.title"
+          :data-active="tab.tabId === active.tabId ? 'true' : 'false'"
+        >
+          <ChatPanel
+            :session-id="tab.sessionId"
+            :work-dir="tab.workDir"
+            :data-dir="dataDirOf(tab.workDir)"
+            :active="tab.tabId === active.tabId"
+            :follow-selection="false"
+            bound
+          />
+        </div>
+      </template>
+      <!-- 无页签（首启 / 旧入口）：未绑定 ChatPanel（跟随 selection.activeSession） -->
       <ChatPanel v-else />
     </div>
   </div>
@@ -29,23 +33,21 @@
 
 <script setup>
 /**
- * 右侧内容区（一个窗口多 workdir · SESSION-SCOPE-1）：有活动页签 → 绑定页签的 ChatPanel；
- * 无页签（首启 / 旧入口）→ 未绑定 ChatPanel（跟随 `selection.activeSession`）。
+ * 右侧内容区（一个窗口多 workdir · SESSION-SCOPE-1）。
  *
- * `session-changed` 的主窗口到页签桥接（2026-11-21）：
- *   页签模式下 ChatPanel bound 只读 props、不回写全局选中（17 §10 口径 5），
- *   而 App 启动 / Ask 中心「聊一聊」/ 项目切换等**既有生产者**仍只发 `session-changed`
- *   → 若未做桥接，一旦有任一页签存在（例如用户点过工作区树的会话），主对话区就
- *   不再响应这些切换（表现为「点了没反应」/ e2e 会话 tag 不更新）。
- *   本组件是页签的 owner，故在此把全局会话选择**翻译成页签动作**：
- *     - 非空 session_id：打开/激活该会话页签（workdir 取载荷 / 活动页签 / 全局工作目录）；
- *     - 空（新建会话）：开「草稿页签」（空身份、显示空态）；首条消息自分配 id 后经
- *       `session-changed` 回填该页签（`bindDraftSession`，不重建组件）。
- *   无页签时（未绑定面板在显示）不做动作——面板自身已按 store 跟随，且此时新建页签会
- *   卸载正在发送首条消息的组件。
+ * 聊天实例策略（v10，2026-11-30 用户确认）：
+ *   · 取消页签栏 —— 页签切换直接替换聊天内容；
+ *   · 最多保留 **3 个 ChatPanel 实例**（LRU）；只有当前页签的实例可见（v-show），
+ *     其余保留在 DOM 里但隐藏，切回时不重新加载（消息懒加载只在首次挂载时发生）；
+ *   · 超出 3 个 → 卸载最久未用的实例，内存有界；再次切回按普通挂载重新拉最后 300 轮；
+ *   · 页签关闭 / 会话归档删除（store 已关页签）→ 同步从 LRU 移除并卸载实例。
+ *
+ * `session-changed` 的主窗口到页签桥接（2026-11-21）保持不变：
+ *   - 非空 session_id：打开/激活该会话页签；
+ *   - 空（新建会话）：开草稿页签；首条消息后 `bindDraftSession` 原地落成真实会话；
+ *   - 无页签时（未绑定面板在显示）不做动作。
  */
-import { computed, onMounted, onUnmounted } from 'vue'
-import Icon from '@ckfw/components/icon/Icon.vue'
+import { computed, onMounted, onUnmounted, onUpdated, ref } from 'vue'
 import ChatPanel from '../chat/ChatPanel.vue'
 import { useWorkspacesStore } from '../../stores/workspaces'
 import { useSelectionStore } from '../../stores/selection'
@@ -54,11 +56,49 @@ import mq from '@ckfw/utils/mq.js'
 
 defineOptions({ name: 'WorkspaceContent' })
 
+/** 同时保留的 ChatPanel 实例上限（LRU） */
+const MAX_MOUNTED = 3
+
 const store = useWorkspacesStore()
 const selection = useSelectionStore()
 const tabs = computed(() => store.tabs)
 const active = computed(() => store.active)
 const activeTab = computed(() => store.activeTab)
+
+/** 最近使用顺序（tabId，第一个 = 当前）。只保留仍存在的页签。 */
+const recent = ref([])
+
+const mountedTabs = computed(() => {
+  const keep = new Set(recent.value)
+  return tabs.value.filter((t) => keep.has(t.tabId))
+})
+
+function touch(tabId) {
+  if (!tabId) return
+  recent.value = [tabId, ...recent.value.filter((x) => x !== tabId)].slice(0, MAX_MOUNTED)
+}
+
+/** 页签集合变化（关闭 / 归档删除）→ 淘汰已消失的实例 */
+function prune() {
+  const alive = new Set(tabs.value.map((t) => t.tabId))
+  const next = recent.value.filter((id) => alive.has(id))
+  if (next.length !== recent.value.length) recent.value = next
+}
+
+let lastActiveId = ''
+onMounted(() => {
+  lastActiveId = activeTab.value?.tabId || ''
+  touch(lastActiveId)
+  prune()
+})
+onUpdated(() => {
+  const id = activeTab.value?.tabId || ''
+  if (id !== lastActiveId) {
+    lastActiveId = id
+    touch(id)
+  }
+  prune()
+})
 
 function dataDirOf(workDir) {
   const p = store.projects[String(workDir || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()]
@@ -108,11 +148,9 @@ onUnmounted(() => {
 
 <style scoped>
 .ws-content { height: 100%; display: flex; flex-direction: column; min-height: 0; }
-.ws-tabs { display: flex; align-items: stretch; gap: 1px; overflow-x: auto; background: var(--bg-secondary); border-bottom: 1px solid var(--border); flex: none; }
-.ws-tab { display: flex; align-items: center; gap: 4px; padding: 5px 8px; max-width: 220px; cursor: pointer; color: var(--text-secondary); font-size: 12px; border-right: 1px solid var(--border); }
-.ws-tab.active { color: var(--text-primary); background: var(--bg-primary); }
-.ws-tab-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ws-tab-close { width: 12px; height: 12px; opacity: .6; }
-.ws-tab-close:hover { opacity: 1; }
-.ws-body { flex: 1; min-height: 0; }
+.ws-body { flex: 1; min-height: 0; position: relative; }
+/* v-show 隐藏的实例不占位（同一时刻只有一个可见） */
+.ws-body > * { height: 100%; min-height: 0; }
+.ws-pane { height: 100%; min-height: 0; }
+.ws-pane > * { height: 100%; min-height: 0; }
 </style>

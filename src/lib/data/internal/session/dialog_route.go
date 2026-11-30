@@ -17,7 +17,7 @@ import (
 	"github.com/chonkpilot/chonkpilot-data/internal/kernel"
 	"github.com/chonkpilot/chonkpilot-data/internal/sessionstore"
 	"github.com/chonkpilot/chonkpilot-data/internal/storeadapter"
-	"github.com/lsong98sh/chonkpilot-agent/session/component"
+	sessioncomponent "github.com/chonkpilot/chonkpilot-data/internal/sessioncomponent"
 )
 
 // contentDB 选内容库（turns / messages / snapshot 所在层）：
@@ -180,7 +180,7 @@ func (s *Service) forEachDialogDB(prj *data.DB, fn func(dialogID string, sdb *da
 }
 
 // SessionFork 派生对话（SESSION-COMP-1 P4）：**实现唯一 = 会话组件**
-// （`component.ForkDialog`，存储经 `store.Store` 端口 = 本模块的 bbolt 适配器）。
+// （`sessioncomponent.ForkDialog`，存储经 `store.Store` 端口 = 本模块的 bbolt 适配器）。
 func (s *Service) SessionFork(req facade.SessionForkRequest) (facade.SessionForkResponse, error) {
 	if req.DialogID == "" {
 		return facade.SessionForkResponse{}, kernel.ErrDialogRequired
@@ -189,11 +189,11 @@ func (s *Service) SessionFork(req facade.SessionForkRequest) (facade.SessionFork
 	if err != nil {
 		return facade.SessionForkResponse{}, err
 	}
-	comp, err := component.New(component.Options{Store: storeadapter.New(prj.Path())})
+	comp, err := sessioncomponent.New(sessioncomponent.Options{Store: storeadapter.New(prj.Path())})
 	if err != nil {
 		return facade.SessionForkResponse{}, err
 	}
-	res, err := comp.ForkDialog(component.ForkDialogCmd{
+	res, err := comp.ForkDialog(sessioncomponent.ForkDialogCmd{
 		DialogID: req.DialogID, Mode: req.Mode, Title: req.Title,
 	})
 	if err != nil {

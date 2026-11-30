@@ -97,7 +97,10 @@ type StepEvent struct {
 	ToolCall  *ToolCall     `json:"tool_call,omitempty"`
 	ToolCalls []ToolCall    `json:"tool_calls,omitempty"`
 	Usage     Usage         `json:"usage,omitempty"`
-	Finish    string        `json:"finish,omitempty"`
+	// RawUsage 是上游 usage 的归一原始明细（reasoning / cached 等；只随 done 投出，
+	// 供宿主计费/审计 —— 内核与 chat 都不解释价格）。
+	RawUsage map[string]any `json:"raw_usage,omitempty"`
+	Finish   string        `json:"finish,omitempty"`
 	Err       error         `json:"-"`
 }
 

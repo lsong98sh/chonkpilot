@@ -341,6 +341,7 @@ func TestServerNotDrivenRegistry(t *testing.T) {
 		// publishUsage（send / done 两相）；行为由 server 包 L1 engine_usage_test 覆盖，
 		// 前端消费 = UsageRing / useLlmUsage。本套件不驱动逐 step 用量事件 → 仍登记。
 		{"session-usage", "生产者 = engine_turn.go publishUsage（send/done）；行为由 server 包 L1 engine_usage_test 覆盖；前端消费 = UsageRing / useLlmUsage"},
+		{"session-cost", "生产者 = server cost.go reportStepCost（B6：需启用 CostPolicy / prj cost.prices）；行为由 server 包 cost_test.go 覆盖"},
 	}
 	declared := c.byTopic()
 	registered := map[string]bool{}

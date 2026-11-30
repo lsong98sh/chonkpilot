@@ -22,7 +22,8 @@
     "timeout_sec": 120,
     "category": "history",
     "origin": "builtin",
-    "pre_hook_subject": "history-pre-tool-hook"
+    "pre_hook_subject": "history-pre-tool-hook",
+    "pre_hook_scope": "global"
   },
   "config": { "scope": "plugin" },
   "permissions": {

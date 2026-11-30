@@ -39,6 +39,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import tempfile
 import threading
 import time
 import urllib.request
@@ -1178,7 +1179,7 @@ def prjusr_root(work_dir, home=None):
 
 def start_gui(port=None, work_dir=None, data_dir=None, home=None, exe=None,
               ready_timeout=90, extra_args=(), no_window=True, plugin_addr=None,
-              ensure_spec=True, env_overrides=None):
+              ensure_spec=True, env_overrides=None, isolated_instance=False):
     """自起 GUI（未给 port 则取空闲端口）；登记为结束时回收。
 
     `data_dir` 参数**已废弃**（GUI 无 `--data-dir` 启动参数，2026-10-25 删除）：传了也忽略，
@@ -1196,7 +1197,9 @@ def start_gui(port=None, work_dir=None, data_dir=None, home=None, exe=None,
     # 向导自动弹出测试点显式 ensure_spec=False（保持 work-dir 未初始化）。
     if ensure_spec:
         ensure_project_spec(work_dir)
-    cmd = [exe or resolve_gui_exe(), "--test-port=%d" % port, "--work-dir=%s" % work_dir]
+    # --no-tray：测试实例不注册通知区图标（否则用户 app + 测试 app 会看到两个托盘图标；
+    # 强杀测试进程还会留下 ghost 图标）。产品行为不变，仅测试隔离。
+    cmd = [exe or resolve_gui_exe(), "--test-port=%d" % port, "--work-dir=%s" % work_dir, "--no-tray"]
     cmd.extend(extra_args)
     # 插件桥地址一实例一份（BRIDGE-2 测试隔离）：WS 统一后默认给 `ws://127.0.0.1:<free>/ws`
     # （宿主按该地址监听并回写 `CHONK_PLUGIN_LISTEN` 给插件）；显式给 plugin_addr 时原样使用（只收 ws://）。
@@ -1209,6 +1212,14 @@ def start_gui(port=None, work_dir=None, data_dir=None, home=None, exe=None,
     plugin_uds = addr if "token=" in addr else addr + sep + "token=" + token
     env = dict(os.environ)
     env.pop("CHONK_PLUGIN_UDS", None)
+    # 整机级单例（2026-11-28）：默认实例占用全局 socket；同一次测试里**并行启动**的隔离实例
+    # 必须显式指向独立实例目录（CHONKPILOT_INSTANCE_DIR），否则会被主实例判重。
+    env.pop("CHONKPILOT_INSTANCE_DIR", None)
+    if isolated_instance:
+        base = home or os.path.join(tempfile.gettempdir(), "chonkpilot-e2e")
+        inst_dir = os.path.join(base, ".instance-%d-%s" % (port, secrets.token_hex(3)))
+        os.makedirs(inst_dir, exist_ok=True)
+        env["CHONKPILOT_INSTANCE_DIR"] = inst_dir
     env.update(plugin_env)
     if env_overrides:
         env.update({str(k): str(v) for k, v in env_overrides.items()})
@@ -1216,6 +1227,16 @@ def start_gui(port=None, work_dir=None, data_dir=None, home=None, exe=None,
         os.makedirs(home, exist_ok=True)
         env["USERPROFILE"] = home   # Go os.UserHomeDir() 在 Windows 取 USERPROFILE
         env["HOME"] = home
+        # 平台数据根隔离（B7）：宿主 `pluginDataRoot` = `%LOCALAPPDATA%\chonkpilot`（插件 logs/config/
+        # 自身状态如 crontab 任务表、history 开启态），默认工作目录 = `%APPDATA%\chonkpilot\workspace`
+        # （最近项目）。只隔离 USERPROFILE 会跨轮复用这些路径 → 上一轮的任务/插件状态泄漏到下一轮。
+        # 把两者一并指向本轮独立 home（目录按需创建），保证「每轮 = 全新安装态」且不写机器真实目录。
+        appdata = os.path.join(home, "AppData", "Roaming")
+        localappdata = os.path.join(home, "AppData", "Local")
+        os.makedirs(appdata, exist_ok=True)
+        os.makedirs(localappdata, exist_ok=True)
+        env["APPDATA"] = appdata
+        env["LOCALAPPDATA"] = localappdata
     flags = (CREATE_NO_WINDOW if no_window else 0) | ABOVE_NORMAL_PRIORITY_CLASS
     proc = subprocess.Popen(cmd, cwd=os.path.dirname(cmd[0]), env=env, creationflags=flags)
     res = ProcResource(proc=proc, name="gui:%d" % port, port=port)

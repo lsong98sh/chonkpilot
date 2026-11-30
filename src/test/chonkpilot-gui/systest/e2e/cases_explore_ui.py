@@ -2,36 +2,79 @@
 """`seeded` 阶段测试点 ㉛：**资源面板四段 + 扩展页五子 tab + 知识树 + 原语面板**
 （迁移自 run_explore_kb C1–C4）。
 
-* 分段按钮 = 项目 / 会话 / 记忆 / 扩展（顺序固定；无旧「知识库/工具」一级分段）；
-* `.explorer-body` 四个实例、`v-show` 恰一个可见；扩展页 5 子 tab + 级别选择器 + 唯一知识树；
+* 左侧 = 5 个独立 view 的固定页签（工作区/项目/会话/记忆/扩展，顺序固定；无旧「知识库/工具」）；
+* 5 个 pane、`v-show` 恰一个可见；扩展页 5 子 tab + 级别选择器 + 唯一知识树；
 * 扩展页单类型树：根行 = 类型目录，展开后仅该类型分类目录可见；
 * 工具子 tab → server → `*.tool.md`，点击打开 PrimitivePanel（预览/基本信息/摘要/参数/正文 +
   底部保存/恢复）。
 """
 
 import json
-import time
 
 from .framework import case
 
-# 2026-11-19 多 workdir：原「会话」一级段 → 「工作区」（WorkspaceTree，会话挂在工作区下）。
-SEG_LABELS = ("工作区", "项目", "记忆", "扩展")
+# 2026-11-28：左侧 = layout fixed-tabs 叶子（leaf_file）里的 5 个独立 view 页签。
+LEFT_LEAF = '.layout-leaf[data-leaf-id="leaf_file"]'
+# v10：扩展区 5 个独立 view 由子布局 extension-layout 承载（右侧排列、仅图标）
+EXT_LEAF = '.layout-leaf[data-leaf-id="extension_root"]'
+TAB_SEL = LEFT_LEAF + ' > .leaf-main > .leaf-content > .tabbed > .tabbar .tab[data-tab-key]'
+MODE_VIEW = {
+    "workspaces": "workspace",
+    "project": "filetree",
+    "sessions": "sessions",
+    "memory": "memory",
+    "extensions": "extensions",
+}
+TAB_LABELS = {
+    "workspace": ("工作区", "Workspaces"),
+    "filetree": ("项目", "Project"),
+    "sessions": ("会话", "Sessions"),
+    "memory": ("记忆", "Memory"),
+    "extensions": ("扩展", "Extensions"),
+}
 
 
-def _segs(env):
-    return env.jsj("JSON.stringify([...document.querySelectorAll('.explorer-seg-btn')]"
-                   ".map(n=>({t:n.textContent.trim(),a:n.classList.contains('active')})))") or []
+def _tabs(env):
+    return env.jsj(
+        "JSON.stringify([...document.querySelectorAll(%s)].map(n=>({"
+        "k:n.dataset.tabKey||'',"
+        "t:(n.querySelector('.tab-txt')?.textContent||'').trim()||n.title||'',"
+        "a:n.classList.contains('active')})))" % json.dumps(TAB_SEL)
+    ) or []
+
+
+def _active_view(env):
+    for t in _tabs(env):
+        if t.get("a"):
+            return str(t.get("k") or "").split("|")[0]
+    return ""
 
 
 def _switch(env, mode, ext=None):
     payload = {"mode": mode}
     if ext:
         payload["ext"] = ext
+    view = MODE_VIEW.get(mode, mode)
     env.js("window.mq.emit('filetree-mode-select', %s); 'ok'" % json.dumps(payload))
-    want = {"extensions": ("扩展", "Extensions"), "project": ("项目", "Project")}[mode]
-    return env.wait(lambda: True if any(
-        s.get("a") and any(x in (s.get("t") or "") for x in want) for s in _segs(env))
-        else None, "切换到 %s" % mode, timeout=15)
+    return env.wait(lambda: True if _active_view(env) == view else None,
+                    "切换到 %s" % mode, timeout=15)
+
+
+def _ext_tabs(env):
+    """扩展区 5 个固定页签（数据身份 = data-view-key ext-*）"""
+    return env.jsj(
+        "JSON.stringify([...document.querySelectorAll(%s)].map(n=>({"
+        "k:n.dataset.viewKey||'',"
+        "t:(n.querySelector('.tab-txt')?.textContent||'').trim()||n.title||'',"
+        "a:n.classList.contains('active')})))" % json.dumps(EXT_LEAF + ' > .leaf-main > .leaf-content > .tabbed > .tabbar .tab[data-view-key^="ext-"]')
+    ) or []
+
+
+def _ext_active(env):
+    for t in _ext_tabs(env):
+        if t.get("a"):
+            return str(t.get("k") or "")
+    return ""
 
 
 def _kb_rows(env):
@@ -49,7 +92,7 @@ def _ensure_root(env):
     return env.js("""(()=>{const els=[...document.querySelectorAll(
       '.knowledge-tree .tree-row.is-dir')].filter(n=>n.offsetParent!==null);
       if(!els.length)return 'no-root';const r=els[0];
-      if(r.querySelector('.arrow-icon.expanded'))return 'ok';
+      if(r.getAttribute('data-expanded')==='true')return 'ok';
       const a=r.querySelector('.arrow');
       (a||r).dispatchEvent(new MouseEvent('click',{bubbles:true}));return 'ok';})()""")
 
@@ -70,71 +113,59 @@ def _click_file(env, name):
       return 'ok';})()""" % json.dumps(name))
 
 
-@case("S-EXPLORE-01", "知识库", "资源面板四段/扩展五子 tab/单类型知识树/原语面板五页签",
+@case("S-EXPLORE-01", "知识库", "左侧五页签/扩展五子 tab/单类型知识树/原语面板五页签",
       stage="seeded", order=334, fp="左侧资源面板 · run_explore_kb C1–C4",
-      desc="分段 = 工作区/项目/记忆/扩展（顺序固定，无旧知识库/工具一级段）；4 个 explorer-body 且仅 1 个"
-           "可见；扩展页 5 子 tab + 级别按钮 + 唯一知识树；知识/技能单类型树根与分类目录；工具树根存在"
-           "（app 级工具面为 0，D-71）；点开原语 → 预览/基本信息/摘要/参数/正文 + 保存/恢复。")
+      desc="左侧 = 5 个独立 view 的固定页签（工作区/项目/会话/记忆/扩展，顺序固定，无旧知识库/工具）；"
+           "5 个 pane 且仅 1 个可见；扩展页 5 子 tab + 级别按钮 + 唯一知识树；知识/技能单类型树根与分类目录；"
+           "工具树根存在（app 级工具面为 0，D-71）；点开原语 → 预览/基本信息/摘要/参数/正文 + 保存/恢复。")
 def s_explore_01(env):
-    if int(env.js("document.querySelectorAll('.explorer-seg-btn').length") or 0) < 3:
-        env.js("""(()=>{const b=[...document.querySelectorAll('button.b-btn')]
-          .find(n=>/文件树|File Tree/.test((n.getAttribute('title')||'')+(n.textContent||'')));
-          if(b)b.click();return 'ok';})()""")
-        time.sleep(1.0)
-    segs = env.wait(lambda: _segs(env) if len(_segs(env)) >= 4 else None,
-                    "资源面板分段按钮", timeout=20)
-    texts = [s.get("t") for s in segs]
-    env.check("分段含 工作区/项目/记忆/扩展",
-              all(any(lbl in (t or "") for t in texts) for lbl in SEG_LABELS), texts)
-    env.check("无旧「知识库/工具」一级分段",
-              not any((t or "").strip() in ("知识库", "工具", "Knowledge", "Tools") for t in texts),
+    tabs = env.wait(lambda: _tabs(env) if len(_tabs(env)) >= 5 else None,
+                    "左侧固定页签", timeout=20)
+    keys = [str(t.get("k") or "").split("|")[0] for t in tabs]
+    env.eq("左侧 5 个独立 view 页签（顺序固定）", keys,
+           ["workspace", "filetree", "sessions", "memory", "extensions"])
+    texts = [t.get("t") for t in tabs]
+    env.check("页签含 工作区/项目/会话/记忆/扩展",
+              all(any(lbl in (tt or "") for tt in texts) for lbl in ("工作区", "项目", "会话", "记忆", "扩展")),
               texts)
+    env.check("无旧「知识库/工具」一级页签",
+              not any((tt or "").strip() in ("知识库", "工具", "Knowledge", "Tools") for tt in texts), texts)
 
     env.check("切到扩展页", _switch(env, "extensions") is True)
-    env.check("4 个 explorer-body 且仅 1 个可见",
-              int(env.js("document.querySelectorAll('.explorer-body').length") or 0) == 4
-              and int(env.js("""[...document.querySelectorAll('.explorer-body')]
+    env.check("5 个 pane 且仅 1 个可见",
+              int(env.js("document.querySelectorAll('.layout-leaf[data-leaf-id=\"leaf_file\"] > .leaf-main > .leaf-content > .tabbed > .tab-body > .pane[data-tab-key]').length") or 0) == 5
+              and int(env.js("""[...document.querySelectorAll('.layout-leaf[data-leaf-id="leaf_file"] > .leaf-main > .leaf-content > .tabbed > .tab-body > .pane[data-tab-key]')]
                 .filter(n=>getComputedStyle(n).display!=='none').length""") or 0) == 1)
-    subs = env.jsj("JSON.stringify([...document.querySelectorAll('.ext-subtab')]"
-                   ".map(n=>n.textContent.trim()))") or []
+    subs = [t.get("t") for t in _ext_tabs(env)]
     env.eq("扩展页 5 子 tab", subs, ["知识", "技能", "工具", "命令", "智能体"])
-    env.check("扩展页级别选择器存在", env.js("!!document.querySelector('.ext-level-btn')") is True)
-    env.check("仅 1 棵知识树", int(env.js(
+    env.check("扩展页作用域选择器存在", env.js("!!document.querySelector('.ext-scope')") is True)
+    env.check("仅 1 棵知识树（lazyTabs = 首次激活才挂载）", int(env.js(
         "document.querySelectorAll('.knowledge-tree').length") or 0) == 1)
-    env.check("项目树存在", env.js("!!document.querySelector('.filetree-panel')") is True)
 
-    # 分段点击 + toggle（项目 ↔ 扩展）
-    env.js("""(()=>{const el=[...document.querySelectorAll('.explorer-seg-btn')]
-      .find(n=>/项目|Project/.test(n.textContent||''));
+    # 页签点击 + toggle（工作区 ↔ 扩展）
+    env.js("""(()=>{const el=document.querySelector('.layout-leaf[data-leaf-id="leaf_file"]'
+      + ' .tab[data-tab-key^="filetree|"]');
       if(el)el.dispatchEvent(new MouseEvent('click',{bubbles:true}));return 'ok';})()""")
-    env.wait(lambda: True if any(s.get("a") and any(
-        x in (s.get("t") or "") for x in ("项目", "Project")) for s in _segs(env)) else None,
-        "点击分段切项目", timeout=10)
-    env.check("分段点击切项目", any(s.get("a") and any(
-        x in (s.get("t") or "") for x in ("项目", "Project")) for s in _segs(env)))
-    # toggle 语义（多 workdir 后）：workspaces ↔ extensions（不再是 project ↔ extensions）。
+    env.wait(lambda: True if _active_view(env) == "filetree" else None,
+             "点击页签切项目", timeout=10)
+    env.check("页签点击切项目", _active_view(env) == "filetree")
+    env.check("项目树可见", env.js("""(()=>{const p=document.querySelector(
+      '.layout-leaf[data-leaf-id="leaf_file"] > .leaf-main > .leaf-content > .tabbed > .tab-body > .pane[data-tab-key^="filetree|"]');
+      return !!p && getComputedStyle(p).display!=='none';})()""") is True)
     env.js("window.mq.emit('filetree-mode-toggle'); 'ok'")
-    env.wait(lambda: True if any(s.get("a") and any(
-        x in (s.get("t") or "") for x in ("工作区", "Workspaces")) for s in _segs(env)) else None,
-        "toggle 切工作区", timeout=10)
-    env.check("filetree-mode-toggle 切工作区", any(s.get("a") and any(
-        x in (s.get("t") or "") for x in ("工作区", "Workspaces")) for s in _segs(env)))
+    env.wait(lambda: True if _active_view(env) == "workspace" else None, "toggle 切工作区", timeout=10)
+    env.check("filetree-mode-toggle 切工作区", _active_view(env) == "workspace")
     env.js("window.mq.emit('filetree-mode-toggle'); 'ok'")
-    env.wait(lambda: True if any(s.get("a") and any(
-        x in (s.get("t") or "") for x in ("扩展", "Extensions")) for s in _segs(env)) else None,
-        "再次 toggle 切扩展", timeout=10)
-    env.check("再次 filetree-mode-toggle 切扩展", any(s.get("a") and any(
-        x in (s.get("t") or "") for x in ("扩展", "Extensions")) for s in _segs(env)))
+    env.wait(lambda: True if _active_view(env) == "extensions" else None, "再次 toggle 切扩展", timeout=10)
+    env.check("再次 filetree-mode-toggle 切扩展", _active_view(env) == "extensions")
 
     # 单类型树：知识 / 技能
     for ext, lab, root_prefix in (("resource", "知识", ("知识", "Resources")),
                                   ("skill", "技能", ("技能", "Skill"))):
         env.js("window.mq.emit('filetree-mode-select', %s); 'ok'"
                % json.dumps({"mode": "extensions", "ext": ext}))
-        env.wait(lambda: True if any(lab in (x or "") for x in env.jsj(
-            "JSON.stringify([...document.querySelectorAll('.ext-subtab.active')]"
-            ".map(n=>n.textContent.trim()))") or []) else None,
-            "扩展子 tab %s 激活" % lab, timeout=10)
+        env.wait(lambda: True if _ext_active(env) == "ext-" + ext else None,
+                 "扩展子 tab %s 激活" % lab, timeout=10)
         rows = env.wait(lambda: _kb_rows(env) if _kb_rows(env) else None,
                         "%s 树行" % lab, timeout=20)
         env.check("%s 根行存在" % lab,
@@ -155,9 +186,7 @@ def s_explore_01(env):
     # 故 app 级工具树**按设计为空**（不再依赖旧构建残留的分类目录）。
     env.js("window.mq.emit('filetree-mode-select', %s); 'ok'"
            % json.dumps({"mode": "extensions", "ext": "tool"}))
-    env.wait(lambda: True if any("工具" in (x or "") for x in env.jsj(
-        "JSON.stringify([...document.querySelectorAll('.ext-subtab.active')]"
-        ".map(n=>n.textContent.trim()))") or []) else None, "工具子 tab 激活", timeout=10)
+    env.wait(lambda: True if _ext_active(env) == "ext-tool" else None, "工具子 tab 激活", timeout=10)
     rows = env.wait(lambda: _kb_rows(env) if _kb_rows(env) else None, "工具树行", timeout=20)
     env.check("工具树根行存在", bool(rows) and "工具" in _label(rows[0]), _label(rows[0]))
     _ensure_root(env)
@@ -169,9 +198,7 @@ def s_explore_01(env):
     # 原语面板：从「技能」树打开一个 .skill.md（app 级资源仍有文件）
     env.js("window.mq.emit('filetree-mode-select', %s); 'ok'"
            % json.dumps({"mode": "extensions", "ext": "skill"}))
-    env.wait(lambda: True if any("技能" in (x or "") for x in env.jsj(
-        "JSON.stringify([...document.querySelectorAll('.ext-subtab.active')]"
-        ".map(n=>n.textContent.trim()))") or []) else None, "技能子 tab 激活", timeout=10)
+    env.wait(lambda: True if _ext_active(env) == "ext-skill" else None, "技能子 tab 激活", timeout=10)
     _ensure_root(env)
     env.wait(lambda: True if len(_kb_rows(env)) >= 2 else None, "技能树分类", timeout=20)
     cat = next((_label(r) for r in _kb_rows(env)[1:] if r.get("d")), "")
@@ -195,22 +222,35 @@ def s_explore_01(env):
         env.check("PrimitivePanel 打开", panel is True)
         info = env.jsj("""JSON.stringify((()=>{const P=[...document.querySelectorAll('.prim-panel')]
           .find(n=>n.getBoundingClientRect().width>0);if(!P)return null;
+          const TP=P.closest('.tab-panel');const H=TP?TP.querySelector('.code-header'):null;
           return {tabs:[...P.querySelectorAll('.b-tabs-header .b-tabs-item')]
                     .map(n=>n.textContent.trim()),
-                  path:(P.querySelector('.prim-path')||{}).textContent||'',
-                  title:(P.querySelector('.prim-title')||{}).value||'',
+                  headerName:(H&&H.querySelector('.file-name')||{}).textContent||'',
+                  typeTag:(H&&H.querySelector('.file-type-tag')||{}).textContent||'',
+                  panelTypeTag:!!P.querySelector('.prim-type-tag,.prim-head'),
+                  hasPath:!!P.querySelector('.prim-path'),
+                  dataPath:String(P.dataset.path||''),
+                  hasTitleInput:!!P.querySelector('.prim-title'),
+                  hasAiFooter:!!P.querySelector('.pf-footer-ai'),
                   footer:(P.querySelector('.prim-footer')||{}).textContent||''};})())""") or {}
         tabs = info.get("tabs") or []
         env.check("原语五页签（预览/基本信息/摘要/参数或参考/正文）",
                   len(tabs) == 5 and tabs[0] == "预览" and tabs[1] == "基本信息"
                   and tabs[2] == "摘要" and tabs[3] in ("参数", "参考") and tabs[4] == "正文",
                   tabs)
-        env.check("标题路径 = 打开的原语文件",
-                  str(info.get("path") or "").endswith(str(target or "")), info.get("path"))
-        if str(info.get("title") or "").strip():
-            env.check("顶部标题非空", True, info.get("title"))
-        else:
-            env.note("原语标题", "技能原语面板顶部标题为空（工具原语才有标题输入）")
+        # 2026-11-30 用户口径：类型标签**只放预览区第一行**（.code-header），内容区不再画第二行；
+        # 顶部文件名/路径/三入口移除；AI 操作（正文/摘要）移到底部左侧。
+        env.check("类型标签只在预览第一行（面板内无第二行）",
+                  bool(str(info.get("typeTag") or "").strip())
+                  and info.get("panelTypeTag") is False, info)
+        env.check("预览第一行有文件名",
+                  bool(str(info.get("headerName") or "").strip()), info.get("headerName"))
+        env.check("顶部文件名 / 路径 / 三入口已移除",
+                  info.get("hasPath") is False and info.get("hasTitleInput") is False, info)
+        env.check("面板身份 = 打开的原语文件（data-path）",
+                  str(info.get("dataPath") or "").endswith(str(target or "")), info.get("dataPath"))
+        env.check("AI 操作在底部左侧（页签内不再有操作条）",
+                  info.get("hasAiFooter") is True, info)
         env.check("底部有保存/恢复",
                   ("保存" in str(info.get("footer") or "") or "Save" in str(info.get("footer") or ""))
                   and ("恢复" in str(info.get("footer") or "")

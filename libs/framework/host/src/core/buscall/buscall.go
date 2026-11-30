@@ -37,10 +37,11 @@ const DefaultTimeout = 3 * time.Second
 
 // envelope 是同主题应答信封（与 persist.replyID / gateway 方法面回执同形状）。
 type envelope struct {
-	ReqID  string          `json:"req_id"`
-	OK     *bool           `json:"ok"`
-	Result json.RawMessage `json:"result"`
-	Error  string          `json:"error"`
+	ReqID      string          `json:"req_id"`
+	OK         *bool           `json:"ok"`
+	Result     json.RawMessage `json:"result"`
+	Error      string          `json:"error"`
+	ErrorCodes []string        `json:"error_codes,omitempty"`
 }
 
 // reply 是一次调用的内部结果。
@@ -108,7 +109,13 @@ func (c *Client) dispatch(v *mq.Value) {
 		if msg == "" {
 			msg = "buscall: 应答失败（无 error 字段）"
 		}
-		r.err = errors.New(msg)
+		// 保留稳定错误码（与 errors 同序；首个非空 = 主错误码）：
+		// bridge / filesys 等层据此回 `error_codes`，前端 fileRequest 走 `err.code`。
+		if code := firstCode(env.ErrorCodes); code != "" {
+			r.err = &ReplyError{Msg: msg, Codes: env.ErrorCodes}
+		} else {
+			r.err = errors.New(msg)
+		}
 	}
 	select {
 	case ch <- r:
@@ -195,6 +202,28 @@ var (
 	// ErrClosed 客户端已关闭。
 	ErrClosed = errors.New("buscall: 客户端已关闭")
 )
+
+// ReplyError 是带稳定错误码的失败应答（总线信封 `{error, error_codes}`）。
+// Code() 返回首个非空码（与 errors 主错误对应），供上层 bridge 回 `error_codes`、
+// 前端 fileRequest 走 `err.code`（如 exists → 覆盖确认）。
+type ReplyError struct {
+	Msg   string
+	Codes []string
+}
+
+func (e *ReplyError) Error() string { return e.Msg }
+
+// Code 实现 codedError 接口（桥/信封据此提取稳定错误码）。
+func (e *ReplyError) Code() string { return firstCode(e.Codes) }
+
+func firstCode(codes []string) string {
+	for _, c := range codes {
+		if c != "" {
+			return c
+		}
+	}
+	return ""
+}
 
 // TimeoutError 应答超时。
 type TimeoutError struct {

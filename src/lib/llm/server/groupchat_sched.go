@@ -43,17 +43,16 @@ import (
 	"time"
 
 	"github.com/chonkpilot/chonkpilot-data/facade"
-	"github.com/lsong98sh/chonkpilot-agent/session/component"
 	"github.com/lsong98sh/chonkpilot-framework/host/core/mq"
 	"github.com/lsong98sh/chonkpilot-framework/host/core/msgkeys"
 )
 
-// 群聊机读约定常量（取值唯一来源 = 组件 `component.Group*`；保留包内别名，调用点不变）。
+// 群聊机读约定常量（取值唯一来源 = 组件 `Group*`；保留包内别名，调用点不变）。
 const (
-	groupIrrelevantMarker = component.GroupIrrelevantMarker // 「无关」判定：回复首个非空行恰为此
-	groupConvergedMarker  = component.GroupConvergedMarker  // 主 agent 判收敛：回复中单独一行
-	groupNotMetMarker     = component.GroupNotMetMarker     // 到顶终审「未达成」
-	groupAllMention       = component.GroupAllMention       // `@全体` 归一标记（`@所有人` / `@all` 亦归一为此）
+	groupIrrelevantMarker = GroupIrrelevantMarker // 「无关」判定：回复首个非空行恰为此
+	groupConvergedMarker  = GroupConvergedMarker  // 主 agent 判收敛：回复中单独一行
+	groupNotMetMarker     = GroupNotMetMarker     // 到顶终审「未达成」
+	groupAllMention       = GroupAllMention       // `@全体` 归一标记（`@所有人` / `@all` 亦归一为此）
 )
 
 // groupParticipant 是参与者（名册项；`seq` = 名单固定顺序，D3）。
@@ -289,11 +288,11 @@ func (s *Server) groupResumePlan(sc *groupSched) (int, []groupParticipant, []gro
 	if err != nil || len(res.List) == 0 {
 		return 1, nil, nil, true
 	}
-	rounds := make([]component.GroupRound, 0, len(res.List))
+	rounds := make([]GroupRound, 0, len(res.List))
 	for _, t := range res.List {
-		rounds = append(rounds, component.GroupRound{Round: t.Round, Agents: t.Agents})
+		rounds = append(rounds, GroupRound{Round: t.Round, Agents: t.Agents})
 	}
-	start, targets, prev, saveFirst := component.GroupResumePlan(
+	start, targets, prev, saveFirst := GroupResumePlan(
 		rounds, groupRows(sc.boardView()), groupMembers(sc.parts), sc.mainAgent)
 	return start, groupParticipants(targets), groupBoardMsgs(prev), saveFirst
 }
@@ -432,18 +431,18 @@ func (sc *groupSched) run(startRound, budget int, targets []groupParticipant, pr
 // roundInput 组装本轮喂给某参与者的输入（D32：上一轮发言合并成一条，按 `@` 过滤，D33）。
 // prev 为空（首轮 / 无人认领后的兜底轮）→ 喂布置任务（`opening`）。
 func (sc *groupSched) roundInput(agent string, prev []groupBoardMsg) string {
-	return component.GroupRoundInput(agent, sc.opening, groupSays(prev))
+	return GroupRoundInput(agent, sc.opening, groupSays(prev))
 }
 
 // nextTargets 由本轮发言算下一轮投递对象（D27/D32/D33）：公开条 → 全体；定向条 → 仅被 @ 者。
 // 无人认领（本轮无人发言）→ 主 agent 兜底（D5）；算不出 → 亦回落主 agent。
 func (sc *groupSched) nextTargets(spoken []groupBoardMsg) []groupParticipant {
-	return groupParticipants(component.GroupNextTargets(groupMembers(sc.parts), sc.mainAgent, groupSays(spoken)))
+	return groupParticipants(GroupNextTargets(groupMembers(sc.parts), sc.mainAgent, groupSays(spoken)))
 }
 
 // mainOnly 返回主 agent 单项（兜底，D5）；主 agent 不在名册 → nil。
 func (sc *groupSched) mainOnly() []groupParticipant {
-	return groupParticipants(component.GroupMainOnly(groupMembers(sc.parts), sc.mainAgent))
+	return groupParticipants(GroupMainOnly(groupMembers(sc.parts), sc.mainAgent))
 }
 
 // allParts 返回全部参与者（按 seq 升序副本）。
@@ -495,9 +494,9 @@ func (sc *groupSched) runWorkTurn(agent, input string) string {
 }
 
 // groupWorkSessionID 计算参与者干活子会话的**确定性 id**（跨轮复用；同一 `(群聊, agent)` 恒同 id）。
-// 实现唯一 = 组件 `component.GroupWorkSessionID`（净化 + 短哈希防碰撞）。
+// 实现唯一 = 组件 `GroupWorkSessionID`（净化 + 短哈希防碰撞）。
 func groupWorkSessionID(groupID, agent string) string {
-	return component.GroupWorkSessionID(groupID, agent)
+	return GroupWorkSessionID(groupID, agent)
 }
 
 // ── 展示板（群聊会话消息面）────────────────────────────────────────────
@@ -510,17 +509,17 @@ type groupBoardMsg struct {
 	public   bool     // 公开条（无 @ / @全体）
 }
 
-// ── 组件纯决策的类型互转（DTO 整形留宿主；语义唯一实现 = 组件 `component.Group*`）──────
+// ── 组件纯决策的类型互转（DTO 整形留宿主；语义唯一实现 = 组件 `Group*`）──────
 
-func groupMembers(parts []groupParticipant) []component.GroupMember {
-	out := make([]component.GroupMember, 0, len(parts))
+func groupMembers(parts []groupParticipant) []GroupMember {
+	out := make([]GroupMember, 0, len(parts))
 	for _, p := range parts {
-		out = append(out, component.GroupMember{Agent: p.agent, Role: p.role, Seq: p.seq})
+		out = append(out, GroupMember{Agent: p.agent, Role: p.role, Seq: p.seq})
 	}
 	return out
 }
 
-func groupParticipants(ms []component.GroupMember) []groupParticipant {
+func groupParticipants(ms []GroupMember) []groupParticipant {
 	if ms == nil {
 		return nil
 	}
@@ -531,15 +530,15 @@ func groupParticipants(ms []component.GroupMember) []groupParticipant {
 	return out
 }
 
-func groupSays(msgs []groupBoardMsg) []component.GroupSay {
-	out := make([]component.GroupSay, 0, len(msgs))
+func groupSays(msgs []groupBoardMsg) []GroupSay {
+	out := make([]GroupSay, 0, len(msgs))
 	for _, m := range msgs {
-		out = append(out, component.GroupSay{Agent: m.agent, Body: m.text, Mentions: m.mentions, Public: m.public})
+		out = append(out, GroupSay{Agent: m.agent, Body: m.text, Mentions: m.mentions, Public: m.public})
 	}
 	return out
 }
 
-func groupBoardMsgs(ms []component.GroupSay) []groupBoardMsg {
+func groupBoardMsgs(ms []GroupSay) []groupBoardMsg {
 	if ms == nil {
 		return nil
 	}
@@ -551,8 +550,8 @@ func groupBoardMsgs(ms []component.GroupSay) []groupBoardMsg {
 }
 
 // groupRows 把展示板消息视图（`data-session-history`）折成组件的原始行视图。
-func groupRows(view []map[string]any) []component.GroupRow {
-	out := make([]component.GroupRow, 0, len(view))
+func groupRows(view []map[string]any) []GroupRow {
+	out := make([]GroupRow, 0, len(view))
 	for _, m := range view {
 		raw, _ := m["mentions"].([]any)
 		mentions := make([]string, 0, len(raw))
@@ -561,7 +560,7 @@ func groupRows(view []map[string]any) []component.GroupRow {
 				mentions = append(mentions, s)
 			}
 		}
-		out = append(out, component.GroupRow{Agent: str(m["sender_agent"]), Body: str(m["content"]), Mentions: mentions})
+		out = append(out, GroupRow{Agent: str(m["sender_agent"]), Body: str(m["content"]), Mentions: mentions})
 	}
 	return out
 }
@@ -634,13 +633,13 @@ func (sc *groupSched) boardView() []map[string]any {
 // boardConclusionCounts 统计展示板上各 `sender_agent` 的**结论文数**（F2-4 断点补跑判定用）：
 // 首条消息 = 主 agent 的布置任务（`role=user`，D18/D47，**不是结论**）→ 从主 agent 计数中扣除 1。
 func (sc *groupSched) boardConclusionCounts() map[string]int {
-	return component.GroupConclusionCounts(groupRows(sc.boardView()), sc.mainAgent)
+	return GroupConclusionCounts(groupRows(sc.boardView()), sc.mainAgent)
 }
 
 // boardLastMsgs 返回展示板上各 `sender_agent` 的**末条**发言（F2-4：断点补跑重建「本轮已发生发言」）。
 // 跳过首条（= 布置任务）；按名册顺序稳定输出。
 func (sc *groupSched) boardLastMsgs() []groupBoardMsg {
-	return groupBoardMsgs(component.GroupLastSays(groupRows(sc.boardView()), groupMembers(sc.parts)))
+	return groupBoardMsgs(GroupLastSays(groupRows(sc.boardView()), groupMembers(sc.parts)))
 }
 
 // emitParticipantState 发 `subchat-participant-state`（server→client，61 §4.3；阶段 E 已登记契约）。
@@ -694,22 +693,22 @@ func (sc *groupSched) finalReview() {
 	sc.appendBoardNotice("（因达轮次上限终止，本次群聊可能未完成。可点「继续」在原线程上续跑。）")
 }
 
-// ── `@` 解析与机读判定（唯一实现 = 组件 `component.Group*`）────────────────
+// ── `@` 解析与机读判定（唯一实现 = 组件 `Group*`）────────────────
 
 // parseMentions 解析发言**末行**的 `@` 名单并归一到名册 agent（D27/D33）：
 // `@全体` / `@所有人` / `@all` → 归一为 `["全体"]`；未点名册内 → 忽略。
 func (sc *groupSched) parseMentions(text string) []string {
-	return component.GroupMentions(text, groupMembers(sc.parts))
+	return GroupMentions(text, groupMembers(sc.parts))
 }
 
 // isPublicMention 判定一条发言是否公开（无 `@` 或 `@全体` → 投给全体，D33）。
-func isPublicMention(mentions []string) bool { return component.GroupIsPublic(mentions) }
+func isPublicMention(mentions []string) bool { return GroupIsPublic(mentions) }
 
 // isGroupIrrelevant 判定参与者回复是否「无关」：首个非空行恰为「无关」（可机读约定）。
-func isGroupIrrelevant(text string) bool { return component.GroupIrrelevant(text) }
+func isGroupIrrelevant(text string) bool { return GroupIrrelevant(text) }
 
 // isGroupConverged 判定主 agent 是否判「收敛」：文本中**单独一行**为「【已收敛】」。
-func isGroupConverged(text string) bool { return component.GroupConverged(text) }
+func isGroupConverged(text string) bool { return GroupConverged(text) }
 
 // ── 发起（扩展 `subchat_open`）与「继续」────────────────────────────────
 
@@ -767,13 +766,13 @@ func groupParticipantsArg(args map[string]any) ([]facade.GroupParticipant, bool,
 }
 
 // ensureMainParticipant 保证主 agent 在名册内（D46）：不在 → 置首位（角色标注「发起者 / 兜底裁判」）。
-// 判定唯一实现 = 组件 `component.GroupEnsureMain`；本处只做 facade DTO 互转。
+// 判定唯一实现 = 组件 `GroupEnsureMain`；本处只做 facade DTO 互转。
 func ensureMainParticipant(list []facade.GroupParticipant, mainAgent string) []facade.GroupParticipant {
-	members := make([]component.GroupMember, 0, len(list))
+	members := make([]GroupMember, 0, len(list))
 	for _, p := range list {
-		members = append(members, component.GroupMember{Agent: p.Agent, Role: p.Role})
+		members = append(members, GroupMember{Agent: p.Agent, Role: p.Role})
 	}
-	out := component.GroupEnsureMain(members, mainAgent)
+	out := GroupEnsureMain(members, mainAgent)
 	res := make([]facade.GroupParticipant, 0, len(out))
 	for _, m := range out {
 		res = append(res, facade.GroupParticipant{Agent: m.Agent, Role: m.Role})

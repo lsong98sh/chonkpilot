@@ -18,7 +18,8 @@
  * 不 import `api/file.js`（宿主 IO 由装配层注入）→ 可在 node:test 直跑。
  */
 import { normalize } from '../layout-free/config/config-normalize'
-import { cloneTree } from '../layout-free/utils/layout'
+import { notifyLayoutState } from '../layout-free/deps.js'
+import { cloneTree, walk, validateLayoutGraph } from '../layout-free/utils/layout'
 
 /** 文档版本（沿用参考工程 `defaultConfig.js` 的单文档模型，结构不改）
  *
@@ -27,8 +28,53 @@ import { cloneTree } from '../layout-free/utils/layout'
  *
  * v8（2026-11-24）：顶部工具栏「配置」右侧新增「待办」菜单（宿主业务入口，`preview-tab-open`）。
  * → 见 `migrateDoc`：**逐项插入**（不整体替换），保留用户已有的栏定制。
+ *
+ * v9（2026-11-28）：左侧「工作区/项目/记忆/扩展」四分段整改为 5 个独立 view 的固定 tab 容器
+ * （workspace / filetree / sessions / memory / extensions）。
+ * → 见 `migrateDoc`：旧 `single + viewKey:'explorer'` 叶子就地改成 fixed-tabs（保留 id/尺寸）。
+ *
+ * v10（2026-11-30）：命名布局库 + layoutId 引用。
+ *   - `mainLayoutId`（主布局 id，默认 `main-layout`）+ `layouts{ id: {name, root} }`；
+ *   - `extensions` 导航页签内容改由子布局 `extension-layout` 承载（右侧排列、仅图标）；
+ *   - 迁移只补缺失项：已有 layouts / 已引用 layoutId 的页签不动。
  */
-export const DOC_VERSION = 8
+export const DOC_VERSION = 10
+
+/** 左侧导航固定页签（顺序 = 展示顺序；label/icon 由 view 定义提供）。 */
+const LEFT_NAV_VIEWS = ['workspace', 'filetree', 'sessions', 'memory', 'extensions']
+
+/** 扩展区子布局 id（v10 默认；页签内容由它承载）。 */
+export const EXTENSION_LAYOUT_ID = 'extension-layout'
+
+function leftNavTabs() {
+  return LEFT_NAV_VIEWS.map((viewKey) => (
+    viewKey === 'extensions'
+      ? { viewKey, instanceKey: null, layoutId: EXTENSION_LAYOUT_ID }
+      : { viewKey, instanceKey: null }
+  ))
+}
+
+/** 扩展区默认子布局：5 个独立视图、右侧排列、仅图标、固定集合不可关。 */
+export function extensionLayoutRoot() {
+  return {
+    id: 'extension_root',
+    type: 'leaf',
+    kind: 'fixed-tabs',
+    tabs: [
+      { viewKey: 'ext-resource', instanceKey: null },
+      { viewKey: 'ext-skill', instanceKey: null },
+      { viewKey: 'ext-tool', instanceKey: null },
+      { viewKey: 'ext-prompt', instanceKey: null },
+      { viewKey: 'ext-agent', instanceKey: null },
+    ],
+    tabPosition: 'right',
+    tabLabelMode: 'icon',
+    lazyTabs: true,
+    tabsClosable: false,
+    tabsMenu: false,
+    compactLabels: false,
+  }
+}
 
 /* ── 默认尺寸（语义命名，不复用已删除的旧配置键名）──────────── */
 const D = {
@@ -74,7 +120,19 @@ export function defaultLayoutDoc() {
     'split_left_top',
     'row',
     [
-      leaf('leaf_file', 'explorer', { minWidth: D.explorerMin, maxWidth: D.explorerMax }),
+      {
+        id: 'leaf_file',
+        type: 'leaf',
+        kind: 'fixed-tabs',
+        tabs: leftNavTabs(),
+        tabPosition: 'top',
+        // 左侧导航是固定集合：不可关、无页签右键菜单；窄宽度时文字放不下→只显图标。
+        tabsClosable: false,
+        tabsMenu: false,
+        compactLabels: true,
+        minWidth: D.explorerMin,
+        maxWidth: D.explorerMax,
+      },
       leaf('leaf_preview', 'preview', { minWidth: D.previewMin, flex: 1 }),
     ],
     ratio([D.explorerWidth, D.previewMin]),
@@ -100,6 +158,10 @@ export function defaultLayoutDoc() {
 
   return {
     version: DOC_VERSION,
+    mainLayoutId: 'main-layout',
+    layouts: {
+      [EXTENSION_LAYOUT_ID]: { name: '扩展区', root: extensionLayoutRoot() },
+    },
     layout: body,
     topToolbar: chonkTopToolbar(),
     statusbar: chonkStatusbar(),
@@ -153,13 +215,12 @@ function barWith(items) {
  */
 
 /**
- * 「待办」菜单条目（v8 新增）：默认栏与 `migrateDoc` 共用**同一份定义**。
+ * 「待办」条目（2026-11-29）：**图标 + 文字按钮**（不是下拉菜单）→ 点击直接在预览区打开待办页。
  * 只引用既有宿主主题 `preview-tab-open`（不新增主题）；业务页由主仓 `CodeView` 承载。
  */
 function todoMenuItem() {
-  return barMenu('tb_todo', 'left', '待办', 'list-checks', [
-    menuLeaf('tb_todo_open', '打开待办面板', 'list-checks', pmq('preview-tab-open', { kind: 'todo' })),
-  ], { style: 'icon-text', tooltip: '待办' })
+  return barButton('tb_todo', 'left', '待办', 'list-checks',
+    pmq('preview-tab-open', { kind: 'todo' }), { style: 'icon-text', tooltip: '待办' })
 }
 
 export function chonkTopToolbar() {
@@ -269,7 +330,10 @@ export function parseFreeDoc(raw) {
   }
   if (!obj || typeof obj !== 'object' || !obj.layout) return null
   try {
-    return normalize(migrateDoc(obj))
+    const doc = normalize(migrateDoc(obj))
+    // v10：命名布局图（悬空/环/重复引用/重复节点 id）不合法 → 视为坏文档，回落默认。
+    if (!validateLayoutGraph(doc).ok) return null
+    return doc
   } catch {
     return null
   }
@@ -288,11 +352,17 @@ export function parseFreeDoc(raw) {
  *   顶部工具栏「配置」右侧新增「待办」菜单 → **逐项插入**（v7 及以后的存档只缺这一条，
  *   整体替换会丢掉用户已有的栏定制）：已有 `tb_todo` 不动；插入点为 `tb_settings` 之后；
  *   用户删过配置菜单（找不到插入点）→ 追加到栏尾。
+ *
+ * v9（2026-11-28）：
+ *   旧 `single + viewKey:'explorer'` 叶子 → 5 页签 fixed-tabs（保留 id / 尺寸 / flex）。
+ *   幂等：非 explorer 叶子与已是 tab 容器的叶子不动。
  */
 export function migrateDoc(obj) {
   const doc = cloneTree(obj)
   const v = Number(doc.version) || 0
   if (v >= DOC_VERSION) {
+    if (!doc.mainLayoutId) doc.mainLayoutId = 'main-layout'
+    if (!doc.layouts || typeof doc.layouts !== 'object') doc.layouts = {}
     doc.version = DOC_VERSION
     return doc
   }
@@ -313,6 +383,39 @@ export function migrateDoc(obj) {
       else items.push(item)
     }
   }
+  // v9：旧 explorer 单叶 → 左侧导航固定 tab 容器（保留 id/min/max/flex 等用户尺寸）。
+  if (v < 9) {
+    walk(doc.layout, (node) => {
+      if (!node || node.type !== 'leaf') return
+      const kind = node.kind || 'single'
+      if (kind !== 'single' || node.view?.viewKey !== 'explorer') return
+      node.kind = 'fixed-tabs'
+      node.tabs = leftNavTabs()
+      node.tabPosition = 'top'
+      node.tabsClosable = false
+      node.tabsMenu = false
+      node.compactLabels = true
+      delete node.view
+    })
+  }
+  // v10：命名布局库 + 扩展区子布局（只补缺失项，幂等）。
+  if (v < 10) {
+    if (!doc.mainLayoutId) doc.mainLayoutId = 'main-layout'
+    if (!doc.layouts || typeof doc.layouts !== 'object') doc.layouts = {}
+    if (!doc.layouts[EXTENSION_LAYOUT_ID]) {
+      doc.layouts[EXTENSION_LAYOUT_ID] = { name: '扩展区', root: extensionLayoutRoot() }
+    }
+    walk(doc.layout, (node) => {
+      if (!node || node.type !== 'leaf' || !Array.isArray(node.tabs)) return
+      for (const tab of node.tabs) {
+        if (tab && tab.viewKey === 'extensions' && !tab.layoutId) {
+          tab.layoutId = EXTENSION_LAYOUT_ID
+        }
+      }
+    })
+  }
+  if (!doc.mainLayoutId) doc.mainLayoutId = 'main-layout'
+  if (!doc.layouts || typeof doc.layouts !== 'object') doc.layouts = {}
   doc.version = DOC_VERSION
   return doc
 }
@@ -345,6 +448,8 @@ export function applyDocToConfig(config, doc) {
   config.savedJson = JSON.stringify(snapshot, null, 2)
   config.dirty = false
   config.messages = []
+  // 布局文档被采用（启动恢复 / 档案切换 / 编辑器保存后应用）→ 通知外部观察者
+  notifyLayoutState('layout-applied', { layout_id: snapshot.mainLayoutId })
   return true
 }
 

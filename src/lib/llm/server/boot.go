@@ -329,6 +329,15 @@ func (s *Server) Stop() {
 	if s.taskLayer != nil {
 		s.taskLayer.Stop()
 	}
+	// 计费 store：缓冲型持久实现（runtimecache.CostStore）在停机前落库，避免最后一批
+	// step 记录随进程退出丢失。内存默认实现无 Flush（零影响）。
+	if s.opts.CostStore != nil {
+		if f, ok := s.opts.CostStore.(interface{ Flush() error }); ok {
+			if err := f.Flush(); err != nil {
+				logf("[chonkpilot-server] 计费 store 关停 flush 失败: %v\n", err)
+			}
+		}
+	}
 	if s.data != nil && !s.dataExternal {
 		s.data.Stop()
 	}

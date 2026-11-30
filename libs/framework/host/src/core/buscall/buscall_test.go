@@ -88,6 +88,39 @@ func TestCallErrorReply(t *testing.T) {
 	}
 }
 
+// codedTestErr 模拟 filesys mapErr：error 文本 + 稳定 code。
+type codedTestErr struct{}
+
+func (codedTestErr) Error() string { return "target already exists" }
+func (codedTestErr) Code() string  { return "exists" }
+
+// TestErrorReplyCarriesCode：总线自动回执必须把 Code() 带进 error_codes，
+// buscall 还原为 *ReplyError（bridge 据此回 error_codes，前端 err.code='exists'）。
+func TestErrorReplyCarriesCode(t *testing.T) {
+	bus, err := mq.New(mq.Options{})
+	if err != nil {
+		t.Fatalf("mq.New: %v", err)
+	}
+	defer bus.Close()
+	_, err = bus.On("data-coded-fail", 0, func(_ context.Context, _ string, v *mq.Value) error {
+		v.Errors = append(v.Errors, codedTestErr{})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	c := New(bus)
+	defer c.Close()
+	_, err = c.Call(context.Background(), "data-coded-fail", map[string]any{"x": 1})
+	re, ok := err.(*ReplyError)
+	if !ok {
+		t.Fatalf("want *ReplyError, got %T %v", err, err)
+	}
+	if re.Code() != "exists" || re.Error() != "target already exists" {
+		t.Fatalf("ReplyError = %+v", re)
+	}
+}
+
 func TestCallTimeout(t *testing.T) {
 	bus, err := mq.New(mq.Options{})
 	if err != nil {

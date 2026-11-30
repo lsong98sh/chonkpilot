@@ -43,8 +43,10 @@ test('SessionChat：头部按钮可见性 = 运行中轮次，文案走 i18n', (
 
 test('SessionChat：runningTurn 由 tasks 运行态快照派生（turn_id 优先，缺失回落 llm 节点）', () => {
   const vue = read('views/tasks/SessionChat.vue')
-  assert.match(vue, /const \{ refresh: refreshTasks, activeTasks, confirmTurnCancel \} = useTaskView\(\)/,
-    '须从 useTaskView 取 activeTasks / confirmTurnCancel')
+  assert.match(vue, /const \{ refresh: refreshTasks, activeTasks, confirmTurnCancel, nodeBySession \} = useTaskView\(\)/,
+    '须从 useTaskView 取 activeTasks / confirmTurnCancel / nodeBySession')
+  assert.doesNotMatch(vue, /nodes\.value/, 'nodes 是 reactive Map（非 ref）；按 .value 读会得到 undefined')
+  assert.match(vue, /nodeBySession\(sessionId\.value\)/, '会话节点须走共享 sessionNodeIndex（O(1)）')
   assert.match(vue, /const runningTurn = computed\(\(\) => \{/, '须定义 runningTurn computed')
   const body = (vue.match(/const runningTurn = computed\(\(\) => \{([\s\S]*?)\n\}\)/) || [])[1]
   assert.ok(body, '未找到 runningTurn 实现')

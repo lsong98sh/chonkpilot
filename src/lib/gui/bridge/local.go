@@ -43,13 +43,50 @@ func callOpenInConsole(b *Bridge, ctx context.Context, params []json.RawMessage)
 	if len(params) > 0 {
 		_ = json.Unmarshal(params[0], &path)
 	}
+	shell := ""
+	if len(params) > 1 {
+		_ = json.Unmarshal(params[1], &shell)
+	}
 	dir := consoleDir(path, b.workDir)
-	cmd := consoleCmd(dir)
+	cmd := consoleCmd(dir, shell)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("open console: %w", err)
 	}
 	_ = cmd.Process.Release()
 	return json.Marshal(map[string]string{"code": "OK", "path": dir})
+}
+
+// beginSelectDir / endSelectDir 保证同一窗口同时最多一个原生目录框。
+func (b *Bridge) beginSelectDir() bool {
+	b.selectDirMu.Lock()
+	defer b.selectDirMu.Unlock()
+	if b.selectDirBusy {
+		return false
+	}
+	b.selectDirBusy = true
+	return true
+}
+
+func (b *Bridge) endSelectDir() {
+	b.selectDirMu.Lock()
+	b.selectDirBusy = false
+	b.selectDirMu.Unlock()
+}
+
+// runSelectDir 在后台线程弹出 owner-modal 目录框，选完发两段式结果事件。
+// owner = 主窗口 HWND：对话框归主窗口所有 → 前置 + 主窗口禁用（不可输入/不可切页签）。
+func (b *Bridge) runSelectDir(req map[string]json.RawMessage) {
+	defer b.endSelectDir()
+	selected, err := folder.PickFolderWithOwner("Select Project Directory", b.hwnd)
+	if err != nil {
+		b.emitSelectedDir(req, "", "error")
+		return
+	}
+	status := "cancelled"
+	if selected != "" {
+		status = "ok"
+	}
+	b.emitSelectedDir(req, selected, status)
 }
 
 // consoleDir 解析「打开控制台」的目标目录：文件 → 其所在目录；目录 → 自身；
@@ -68,10 +105,15 @@ func consoleDir(path, workDir string) string {
 	return dir
 }
 
-// consoleCmd 构造「在 dir 打开新控制台窗口」的命令：dir 作为**子进程工作目录**（而非命令行
-// 参数），避免 cmd 二次解析导致的命令注入。Windows 侧以 CREATE_NEW_CONSOLE 分配新控制台窗口。
-func consoleCmd(dir string) *exec.Cmd {
-	cmd := exec.Command("cmd")
+// consoleCmd 构造「在 dir 打开新终端窗口」的命令：dir 作为**子进程工作目录**（而非命令行
+// 参数），避免二次解析导致的命令注入。Windows 侧以 CREATE_NEW_CONSOLE 分配新控制台窗口。
+// shell = "powershell" → powershell.exe；其它/空 → cmd（白名单，非法值静默回落 cmd）。
+func consoleCmd(dir, shell string) *exec.Cmd {
+	exe := "cmd"
+	if strings.EqualFold(strings.TrimSpace(shell), "powershell") {
+		exe = "powershell.exe"
+	}
+	cmd := exec.Command(exe)
 	cmd.Dir = dir
 	cmd.SysProcAttr = newConsoleProcAttr()
 	return cmd
@@ -489,7 +531,7 @@ func callOpenDir(b *Bridge, ctx context.Context, params []json.RawMessage) ([]by
 // 返回 `{path}`（取消 → `{path:null}`）；由 guimsg.go 的 `select-dir` 用例包成
 // 两段式结果事件 `gui.selected-dir{widget_id, status, path?}`（61 §1，🆕 2026-10-09）。
 func callOpenDirDialog(b *Bridge, ctx context.Context, params []json.RawMessage) ([]byte, error) {
-	selected, err := folder.PickFolder("Select Project Directory")
+	selected, err := folder.PickFolderWithOwner("Select Project Directory", b.hwnd)
 	if err != nil {
 		return nil, fmt.Errorf("pick folder: %w", err)
 	}

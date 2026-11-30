@@ -260,6 +260,9 @@ type SessionAPI interface {
 	// SessionNotifyUnreadSet 写任务完成通知的未读水位（append-notice 置未读 / 激活会话置已读）。
 	SessionNotifyUnreadSet(req SessionNotifyUnreadSetRequest) (SessionNotifyUnreadSetResponse, error)
 
+	// SessionMetaSet 写会话归档/置顶标记（dialogs 目录行；nil = 不改该字段）。
+	SessionMetaSet(req SessionMetaSetRequest) (SessionMetaSetResponse, error)
+
 	// SessionActiveGet 读「当前活动会话」（失效 → 回落最近活动顶层会话）。
 	SessionActiveGet(req SessionActiveGetRequest) (SessionActiveGetResponse, error)
 

@@ -792,6 +792,10 @@ type mapErr map[string]string
 
 func (e mapErr) Error() string { return e["message"] }
 
+// Code 暴露稳定错误码（61 契约；前端 fileRequest 据此走 `err.code` 分支，
+// 如 exists → 覆盖确认框）。错误信封同时保留 `errors` 字符串与可选 `error_codes`。
+func (e mapErr) Code() string { return e["code"] }
+
 func mapError(code, message string) error {
 	return mapErr{"code": code, "message": message}
 }

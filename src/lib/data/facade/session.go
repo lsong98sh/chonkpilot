@@ -78,6 +78,16 @@ type Session struct {
 	// NotifyUnread = 该对话有**未读任务完成通知**（crontab append-notice 写 dialogs 未读水位；
 	// 用户切到该会话（active-set）即已读）。仅 true 才写键，旧客户端不受影响。
 	NotifyUnread bool `json:"notify_unread,omitempty"`
+	// Pinned / Archived 是工作区「置顶 / 归档」（prjusr dialogs 目录行；允许多个置顶）。
+	Pinned   bool `json:"pinned,omitempty"`
+	Archived bool `json:"archived,omitempty"`
+	// LastStatus 是主会话最近一轮终态（complete/incomplete/error/interrupted/running）；
+	// 空 = 旧行/从未终态。
+	LastStatus string `json:"last_status,omitempty"`
+	// IdleUnread = 正常终态后用户尚未查看（dialogs idle_at > idle_read_at；点击会话即清）。
+	IdleUnread bool `json:"idle_unread,omitempty"`
+	// UserActivityAt 是用户最近发消息时间（RFC3339；列表排序键，agent/任务/通知不刷新）。
+	UserActivityAt string `json:"user_activity_at,omitempty"`
 	// Kind 会话类型标识（空 = 普通顶层会话；取值见 SessionKind* 常量）。**仅非空才落库**，
 	// 故普通顶层会话行形状与既有逐字节一致。
 	// **读侧回退口径**：行缺该键（历史数据）且 ParentID 非空 ⇒ 视为 SessionKindSubSession。
@@ -117,6 +127,8 @@ type SessionListRequest struct {
 	InstanceID string `json:"instance_id"`
 	// Scope 实例数据根（可选；语义同 SnapshotGetRequest.Scope：供本进程尚未登记该实例时自登记）。
 	Scope Scope `json:"scope,omitempty"`
+	// IncludeArchived 是否把已归档会话一并返回（缺省 false：与旧列表行为一致）。
+	IncludeArchived bool `json:"include_archived,omitempty"`
 }
 
 // SessionListResponse 是会话列表读出参（仅顶层会话，按最近活动降序）。
@@ -238,6 +250,24 @@ type SessionActiveSetRequest struct {
 // SessionActiveSetResponse 是「当前活动会话」写出参。
 type SessionActiveSetResponse struct {
 	// OK 是否成功（失败走 error）。
+	OK bool `json:"ok"`
+}
+
+// SessionMetaSetRequest 是会话「归档 / 置顶」标记写入参（nil = 不改该字段）。
+//
+// 落 prjusr `dialogs` 目录行（archived_at / pinned_at）。归档运行中会话前，调用方应先发
+// llm-cancel 优雅结束当前轮次（本方法不主动取消运行态）。
+type SessionMetaSetRequest struct {
+	InstanceID string `json:"instance_id"`
+	Scope      Scope  `json:"-"`
+	SessionID  string `json:"session_id,omitempty"`
+	DialogID   string `json:"dialog_id,omitempty"`
+	Archived   *bool  `json:"archived,omitempty"`
+	Pinned     *bool  `json:"pinned,omitempty"`
+}
+
+// SessionMetaSetResponse 是归档/置顶写出的结果。
+type SessionMetaSetResponse struct {
 	OK bool `json:"ok"`
 }
 

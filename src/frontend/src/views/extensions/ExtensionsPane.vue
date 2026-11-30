@@ -7,21 +7,18 @@
        MQ 零新增：子 tab 复用 filetree-mode-select（payload 增可选 ext 字段），
        级别复用 kb-level-select（payload {kind}）。 -->
   <div class="extensions-pane">
-    <div class="ext-subtabs">
-      <span
-        v-for="tab in SUBTABS"
-        :key="tab.key"
-        class="ext-subtab"
-        :class="{ active: subTab === tab.key }"
-        :title="t(tab.label)"
-        v-mq:[EventNames.filetreeModeSelect].click="{ mode: 'extensions', ext: tab.key }"
-      >{{ t(tab.label) }}</span>
-      <span class="ext-subtabs-spacer" />
-      <Popover placement="bottom-end" :width="120">
+    <!-- 左侧竖排图标栏（2026-11-29）：顶部 = 作用域（级别）+ 下拉三角；下方 = 5 个页签图标。
+         作用域仍复用既有 kb-level-select；页签仍复用 filetree-mode-select{ext}（零新增主题）。 -->
+    <div class="ext-rail">
+      <Popover placement="bottom-start" :width="132">
         <template #reference>
-          <span class="ext-level-btn" :title="t('fileTree.level_label')">
-            {{ t('fileTree.level_label') }}：{{ t('fileTree.kb_level_' + level) }}
-          </span>
+          <button type="button" class="ext-scope" :title="t('fileTree.scope_label')">
+            <span class="ext-scope-k">{{ t('fileTree.scope_label') }}</span>
+            <span class="ext-scope-v">
+              {{ t('fileTree.kb_level_' + level) }}
+              <Icon name="chevron-down" :size="11" />
+            </span>
+          </button>
         </template>
         <div
           v-for="lv in LEVELS"
@@ -31,6 +28,22 @@
           v-mq:[EventNames.kbLevelSelect].click="{ kind: lv.kind }"
         >{{ t(lv.label) }}</div>
       </Popover>
+      <div class="ext-tabs-v">
+        <button
+          v-for="tab in SUBTABS"
+          :key="tab.key"
+          type="button"
+          class="ext-tab"
+          :class="{ active: subTab === tab.key }"
+          :title="t(tab.label)"
+          :data-ext-tab="tab.key"
+          v-mq:[EventNames.filetreeModeSelect].click="{ mode: 'extensions', ext: tab.key }"
+          @click="setSubTab(tab.key)"
+        >
+          <Icon :name="tab.icon" :size="17" />
+          <span class="ext-tab-label">{{ t(tab.label) }}</span>
+        </button>
+      </div>
     </div>
     <div class="ext-body">
       <KnowledgeTree
@@ -49,6 +62,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import Icon from '@ckfw/components/icon/Icon.vue'
 import KnowledgeTree from '../filetree/KnowledgeTree.vue'
 import { Popover } from '@ckfw/components/ui/index.js'
 import mq from '@ckfw/utils/mq.js'
@@ -61,11 +75,11 @@ const { t } = useI18n()
 // 5 子 tab：知识(resources) / 技能(skills) / 工具(tools) / 命令(prompts) / 智能体(agents)
 // kinds = 该子 tab 的类型范围（交 KnowledgeTree 过滤）；label = 标题/子 tab 文案；empty = 空态文案。
 const SUBTABS = [
-  { key: 'resource', label: 'fileTree.ext_tab_resource', empty: 'fileTree.kb_empty', kinds: ['resource'] },
-  { key: 'skill', label: 'fileTree.ext_tab_skill', empty: 'fileTree.kb_empty', kinds: ['skill'] },
-  { key: 'tool', label: 'fileTree.ext_tab_tool', empty: 'fileTree.kb_empty', kinds: ['tool'] },
-  { key: 'prompt', label: 'fileTree.ext_tab_prompt', empty: 'fileTree.kb_empty', kinds: ['prompt'] },
-  { key: 'agent', label: 'fileTree.ext_tab_agent', empty: 'fileTree.kb_empty', kinds: ['agent'] },
+  { key: 'resource', label: 'fileTree.ext_tab_resource', empty: 'fileTree.kb_empty', kinds: ['resource'], icon: 'book-open' },
+  { key: 'skill', label: 'fileTree.ext_tab_skill', empty: 'fileTree.kb_empty', kinds: ['skill'], icon: 'sparkles' },
+  { key: 'tool', label: 'fileTree.ext_tab_tool', empty: 'fileTree.kb_empty', kinds: ['tool'], icon: 'wrench' },
+  { key: 'prompt', label: 'fileTree.ext_tab_prompt', empty: 'fileTree.kb_empty', kinds: ['prompt'], icon: 'terminal' },
+  { key: 'agent', label: 'fileTree.ext_tab_agent', empty: 'fileTree.kb_empty', kinds: ['agent'], icon: 'bot' },
 ]
 
 // 四级级别（系统/用户/项目/项目私有）
@@ -118,52 +132,81 @@ defineExpose({
 .extensions-pane {
   height: 100%;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   min-width: 0;
   background: var(--bg-primary);
 }
-.ext-subtabs {
+/* 左侧竖排图标栏：顶部作用域选择 + 5 页签（图标在上、文案在下） */
+.ext-rail {
+  flex: none;
+  width: 76px;
   display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px 6px;
-  flex-shrink: 0;
-  border-bottom: 1px solid var(--border);
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 4px;
+  border-right: 1px solid var(--border);
   background: var(--bg-tertiary);
+  overflow-y: auto;
 }
-.ext-subtab {
-  padding: 2px 8px;
-  font-size: 12px;
-  line-height: 18px;
-  border-radius: 4px;
-  cursor: pointer;
-  color: var(--text-secondary);
-  user-select: none;
-}
-.ext-subtab:hover {
-  background: var(--bg-hover, rgba(0, 0, 0, 0.05));
-}
-.ext-subtab.active {
-  background: var(--accent-bg);
-  color: var(--accent, #409eff);
-  font-weight: 600;
-}
-.ext-subtabs-spacer {
-  flex: 1;
-}
-.ext-level-btn {
-  font-size: 12px;
-  line-height: 18px;
-  padding: 2px 8px;
-  border-radius: 4px;
-  cursor: pointer;
-  color: var(--text-secondary);
-  user-select: none;
+.ext-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 4px 6px;
   border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  text-align: left;
 }
-.ext-level-btn:hover {
+.ext-scope:hover {
   color: var(--accent);
   border-color: var(--accent);
+}
+.ext-scope-k {
+  font-size: 10px;
+  color: var(--text-muted, var(--text-secondary));
+}
+.ext-scope-v {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.ext-tabs-v {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ext-tab {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 7px 2px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.ext-tab:hover {
+  background: var(--bg-hover, rgba(0, 0, 0, 0.05));
+}
+.ext-tab.active {
+  background: var(--accent-bg);
+  color: var(--accent, #409eff);
+}
+.ext-tab-label {
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
 }
 .ext-level-item {
   padding: 6px 12px;
@@ -182,6 +225,7 @@ defineExpose({
 }
 .ext-body {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
 }

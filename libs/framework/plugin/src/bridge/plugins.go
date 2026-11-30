@@ -22,9 +22,12 @@ type PluginMCPRegister struct {
 	Category  string            `json:"category"`
 	Timeout   int               `json:"timeout_sec"`
 	Tools     []json.RawMessage `json:"tools"`
-	// PreHookSubject 是该 MCP server 级前置钩子主题（可选）：gateway 在执行**任意**工具前
-	// 向该主题同步发一次请求，失败即拒绝该次调用（history 的打点钩子，S5/2026-11-27）。
+	// PreHookSubject 是该 MCP server 级前置钩子主题（可选）：gateway 在执行工具前向该主题
+	// 发一次请求，失败即拒绝该次调用（history 的打点钩子，S5/2026-11-27）。
 	PreHookSubject string `json:"pre_hook_subject"`
+	// PreHookScope 是钩子作用域（可选）：缺省/self = 仅该 server 名下工具；global = 全工具面
+	// （history 需要覆盖其它 server 的文件写工具，2026-11-29）。
+	PreHookScope string `json:"pre_hook_scope"`
 }
 
 // MCPRegistration 是归一后的 MCP 登记参数（manager → 宿主）：由 plugin.mcp.register 载荷
@@ -40,6 +43,7 @@ type MCPRegistration struct {
 	HotTools       []string `json:"hot_tools,omitempty"`
 	TimeoutSec     int      `json:"timeout_sec"`
 	PreHookSubject string   `json:"pre_hook_subject,omitempty"`
+	PreHookScope   string   `json:"pre_hook_scope,omitempty"`
 }
 
 // PluginHooks 是宿主（PluginManager）注入的插件平台回调；nil 字段 = 对应能力不可用。

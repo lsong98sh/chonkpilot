@@ -80,7 +80,12 @@ type ToolDoc struct {
 	TimeoutSet  bool           // meta: timeout 键是否**显式声明**（区分「未设置=回落全局」与「0/-1=无上限」）
 	Args        string         // meta: args（命令行模板，{param}/{RAW-INPUT-FILE}/{RESULT-OUTPUT-FILE}）
 	Output      string         // meta: output（stdout|code|file，缺省 stdout）
-	Description string         // [description] 多行描述
+	// 工具能力声明（G7）：`read_only` + `risk`（声明只用于收窄；未声明 = 历史默认）。
+	// 仅在显式声明（*Set）时写入 `_meta`，避免改变存量工具语义。
+	ReadOnly    bool
+	ReadOnlySet bool
+	Risk        string // low|medium|high|irreversible
+	Description string // [description] 多行描述
 	Schema      map[string]any // [parameters] YAML → JSON Schema
 }
 
@@ -194,6 +199,19 @@ func parseToolDoc(f *ContractFile) (*ToolDoc, error) {
 		doc.TouchFiles = isTruthy(v)
 		doc.TouchFilesSet = true
 	}
+	// 工具能力声明（G7）：read_only + risk（只读即无外部副作用；risk 供审批/沙箱）。
+	if v, ok := meta["read_only"]; ok && strings.TrimSpace(v) != "" {
+		doc.ReadOnly, doc.ReadOnlySet = isTruthy(v), true
+	}
+	if v, ok := meta["risk"]; ok && strings.TrimSpace(v) != "" {
+		risk := strings.ToLower(strings.TrimSpace(v))
+		switch risk {
+		case "low", "medium", "high", "irreversible":
+			doc.Risk = risk
+		default:
+			return nil, fmt.Errorf("bad risk %q（low|medium|high|irreversible）", v)
+		}
+	}
 	doc.Output = meta["output"]
 	if doc.Output == "" {
 		doc.Output = "stdout"
@@ -270,6 +288,13 @@ func buildTool(d *ToolDoc, cfg *Config) (*mcp.Tool, error) {
 	// 缺失 = false（不可安全自动重试）——将来若要加重试，判据 = `_meta.idempotent == true`。
 	if d.Idempotent {
 		ext["idempotent"] = true
+	}
+	// 工具能力声明（G7）：只透出显式声明的 read_only / risk；未声明 = 宿主/内核历史默认。
+	if d.ReadOnlySet {
+		ext["readOnly"] = d.ReadOnly
+	}
+	if d.Risk != "" {
+		ext["risk"] = d.Risk
 	}
 	// 用户级工具异步配置覆盖（usr 键 tool_async，四档）——配置该项时才改写上面按契约写入的值；
 	// 未配置 → 原样（契约现值语义不变）。hard_timeout 不进 _meta（仅 executor 执行硬上限）。

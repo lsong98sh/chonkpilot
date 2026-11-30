@@ -66,3 +66,46 @@ func TestSessionNotifyUnreadSetAndActiveRead(t *testing.T) {
 		t.Fatal("按 session_id 反查目录行失败")
 	}
 }
+
+// TestNotifyUnreadSurvivesTurnAndActivityWrites（2026-11-29 lost update 回归）：
+// 目录行多写者（轮次终态 last_status / 用户活动时间 / 未读水位）并发时，任一方不得用旧快照
+// 抹掉其它列 —— crontab append-notice 后紧跟轮次终态，曾把 notify_at 覆盖 → 未读点不出现。
+func TestNotifyUnreadSurvivesTurnAndActivityWrites(t *testing.T) {
+	s, scope := newSessionEnv(t)
+	const inst = "ins-lost-update"
+	res, err := s.SessionEnsure(facade.SessionEnsureRequest{
+		InstanceID: inst, Scope: scope, SessionID: "s-lu", Title: "LU",
+	})
+	if err != nil {
+		t.Fatalf("SessionEnsure: %v", err)
+	}
+	// 先写未读水位（append-notice），再写轮次终态与用户活动时间（并发写者的顺序模拟）。
+	if _, err := s.SessionNotifyUnreadSet(facade.SessionNotifyUnreadSetRequest{
+		InstanceID: inst, Scope: scope, SessionID: "s-lu", DialogID: res.DialogID, Unread: true,
+	}); err != nil {
+		t.Fatalf("置未读: %v", err)
+	}
+	prj, err := s.PrjUsrFor(inst, scope)
+	if err != nil {
+		t.Fatalf("PrjUsrFor: %v", err)
+	}
+	s.touchTurnStatus(prj, "s-lu", res.DialogID, "complete")
+	s.touchUserActivity(prj, "s-lu", res.DialogID, "")
+
+	resp, err := s.SessionList(facade.SessionListRequest{InstanceID: inst, Scope: scope})
+	if err != nil {
+		t.Fatalf("SessionList: %v", err)
+	}
+	var got facade.Session
+	for _, it := range resp.List {
+		if it.ID == "s-lu" {
+			got = it
+		}
+	}
+	if !got.NotifyUnread {
+		t.Fatalf("轮次终态/活动时间写入后 notify_unread 仍应=true: %+v", got)
+	}
+	if got.LastStatus != "complete" || got.UserActivityAt == "" {
+		t.Fatalf("并发写者字段应各自落库: %+v", got)
+	}
+}

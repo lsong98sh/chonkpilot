@@ -4,6 +4,7 @@ package folder
 
 import (
 	"fmt"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -13,12 +14,20 @@ var (
 	modshell32  = windows.NewLazySystemDLL("shell32.dll")
 	modole32    = windows.NewLazySystemDLL("ole32.dll")
 	modcomdlg32 = windows.NewLazySystemDLL("comdlg32.dll")
+	moduser32   = windows.NewLazySystemDLL("user32.dll")
 
 	procSHBrowseForFolderW   = modshell32.NewProc("SHBrowseForFolderW")
 	procSHGetPathFromIDListW = modshell32.NewProc("SHGetPathFromIDListW")
 	procCoTaskMemFree        = modole32.NewProc("CoTaskMemFree")
+	procCoInitializeEx       = modole32.NewProc("CoInitializeEx")
+	procCoUninitialize       = modole32.NewProc("CoUninitialize")
 	procGetOpenFileNameW     = modcomdlg32.NewProc("GetOpenFileNameW")
+	procSetForegroundWindow  = moduser32.NewProc("SetForegroundWindow")
+	procEnableWindow         = moduser32.NewProc("EnableWindow")
+	procIsWindowEnabled      = moduser32.NewProc("IsWindowEnabled")
 )
+
+const coInitApartment = 0x2 // COINIT_APARTMENTTHREADED
 
 // BROWSEINFO struct for SHBrowseForFolderW
 type BROWSEINFOW struct {
@@ -116,8 +125,35 @@ func PickFile(title string, filter string) (string, error) {
 
 // PickFolder shows a native Windows folder selection dialog and returns the selected path.
 func PickFolder(title string) (string, error) {
+	return PickFolderWithOwner(title, 0)
+}
+
+// PickFolderWithOwner 弹原生目录选择框，并以 owner 为主窗口句柄：
+//   - 指定 owner 时对话框归主窗口所有 → Windows 禁用 owner（模态：不可输入/不可切页签），
+//     且始终显示在 owner 之上（不会“弹到窗口后面”）；
+//   - 先 SetForegroundWindow(owner) 尽力把主窗口前置；
+//   - SHBrowseForFolderW 需要 COM（STA）：锁 OS 线程并 CoInitializeEx。
+//
+// owner=0 → 旧行为（无 owner 的非模态对话框）；取消 → 空串。
+func PickFolderWithOwner(title string, owner uintptr) (string, error) {
 	if title == "" {
 		title = "Select Project Directory"
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hr, _, _ := procCoInitializeEx.Call(0, coInitApartment)
+	if hr == 0 || hr == 1 { // S_OK / S_FALSE（已初始化）
+		defer procCoUninitialize.Call()
+	}
+	if owner != 0 {
+		_, _, _ = procSetForegroundWindow.Call(owner)
+		// 显式禁用 owner（对话框本身也会禁用，双保险）：保证弹出期间主窗口不可输入/不可切页签。
+		// 仅当原本启用才恢复，避免把宿主主动禁用的窗口误启用。
+		if enabled, _, _ := procIsWindowEnabled.Call(owner); enabled != 0 {
+			_, _, _ = procEnableWindow.Call(owner, 0)
+			defer procEnableWindow.Call(owner, 1)
+		}
 	}
 
 	displayBuf := make([]uint16, 260)
@@ -127,7 +163,7 @@ func PickFolder(title string) (string, error) {
 	}
 
 	bi := &BROWSEINFOW{
-		HwndOwner:      0,
+		HwndOwner:      owner,
 		PidlRoot:       0,
 		PszDisplayName: &displayBuf[0],
 		LpszTitle:      titlePtr,

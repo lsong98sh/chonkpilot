@@ -198,8 +198,11 @@ test('P1-8 接线守卫：MainLayout toolbar / statusbar 均走 token，无硬�
   assert.doesNotMatch(ml, /vh\s*-\s*44\s*-\s*24/, '不得再硬编码 vh - 44 - 24')
   assert.match(ml, /readRootPx\('--statusbar-height'/, 'statusbar 高须取 token')
   assert.match(ml, /const STATUSBAR_H = readRootPx\('--statusbar-height'/, 'STATUSBAR_H 取 token')
-  assert.match(ml, /\{ id: 'statusbar', size: STATUSBAR_H, resizable: false \}/, 'statusbar pane 高走 token')
-  assert.match(ml, /\{ id: 'toolbar', size: TOOLBAR_H, resizable: false \}/, 'toolbar pane 高走 token')
+  // v10：pane 高 = 栏配置 size（auto/fit-content 由实测回抛；初始值仍以 token 兜底）
+  assert.match(ml, /size: statusH\.value, resizable: false/, 'statusbar pane 高走栏配置（token 兜底）')
+  assert.match(ml, /size: topH\.value, resizable: false/, 'toolbar pane 高走栏配置（token 兜底）')
+  assert.match(ml, /barThicknessPx\(engineBoot\.renderBar\('statusbar'\)\.size, STATUSBAR_H\)/, 'statusbar 初始厚度 = 配置 size + token 兜底')
+  assert.match(ml, /barThicknessPx\(engineBoot\.renderBar\('topToolbar'\)\.size, TOOLBAR_H\)/, 'toolbar 初始厚度 = 配置 size + token 兜底')
 
   const sb = SRC('layout/ChonkStatusBar.vue')
   assert.match(sb, /\.ck-statusbar \{[\s\S]*?height:\s*var\(--statusbar-height\)/, '状态栏高走 token')

@@ -9,7 +9,7 @@ import (
 
 	"github.com/chonkpilot/chonkpilot-data"
 	"github.com/chonkpilot/chonkpilot-data/internal/kernel"
-	"github.com/lsong98sh/chonkpilot-agent/session/component"
+	sessioncomponent "github.com/chonkpilot/chonkpilot-data/internal/sessioncomponent"
 	"github.com/lsong98sh/chonkpilot-agent/session/store"
 )
 
@@ -90,11 +90,11 @@ func TestPurgeDialog(t *testing.T) {
 // 删整对话（目录行 + 库文件），**不再**返回 `E_UNSUPPORTED`；活动位**不由适配器清**（宿主补偿）。
 func TestComponentDeleteSessionPurgesDialog(t *testing.T) {
 	st, prjPath := newTestStore(t)
-	c, err := component.New(component.Options{Store: st})
+	c, err := sessioncomponent.New(sessioncomponent.Options{Store: st})
 	if err != nil {
-		t.Fatalf("component.New: %v", err)
+		t.Fatalf("sessioncomponent.New: %v", err)
 	}
-	d, err := c.CreateDialog(component.CreateDialogCmd{Title: "删整对话"})
+	d, err := c.CreateDialog(sessioncomponent.CreateDialogCmd{Title: "删整对话"})
 	if err != nil {
 		t.Fatalf("CreateDialog: %v", err)
 	}
@@ -110,8 +110,8 @@ func TestComponentDeleteSessionPurgesDialog(t *testing.T) {
 	}
 	releasePrj()
 
-	if err := c.DeleteSession(component.DeleteSessionCmd{DialogID: d.DialogID, SessionID: d.SessionID}); err != nil {
-		if component.CodeOf(err) == component.CodeUnsupported {
+	if err := c.DeleteSession(sessioncomponent.DeleteSessionCmd{DialogID: d.DialogID, SessionID: d.SessionID}); err != nil {
+		if sessioncomponent.CodeOf(err) == sessioncomponent.CodeUnsupported {
 			t.Fatalf("适配器已实现 DialogPurger，不应再 E_UNSUPPORTED: %v", err)
 		}
 		t.Fatalf("DeleteSession(主): %v", err)
@@ -133,7 +133,7 @@ func TestComponentDeleteSessionPurgesDialog(t *testing.T) {
 	}
 
 	// 幂等：对话已不存在 → 再删仍成功。
-	if err := c.DeleteSession(component.DeleteSessionCmd{DialogID: d.DialogID, SessionID: d.SessionID}); err != nil {
+	if err := c.DeleteSession(sessioncomponent.DeleteSessionCmd{DialogID: d.DialogID, SessionID: d.SessionID}); err != nil {
 		t.Fatalf("重复删主 session 应幂等成功: %v", err)
 	}
 }

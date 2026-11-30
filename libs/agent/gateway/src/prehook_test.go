@@ -31,6 +31,31 @@ func declarePreHook(t *testing.T, g *Gateway, toolName, subject string) {
 	}
 }
 
+// declareServerPreHook 给已登记的 fake provider 追加 **server 级** 前置钩子声明
+// （等价于 servers/register 的 mcp_server.pre_hook_subject）。
+func declareServerPreHook(t *testing.T, g *Gateway, providerID, subject string) {
+	t.Helper()
+	declareServerPreHookScope(t, g, providerID, subject, "")
+}
+
+// declareServerPreHookScope 同 declareServerPreHook，可指定作用域（""/self = 仅声明方工具；
+// global = 全工具面 —— history 的打点钩子必须覆盖其它 server 的写文件工具）。
+func declareServerPreHookScope(t *testing.T, g *Gateway, providerID, subject, scope string) {
+	t.Helper()
+	ps, ok := g.reg.provider(provKey("proxied", scopeGlobal, providerID))
+	if !ok || ps == nil {
+		t.Fatalf("provider %s 未登记", providerID)
+	}
+	g.reg.mu.Lock()
+	if ps.entry == nil {
+		ps.entry = &ServerEntry{ID: providerID, Name: providerID}
+	}
+	ps.entry.PreHookSubject = subject
+	ps.entry.PreHookScope = scope
+	g.reg.addServerHookLocked(ps)
+	g.reg.mu.Unlock()
+}
+
 // TestPreHookZeroOverheadWhenUnregistered：无任何 pre_hook_subject 声明 → 工具调用**不发**钩子消息。
 func TestPreHookZeroOverheadWhenUnregistered(t *testing.T) {
 	bus, g := newTestGW(t, 2*time.Second)
@@ -68,7 +93,7 @@ func TestPreHookSuccessAllowsCall(t *testing.T) {
 	bus, g := newTestGW(t, 2*time.Second)
 	p := newFakeProvider("ext", OriginUser)
 	addFakeProvider(t, g, p, "slow")
-	declarePreHook(t, g, "hook-tool-a", "test-hook-ok")
+	declareServerPreHook(t, g, "ext", "test-hook-ok")
 
 	var hookCalls atomic.Int64
 	sub, err := bus.Subscribe(Op("test-hook-ok"), func(_ context.Context, _ []byte) ([]byte, error) {
@@ -111,7 +136,7 @@ func TestPreHookFailureRejectsCall(t *testing.T) {
 	bus, g := newTestGW(t, 2*time.Second)
 	p := newFakeProvider("ext", OriginUser)
 	addFakeProvider(t, g, p, "slow")
-	declarePreHook(t, g, "hook-tool-b", "test-hook-fail")
+	declareServerPreHook(t, g, "ext", "test-hook-fail")
 
 	sub, err := bus.Subscribe(Op("test-hook-fail"), func(_ context.Context, _ []byte) ([]byte, error) {
 		return nil, errors.New("打点失败")
@@ -151,7 +176,7 @@ func TestPreHookTimeoutIndependentOfCallTimeout(t *testing.T) {
 	g.params.PreHookTimeout = time.Second
 	p := newFakeProvider("ext", OriginUser)
 	addFakeProvider(t, g, p, "slow")
-	declarePreHook(t, g, "hook-tool-slow", "test-hook-slow")
+	declareServerPreHook(t, g, "ext", "test-hook-slow")
 
 	sub, err := bus.Subscribe(Op("test-hook-slow"), func(ctx context.Context, _ []byte) ([]byte, error) {
 		select {
@@ -195,7 +220,7 @@ func TestPreHookTimeoutRejectsCall(t *testing.T) {
 	g.params.PreHookTimeout = 150 * time.Millisecond
 	p := newFakeProvider("ext", OriginUser)
 	addFakeProvider(t, g, p, "slow")
-	declarePreHook(t, g, "hook-tool-to", "test-hook-timeout")
+	declareServerPreHook(t, g, "ext", "test-hook-timeout")
 
 	sub, err := bus.Subscribe(Op("test-hook-timeout"), func(ctx context.Context, _ []byte) ([]byte, error) {
 		select {
@@ -242,7 +267,7 @@ func TestPreHookPayloadCarriesTouchFiles(t *testing.T) {
 	bus, g := newTestGW(t, 2*time.Second)
 	p := newFakeProvider("ext", OriginUser)
 	addFakeProvider(t, g, p, "slow")
-	declarePreHook(t, g, "hook-tool-t", "test-hook-touch")
+	declareServerPreHook(t, g, "ext", "test-hook-touch")
 
 	var got atomic.Value
 	sub, err := bus.Subscribe(Op("test-hook-touch"), func(_ context.Context, payload []byte) ([]byte, error) {
@@ -387,6 +412,103 @@ func TestPreHookUnregisterStopsEmission(t *testing.T) {
 	}
 }
 
+// TestPreHookScopedToDeclaringServer（B7 回归）：**只对声明 server 的工具生效** ——
+// 同一 gateway 上，未声明 pre_hook_subject 的 server 的工具调用不触发任何钩子
+// （修复前：任一注册方声明 → 对任意工具执行全部钩子）。
+func TestPreHookScopedToDeclaringServer(t *testing.T) {
+	bus, g := newTestGW(t, 2*time.Second)
+	pHist := newFakeProvider("hist", OriginUser)
+	addFakeProvider(t, g, pHist, "status")
+	pOther := newFakeProvider("other", OriginUser)
+	addFakeProvider(t, g, pOther, "slow")
+	declareServerPreHook(t, g, "hist", "history-pre-tool-hook")
+
+	var hookCalls atomic.Int64
+	sub, err := bus.Subscribe(Op("history-pre-tool-hook"), func(_ context.Context, _ []byte) ([]byte, error) {
+		hookCalls.Add(1)
+		return json.Marshal(map[string]any{"ok": true})
+	})
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	t.Cleanup(func() { _ = sub() })
+
+	// 未声明的 server（other_slow）：不应触发钩子，且正常完成（同步等待结果）。
+	out := gwCallAsync(bus, "tools/call", map[string]any{"name": "other_slow", "arguments": map[string]any{}})
+	select {
+	case <-pOther.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("非声明 server 的工具未启动")
+	}
+	close(pOther.release)
+	if o := <-out; o.err != nil {
+		t.Fatalf("tools/call: %v", o.err)
+	}
+	if n := hookCalls.Load(); n != 0 {
+		t.Fatalf("未声明 server 的工具不应触发钩子，got %d", n)
+	}
+
+	// 声明的 server（hist_status）：触发一次（钩子存在 → 立即 pending + 后台执行）。
+	res := gwCall(t, bus, "tools/call", map[string]any{
+		"name": "hist_status", "instance_id": "ins-sc", "tool_call_id": "call-sc",
+	})
+	_ = gwPendingTaskID(t, res)
+	select {
+	case <-pHist.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("声明 server 的工具未启动")
+	}
+	close(pHist.release)
+	deadline := time.Now().Add(3 * time.Second)
+	for hookCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := hookCalls.Load(); n != 1 {
+		t.Fatalf("声明 server 的工具应触发一次钩子，got %d", n)
+	}
+}
+
+// TestPreHookGlobalScopeCoversOtherServers（B7，2026-11-29）：`pre_hook_scope:"global"` 的
+// server 级钩子对**其它 server** 的工具调用同样生效（history 要求在任意写文件工具执行前打点），
+// 而缺省 self 作用域不会（见 TestPreHookScopedToDeclaringServer）。两条语义并存由声明方显式选择。
+func TestPreHookGlobalScopeCoversOtherServers(t *testing.T) {
+	bus, g := newTestGW(t, 2*time.Second)
+	pHist := newFakeProvider("hist", OriginUser)
+	addFakeProvider(t, g, pHist, "status")
+	pFile := newFakeProvider("file", OriginUser)
+	addFakeProvider(t, g, pFile, "slow")
+	declareServerPreHookScope(t, g, "hist", "history-pre-tool-hook", "global")
+
+	var hookCalls atomic.Int64
+	sub, err := bus.Subscribe(Op("history-pre-tool-hook"), func(_ context.Context, _ []byte) ([]byte, error) {
+		hookCalls.Add(1)
+		return json.Marshal(map[string]any{"ok": true})
+	})
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	t.Cleanup(func() { _ = sub() })
+
+	// 其它 server（file_slow）的工具：global 钩子必须触发（hook 在 → pending + 后台）。
+	res := gwCall(t, bus, "tools/call", map[string]any{
+		"name": "file_slow", "instance_id": "ins-g", "tool_call_id": "call-g",
+	})
+	_ = gwPendingTaskID(t, res)
+	select {
+	case <-pFile.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("其它 server 的工具未启动")
+	}
+	close(pFile.release)
+	deadline := time.Now().Add(3 * time.Second)
+	for hookCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := hookCalls.Load(); n != 1 {
+		t.Fatalf("global 钩子应对其它 server 的工具触发一次，got %d", n)
+	}
+}
+
 // TestPreHookServerLevel：**server 级**声明（`mcp_server.pre_hook_subject`，S5/2026-11-27）与
 // kind=tool 逐工具声明同效：登记 provider → HasPreHooks/主题可见，任意工具执行前调用一次；
 // 移除 provider → 计数归零（不残留"幽灵钩子"）。
@@ -409,8 +531,12 @@ func TestPreHookServerLevel(t *testing.T) {
 	if !g.hasPreHooks() {
 		t.Fatal("server 级 pre_hook_subject 应使 HasPreHooks=true")
 	}
-	if got := g.preHookSubjects(); len(got) != 1 || got[0] != "history-pre-tool-hook" {
-		t.Fatalf("preHookSubjects = %v", got)
+	route, ok := g.reg.findFor("plugin-history_status", "ins-sh", "")
+	if !ok {
+		t.Fatal("history 工具路由缺失")
+	}
+	if got := g.preHookSubjectsFor(route); len(got) != 1 || got[0] != "history-pre-tool-hook" {
+		t.Fatalf("preHookSubjectsFor(history) = %v", got)
 	}
 
 	var hookCalls atomic.Int64

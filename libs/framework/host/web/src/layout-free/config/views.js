@@ -8,7 +8,7 @@
  * 定义字段：`key / label / icon / mode: singleton|multi / host: layout|dialog|bar / designable`
  * （+ 可选 `defaultWidth` / `defaultHeight`：栏内「视图条目」的默认尺寸）
  */
-import { viewDefinitions } from '../deps.js'
+import { tr, viewDefinitions } from '../deps.js'
 
 export function allViews() {
   return viewDefinitions()
@@ -19,8 +19,16 @@ export function getView(key) {
   return viewDefinitions().find((v) => v.key === key)
 }
 
+/** 页签/条目文案：优先 i18n（定义里的 labelKey，命名空间由宿主 translator 决定）；
+ *  未注册翻译（standalone/单测）→ 回落定义里的中文 label（保持旧行为）。 */
 export function viewLabel(key) {
-  return getView(key)?.label ?? (key ? `未知视图(${key})` : '空白区域')
+  const v = getView(key)
+  if (!v) return key ? `未知视图(${key})` : '空白区域'
+  if (v.labelKey) {
+    const s = tr(v.labelKey)
+    if (s && s !== v.labelKey) return s
+  }
+  return v.label ?? (key ? `未知视图(${key})` : '空白区域')
 }
 
 /** 图标名（可能是名称 / svg 串 / 图片地址 / emoji），交给 <LfIcon> 渲染 */

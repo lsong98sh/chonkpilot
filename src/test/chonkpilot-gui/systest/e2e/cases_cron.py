@@ -146,7 +146,7 @@ def _start(port, ws, home, local, mock_port):
     h = _h.start_gui(port=port, work_dir=ws, home=home, ensure_spec=True,
                      extra_args=("-llm-base=http://127.0.0.1:%d/v1" % mock_port,
                                  "-llm-model=mock-model"),
-                     env_overrides={"LOCALAPPDATA": local})
+                     env_overrides={"LOCALAPPDATA": local}, isolated_instance=True)
     c = h.client
     c.wait_ready(120)
     _wait_plugin(c)
@@ -229,7 +229,7 @@ def s_cron_02(env):
                   (cfg2.get("values") or {}).get("plugins.crontab.missed-grace-sec"))
 
         # ── A：重启基点不变 ──────────────────────────────────────
-        add = _add_once(c, ws, "40s", NOTIFY_ACTION)
+        add = _add_once(c, ws, "90s", NOTIFY_ACTION)
         t1 = (add.get("task") or {})
         tid1 = t1.get("id") or ""
         run_at1 = int(t1.get("run_at") or 0)
@@ -251,8 +251,10 @@ def s_cron_02(env):
                   row.get("enabled") is True and int(row.get("next_run_at") or 0) == run_at1,
                   {"now": int(time.time()), "stopped": stopped, "run_at": run_at1,
                    "next_run_at": row.get("next_run_at")})
+        # 剩余 = 绝对原点 − 当前时刻（**与重启耗时无关**；窗口给足 90s，避免慢启动把等待挤没）。
         remain = run_at1 - int(time.time())
-        env.check("剩余时间仍按原点计算（非重启后 +40s）", 15 <= remain <= 36, remain)
+        env.check("剩余时间仍按原点计算（非重启后 +90s）",
+                  remain > 5 and remain <= 90 - 14, remain)
 
         # 等到原点触发（不额外 sleep 40s：剩余时间即原点余量）。
         done1 = _wait(lambda: (lambda r: r if r and r.get("kind") == "notify"
@@ -419,6 +421,11 @@ def s_cron_03(env):
             return next((s for s in ((c.req("data-session-list", {}) or {}).get("list") or [])
                          if (s.get("session_id") or s.get("id")) == session_id), {})
 
+        # 诊断证据（失败时定位是「行缺失 / 字段缺失 / 水位写入到其它 dialog」）。
+        _all_sess = ((c.req("data-session-list", {}) or {}).get("list") or [])
+        env.check("会话列表（诊断）", True,
+                  [s for s in _all_sess if "cron" in str(s.get("session_id") or "")
+                   or "crontab" in str(s.get("session_id") or "")][:4] or _all_sess[:4])
         row = _wait(lambda: (lambda s: s if s.get("notify_unread") else None)(_sess_row(sid)),
                     "主会话通知未读点", timeout=15, interval=0.5)
         env.check("主会话列表行带 notify_unread", row.get("notify_unread") is True, row)

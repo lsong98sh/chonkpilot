@@ -15,8 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lsong98sh/chonkpilot-framework/host/core/msgkeys"
 	webview2 "github.com/jchv/go-webview2"
+	"github.com/lsong98sh/chonkpilot-framework/host/core/msgkeys"
 )
 
 // consoleCaptureJS 注入到每个文档创建时，重写 console.* 并挂 error/unhandledrejection
@@ -520,11 +520,15 @@ func (s *testServer) handlePublish(w http.ResponseWriter, r *http.Request) {
 	for _, e := range errs {
 		emsg = append(emsg, e.Error())
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	body := map[string]any{
 		"ok":     len(emsg) == 0,
 		"result": result,
 		"errors": emsg,
-	})
+	}
+	if codes := errorCodes(errs); len(codes) > 0 {
+		body["error_codes"] = codes
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 // handleWaitEvent 阻塞等待指定 type 的事件到达（桥 forwardEvent 途经时通知）。

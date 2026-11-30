@@ -13,7 +13,7 @@
       <GroupChatBoard :session-id="sessionId" />
     </template>
     <template v-else>
-      <ChatPanel :session-id="sessionId" :chat-only="true" />
+      <ChatPanel :session-id="sessionId" :chat-only="true" :follow-selection="false" />
     </template>
     <!-- ask-user 监听器（**无任何可视节点**，仅订阅 ask-user → 全局 AskUserManager）：
          对话窗口「可跑 tools」（WIN-018-S05）→ LLM 提问回路必需，否则该窗口无法应答提问。 -->

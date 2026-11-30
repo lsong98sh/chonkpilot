@@ -29,6 +29,10 @@ export const MsgTopics = {
   guiProjectAdd: 'gui.project.add',
   guiProjectRemove: 'gui.project.remove',
   guiProjectList: 'gui.project.list',
+  guiProjectUpdate: 'gui.project.update',
+  workspaceAction: 'workspace-action',
+  guiProjectChanged: 'gui.project.changed',
+  workspaceActionFailed: 'workspace-action-failed',
   guiScopeSubscribe: 'gui.scope.subscribe',
   guiScopeUnsubscribe: 'gui.scope.unsubscribe',
   guiRecentList: 'gui.recent.list',
@@ -111,6 +115,8 @@ export const MsgTopics = {
   dataMemoryExtractDelete: 'data-memory-extract-delete',
   configRefresh: 'config-refresh',
   dataSessionList: 'data-session-list',
+  dataSessionMetaSet: 'data-session-meta-set',
+  dataSessionMetaChanged: 'data-session-meta-changed',
   dataSessionGet: 'data-session-get',
   dataSessionHistory: 'data-session-history',
   dataSessionContent: 'data-session-content',
@@ -192,6 +198,7 @@ export const MsgTopics = {
   sessionRetry: 'session-retry',
   sessionInterrupted: 'session-interrupted',
   sessionAsk: 'session-ask',
+  sessionCost: 'session-cost',
   sessionTurnStart: 'session-turn-start',
   sessionInboxChanged: 'session-inbox-changed',
   sessionNew: 'session-new',
@@ -250,6 +257,14 @@ export const MsgTopics = {
   vftsSessionReindex: 'vfts.session.reindex',
   projectConfigOpen: 'project-config-open',
   previewTabOpen: 'preview-tab-open',
+  layoutTabActivate: 'layout-tab-activate',
+  layoutTabOpen: 'layout-tab-open',
+  layoutTabClose: 'layout-tab-close',
+  layoutAreaVisible: 'layout-area-visible',
+  layoutDrawer: 'layout-drawer',
+  layoutMenuOpen: 'layout-menu-open',
+  layoutCommand: 'layout-command',
+  layoutState: 'layout-state',
 }
 
 /** 客户端 topic（schema clientTopic；前端 type ↔ 总线相对主题 的键）。 */
@@ -269,6 +284,7 @@ export const FieldKeys = {
   answer: 'answer',
   answered: 'answered',
   apiKey: 'apiKey',
+  archived: 'archived',
   args: 'args',
   args_digest: 'args_digest',
   arguments: 'arguments',
@@ -282,6 +298,7 @@ export const FieldKeys = {
   at: 'at',
   auto_continue_delay_ms: 'auto_continue_delay_ms',
   b64: 'b64',
+  bar_key: 'bar_key',
   baseUrl: 'baseUrl',
   base_dicts: 'base_dicts',
   before_turn_id: 'before_turn_id',
@@ -308,6 +325,7 @@ export const FieldKeys = {
   context: 'context',
   continue: 'continue',
   convergence: 'convergence',
+  cost: 'cost',
   count: 'count',
   created_at: 'created_at',
   current: 'current',
@@ -328,6 +346,7 @@ export const FieldKeys = {
   dirs: 'dirs',
   doc: 'doc',
   done_at: 'done_at',
+  drawer_id: 'drawer_id',
   effort: 'effort',
   enabled: 'enabled',
   error: 'error',
@@ -359,19 +378,26 @@ export const FieldKeys = {
   idempotency_key: 'idempotency_key',
   ids: 'ids',
   inbox_id: 'inbox_id',
+  include_archived: 'include_archived',
   include_closed: 'include_closed',
   include_snapshot: 'include_snapshot',
+  index: 'index',
   init_git: 'init_git',
   insert: 'insert',
   instance_id: 'instance_id',
+  instance_key: 'instance_key',
   isError: 'isError',
   is_dir: 'is_dir',
+  item_id: 'item_id',
   items: 'items',
   key: 'key',
   keys: 'keys',
   kind: 'kind',
+  label: 'label',
   latency_ms: 'latency_ms',
   layout: 'layout',
+  layout_id: 'layout_id',
+  leaf_id: 'leaf_id',
   level: 'level',
   lifecycle: 'lifecycle',
   limit: 'limit',
@@ -413,11 +439,13 @@ export const FieldKeys = {
   only_in_authoritative: 'only_in_authoritative',
   only_in_layer: 'only_in_layer',
   op: 'op',
+  open: 'open',
   openedFile: 'openedFile',
   openedFiles: 'openedFiles',
   opened_files: 'opened_files',
   operation: 'operation',
   options: 'options',
+  order: 'order',
   origin: 'origin',
   overwrite: 'overwrite',
   owner: 'owner',
@@ -435,6 +463,7 @@ export const FieldKeys = {
   payload: 'payload',
   pending_only: 'pending_only',
   phase: 'phase',
+  pinned: 'pinned',
   playbook: 'playbook',
   plugin: 'plugin',
   plugins: 'plugins',
@@ -448,6 +477,7 @@ export const FieldKeys = {
   prompt_tokens: 'prompt_tokens',
   prompts: 'prompts',
   protocol: 'protocol',
+  provider: 'provider',
   purpose: 'purpose',
   query: 'query',
   question: 'question',
@@ -460,6 +490,7 @@ export const FieldKeys = {
   refreshed: 'refreshed',
   registered: 'registered',
   reloaded: 'reloaded',
+  remove: 'remove',
   removed: 'removed',
   removed_tools: 'removed_tools',
   resource: 'resource',
@@ -490,6 +521,8 @@ export const FieldKeys = {
   session_id: 'session_id',
   session_title: 'session_title',
   shadow: 'shadow',
+  shell: 'shell',
+  show_archived: 'show_archived',
   snapshot: 'snapshot',
   source: 'source',
   spec_path: 'spec_path',
@@ -504,7 +537,9 @@ export const FieldKeys = {
   svn: 'svn',
   system: 'system',
   tab: 'tab',
+  tab_key: 'tab_key',
   target_bytes: 'target_bytes',
+  target_leaf_id: 'target_leaf_id',
   target_messages: 'target_messages',
   task_id: 'task_id',
   team: 'team',
@@ -518,6 +553,7 @@ export const FieldKeys = {
   tool_call_status: 'tool_call_status',
   tools: 'tools',
   top_session: 'top_session',
+  top_session_id: 'top_session_id',
   topic: 'topic',
   total: 'total',
   total_tokens: 'total_tokens',
@@ -535,11 +571,14 @@ export const FieldKeys = {
   unregistered: 'unregistered',
   uri: 'uri',
   url: 'url',
+  usage: 'usage',
   useCase: 'useCase',
   user: 'user',
   user_dict: 'user_dict',
   user_dict_path: 'user_dict_path',
   values: 'values',
+  view_key: 'view_key',
+  visible: 'visible',
   widget_id: 'widget_id',
   window: 'window',
   window_id: 'window_id',
@@ -560,6 +599,7 @@ export const FieldDict = {
   answer: 'answer',
   answered: 'answered',
   answers: 'answers',
+  archived: 'archived',
   args: 'args',
   args_digest: 'args_digest',
   arguments: 'arguments',
@@ -573,6 +613,7 @@ export const FieldDict = {
   at: 'at',
   auto_continue_delay_ms: 'auto_continue_delay_ms',
   b64: 'b64',
+  bar_key: 'bar_key',
   base_dicts: 'base_dicts',
   before_turn_id: 'before_turn_id',
   blocking: 'blocking',
@@ -601,6 +642,7 @@ export const FieldDict = {
   context: 'context',
   continue: 'continue',
   convergence: 'convergence',
+  cost: 'cost',
   count: 'count',
   created_at: 'created_at',
   current: 'current',
@@ -622,6 +664,7 @@ export const FieldDict = {
   doc: 'doc',
   doc_ids: 'doc_ids',
   done_at: 'done_at',
+  drawer_id: 'drawer_id',
   effort: 'effort',
   enabled: 'enabled',
   entries: 'entries',
@@ -654,8 +697,10 @@ export const FieldDict = {
   idempotency_key: 'idempotency_key',
   ids: 'ids',
   inbox_id: 'inbox_id',
+  include_archived: 'include_archived',
   include_closed: 'include_closed',
   include_snapshot: 'include_snapshot',
+  index: 'index',
   indexed_at: 'indexed_at',
   'init-expanded-keys': 'expandedKeys',
   'init-filetree-width': 'filetreeWidth',
@@ -665,14 +710,20 @@ export const FieldDict = {
   init_git: 'init_git',
   insert: 'insert',
   instance_id: 'instance_id',
+  instance_key: 'instance_key',
   is_dir: 'is_dir',
+  item_id: 'item_id',
   items: 'items',
   key: 'key',
   keys: 'keys',
   kind: 'kind',
+  label: 'label',
+  last_status: 'last_status',
   last_turn: 'last_turn',
   latency_ms: 'latency_ms',
   layout: 'layout',
+  layout_id: 'layout_id',
+  leaf_id: 'leaf_id',
   level: 'level',
   lifecycle: 'lifecycle',
   limit: 'limit',
@@ -723,9 +774,11 @@ export const FieldDict = {
   only_in_authoritative: 'only_in_authoritative',
   only_in_layer: 'only_in_layer',
   op: 'op',
+  open: 'open',
   'opened-files': 'opened_files',
   operation: 'operation',
   options: 'options',
+  order: 'order',
   origin: 'origin',
   overwrite: 'overwrite',
   owner: 'owner',
@@ -745,9 +798,11 @@ export const FieldDict = {
   payload: 'payload',
   pending_only: 'pending_only',
   phase: 'phase',
+  pinned: 'pinned',
   playbook: 'playbook',
   plugin: 'plugin',
   plugins: 'plugins',
+  pre_hook_scope: 'pre_hook_scope',
   pre_hook_subject: 'pre_hook_subject',
   prefix: 'prefix',
   probe: 'probe',
@@ -760,6 +815,7 @@ export const FieldDict = {
   prompt_tokens: 'prompt_tokens',
   prompts: 'prompts',
   protocol: 'protocol',
+  provider: 'provider',
   purpose: 'purpose',
   query: 'query',
   question: 'question',
@@ -773,6 +829,7 @@ export const FieldDict = {
   refreshed: 'refreshed',
   registered: 'registered',
   reloaded: 'reloaded',
+  remove: 'remove',
   removed: 'removed',
   removed_tools: 'removed_tools',
   resource: 'resource',
@@ -803,6 +860,8 @@ export const FieldDict = {
   session_id: 'session_id',
   session_title: 'session_title',
   shadow: 'shadow',
+  shell: 'shell',
+  show_archived: 'show_archived',
   size: 'size',
   snapshot: 'snapshot',
   snapshot_turn: 'snapshot_turn',
@@ -818,7 +877,9 @@ export const FieldDict = {
   svn: 'svn',
   system: 'system',
   tab: 'tab',
+  tab_key: 'tab_key',
   target_bytes: 'target_bytes',
+  target_leaf_id: 'target_leaf_id',
   target_messages: 'target_messages',
   task_id: 'task_id',
   team: 'team',
@@ -832,6 +893,7 @@ export const FieldDict = {
   tool_call_status: 'tool_call_status',
   tools: 'tools',
   top_session: 'top_session',
+  top_session_id: 'top_session_id',
   topic: 'topic',
   total: 'total',
   total_tokens: 'total_tokens',
@@ -847,13 +909,17 @@ export const FieldDict = {
   unregistered: 'unregistered',
   uri: 'uri',
   url: 'url',
+  usage: 'usage',
   user: 'user',
+  user_activity_at: 'user_activity_at',
   user_dict: 'user_dict',
   user_dict_path: 'user_dict_path',
   username: 'username',
   values: 'values',
   'vcs-git-installed': 'gitInstalled',
   vfts: 'vfts',
+  view_key: 'view_key',
+  visible: 'visible',
   waiting: 'waiting',
   widget_id: 'widget_id',
   window: 'window',
@@ -1038,6 +1104,45 @@ export const GuiProjectListKeys = {
   projects: 'projects',
 }
 
+/** gui.project.update 字段键（payload/result/event 合并去重）。 */
+export const GuiProjectUpdateKeys = {
+  label: 'label',
+  ok: 'ok',
+  order: 'order',
+  pinned: 'pinned',
+  show_archived: 'show_archived',
+  work_dir: 'work_dir',
+}
+
+/** workspace-action 字段键（payload/result/event 合并去重）。 */
+export const WorkspaceActionKeys = {
+  archived: 'archived',
+  dialog_id: 'dialog_id',
+  instance_id: 'instance_id',
+  kind: 'kind',
+  label: 'label',
+  ok: 'ok',
+  order: 'order',
+  pinned: 'pinned',
+  remove: 'remove',
+  session_id: 'session_id',
+  show_archived: 'show_archived',
+  work_dir: 'work_dir',
+}
+
+/** gui.project.changed 字段键（payload/result/event 合并去重）。 */
+export const GuiProjectChangedKeys = {
+  order: 'order',
+  projects: 'projects',
+}
+
+/** workspace-action-failed 字段键（payload/result/event 合并去重）。 */
+export const WorkspaceActionFailedKeys = {
+  code: 'code',
+  instance_id: 'instance_id',
+  message: 'message',
+}
+
 /** gui.scope.subscribe 字段键（payload/result/event 合并去重）。 */
 export const GuiScopeSubscribeKeys = {
   dialog_id: 'dialog_id',
@@ -1076,6 +1181,7 @@ export const GuiRecentRemoveKeys = {
 export const GuiConsoleOpenKeys = {
   ok: 'ok',
   path: 'path',
+  shell: 'shell',
 }
 
 /** gui.vcs.info 字段键（payload/result/event 合并去重）。 */
@@ -1094,6 +1200,7 @@ export const GuiRevealKeys = {
 
 /** gui.open-with 字段键（payload/result/event 合并去重）。 */
 export const GuiOpenWithKeys = {
+  mode: 'mode',
   ok: 'ok',
   path: 'path',
 }
@@ -1649,7 +1756,25 @@ export const ConfigRefreshKeys = {
 /** data-session-list 字段键（payload/result/event 合并去重）。 */
 export const DataSessionListKeys = {
   filter: 'filter',
+  include_archived: 'include_archived',
   list: 'list',
+}
+
+/** data-session-meta-set 字段键（payload/result/event 合并去重）。 */
+export const DataSessionMetaSetKeys = {
+  archived: 'archived',
+  dialog_id: 'dialog_id',
+  ok: 'ok',
+  pinned: 'pinned',
+  session_id: 'session_id',
+}
+
+/** data-session-meta-changed 字段键（payload/result/event 合并去重）。 */
+export const DataSessionMetaChangedKeys = {
+  archived: 'archived',
+  dialog_id: 'dialog_id',
+  pinned: 'pinned',
+  session_id: 'session_id',
 }
 
 /** data-session-get 字段键（payload/result/event 合并去重）。 */
@@ -2412,6 +2537,20 @@ export const SessionAskKeys = {
   turn: 'turn',
 }
 
+/** session-cost 字段键（payload/result/event 合并去重）。 */
+export const SessionCostKeys = {
+  cost: 'cost',
+  instance_id: 'instance_id',
+  model: 'model',
+  parents: 'parents',
+  provider: 'provider',
+  session: 'session',
+  step: 'step',
+  ts: 'ts',
+  turn: 'turn',
+  usage: 'usage',
+}
+
 /** session-turn-start 字段键（payload/result/event 合并去重）。 */
 export const SessionTurnStartKeys = {
   instance_id: 'instance_id',
@@ -2890,8 +3029,90 @@ export const ProjectConfigOpenKeys = {
 
 /** preview-tab-open 字段键（payload/result/event 合并去重）。 */
 export const PreviewTabOpenKeys = {
+  dialog_id: 'dialog_id',
   kind: 'kind',
   llm: 'llm',
+  session_id: 'session_id',
   tab: 'tab',
   title: 'title',
+  top_session_id: 'top_session_id',
+}
+
+/** layout-tab-activate 字段键（payload/result/event 合并去重）。 */
+export const LayoutTabActivateKeys = {
+  index: 'index',
+  instance_key: 'instance_key',
+  layout_id: 'layout_id',
+  leaf_id: 'leaf_id',
+  ok: 'ok',
+  tab_key: 'tab_key',
+  view_key: 'view_key',
+}
+
+/** layout-tab-open 字段键（payload/result/event 合并去重）。 */
+export const LayoutTabOpenKeys = {
+  instance_key: 'instance_key',
+  label: 'label',
+  layout_id: 'layout_id',
+  ok: 'ok',
+  target_leaf_id: 'target_leaf_id',
+  view_key: 'view_key',
+}
+
+/** layout-tab-close 字段键（payload/result/event 合并去重）。 */
+export const LayoutTabCloseKeys = {
+  leaf_id: 'leaf_id',
+  mode: 'mode',
+  ok: 'ok',
+  tab_key: 'tab_key',
+}
+
+/** layout-area-visible 字段键（payload/result/event 合并去重）。 */
+export const LayoutAreaVisibleKeys = {
+  node_id: 'node_id',
+  ok: 'ok',
+  view_key: 'view_key',
+  visible: 'visible',
+}
+
+/** layout-drawer 字段键（payload/result/event 合并去重）。 */
+export const LayoutDrawerKeys = {
+  action: 'action',
+  drawer_id: 'drawer_id',
+  ok: 'ok',
+}
+
+/** layout-menu-open 字段键（payload/result/event 合并去重）。 */
+export const LayoutMenuOpenKeys = {
+  bar_key: 'bar_key',
+  item_id: 'item_id',
+  ok: 'ok',
+}
+
+/** layout-command 字段键（payload/result/event 合并去重）。 */
+export const LayoutCommandKeys = {
+  drawer_id: 'drawer_id',
+  instance_key: 'instance_key',
+  layout_id: 'layout_id',
+  node_id: 'node_id',
+  ok: 'ok',
+  payload: 'payload',
+  target_leaf_id: 'target_leaf_id',
+  topic: 'topic',
+  type: 'type',
+  view_key: 'view_key',
+}
+
+/** layout-state 字段键（payload/result/event 合并去重）。 */
+export const LayoutStateKeys = {
+  drawer_id: 'drawer_id',
+  instance_key: 'instance_key',
+  kind: 'kind',
+  layout_id: 'layout_id',
+  leaf_id: 'leaf_id',
+  node_id: 'node_id',
+  open: 'open',
+  tab_key: 'tab_key',
+  view_key: 'view_key',
+  visible: 'visible',
 }

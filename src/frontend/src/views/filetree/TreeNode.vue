@@ -33,8 +33,8 @@
       </span>
       <span v-else class="arrow-placeholder" />
 
-      <!-- Directory icons：关闭 / 打开使用注册表 folder / folder-opened -->
-      <Icon v-if="node.is_dir" :name="node.expanded ? 'folder-opened' : 'folder'" :size="14" :color="getIconColor(node)" class="node-icon" />
+      <!-- Directory icons：关闭 / 打开均为**细线**图标（folder-outline / folder-open，同一线宽） -->
+      <Icon v-if="node.is_dir" :name="node.expanded ? 'folder-open' : 'folder-outline'" :size="14" :color="getIconColor(node)" class="node-icon" />
       <!-- DB config icon (special file) -->
       <span v-else-if="isDBConfig(node)" class="node-icon">
         <Icon name="database" :size="14" :color="getIconColor(node)" />

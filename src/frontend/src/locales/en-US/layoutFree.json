@@ -1,6 +1,11 @@
 {
   "view": {
     "explorer": "Files",
+    "workspace": "Workspaces",
+    "filetree": "Project",
+    "sessions": "Sessions",
+    "memory": "Memory",
+    "extensions": "Extensions",
     "preview": "Preview",
     "chat": "Chat",
     "sessionTree": "Session tree",
@@ -20,7 +25,12 @@
     "langSwitcher": "Language",
     "ckStore": "CK Store",
     "layoutProfiles": "Layouts",
-    "dslStepsNoJob": "No job specified (jobId) — configure params in area settings"
+    "dslStepsNoJob": "No job specified (jobId) — configure params in area settings",
+    "extResource": "Knowledge",
+    "extSkill": "Skills",
+    "extTool": "Tools",
+    "extPrompt": "Commands",
+    "extAgent": "Agents"
   },
   "container": {
     "viewMissing": "This view is not implemented yet ({key})",
@@ -50,7 +60,9 @@
     "unknownNode": "Unknown node",
     "regionTitle": "Area: {name}",
     "nodeTitleRow": "Container (horizontal): {id}",
-    "nodeTitleColumn": "Container (vertical): {id}"
+    "nodeTitleColumn": "Container (vertical): {id}",
+    "layoutRefMissing": "Layout reference “{layoutId}” is missing or cyclic and cannot be rendered",
+    "layoutRefKind": "Sub-layout"
   },
   "contextMenu": {
     "splitRow": "Split: left / right",
@@ -80,7 +92,9 @@
     "blockedTip": "Fix them and click “Save & apply” again, or just discard changes.",
     "dismiss": "Dismiss",
     "jsonDraftTitle": "Draft JSON (the free layout container renders this after saving)",
-    "jsonImport": "Import text into draft"
+    "jsonImport": "Import text into draft",
+    "tabBars": "Toolbars",
+    "tabDrawers": "Drawers"
   },
   "command": {
     "reject": {
@@ -161,7 +175,8 @@
     "scenario": "Scenarios",
     "sessions": "Sessions",
     "taskDetail": "Task Detail",
-    "taskDetailTip": "Task detail (show / hide task area)"
+    "taskDetailTip": "Task detail (show / hide task area)",
+    "imageSrcMissing": "Image item has no source (src)"
   },
   "profiles": {
     "title": "Layout: {name}",
@@ -182,5 +197,28 @@
     "close": "Close",
     "empty": "No entries registered in this window",
     "emptyValue": "empty"
+  },
+  "hint": {
+    "notPersisted": "not persisted",
+    "validateViewNotFound": "{where} references a missing view: {viewKey}",
+    "validateMultiKey": "{where}: {label} is a multi-instance view; a matching key is required.",
+    "validateToolbarDeleted": "{where} references a custom toolbar that has been deleted.",
+    "validateMinGtMax": "{where}: minimum {axis} constraint exceeds maximum.",
+    "validateFixedTabsEmpty": "{where} is a fixed tab container; at least one tab is required.",
+    "validateNeedVisible": "At least one area must remain visible (cannot save with all hidden).",
+    "validateBadPopup": "{where}: invalid popup position.",
+    "validatePanelEmpty": "{where} requires at least one content view.",
+    "validateCommandMissing": "{where}: no command configured.",
+    "validateFreeTabGone": "{where}: the referenced free tab container no longer exists.",
+    "validateDrawerMissing": "{where}: no drawer selected for the command.",
+    "validateDrawerGone": "{where}: the drawer referenced by the command has been deleted.",
+    "validateAreaInvalid": "{where}: the command has no valid target area.",
+    "validateTopicMissing": "{where}: the \"publish MQ action\" has no topic.",
+    "validateAreaGone": "{where}: the command target area no longer exists.",
+    "validateOpenToFreeOnly": "{where}: the command can only open a view into a free tab container.",
+    "validateNeedFreeTab": "{where}: \"open into free tab container\" requires at least one free tab container in the layout.",
+    "validateViewMissing": "{where}: no view selected.",
+    "validateLayoutRefMissing": "{where} references a layout that does not exist: {layoutId}",
+    "validateImageSrcMissing": "{where} has an image item without a source (src)"
   }
 }

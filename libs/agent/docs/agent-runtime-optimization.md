@@ -431,14 +431,15 @@ Chat = board session（用户可见消息 / 展示板）
 ### 5.10 工具：策略、元数据与可中断性
 
 ```go
+// 工具声明面 = read_only + risk（只读即无外部副作用、可安全 abort）。
+// WaitInterruptible 是运行时事实（宿主/默认填充），不属于 .tool.md 声明面。
 type ToolMeta struct {
-    ReadOnly, SideEffect bool
-    BodyInterruptible    bool // 工具体执行期可安全抢占（只读工具一般 true）
-    WaitInterruptible    bool // 等待期可安全放弃/恢复（task_status = true）
-    Detachable           bool // 可转异步
-    Risk                 Risk // low/medium/high/irreversible
+    ReadOnly          bool // 不改外部状态（幂等；可安全 abort）
+    WaitInterruptible bool // 等待期可安全放弃/恢复；未声明工具默认 true
+    Risk              Risk // low/medium/high/irreversible（审批/沙箱提示）
 }
 
+// ToolPolicy 是**宿主**策略容器（内核不实例化）：审批/沙箱/异步/超时。
 type ToolPolicy struct {
     Allow, Deny     []string
     RequireApproval []string
@@ -450,7 +451,9 @@ type ToolPolicy struct {
 
 - 层级：进程默认 → agent 定义 → ChatConfig → Turn.Actor → 单次调用；**只收窄**。
 - 拒绝发 `tool_call_denied{code, tool, reason}`；审批/警告/沙箱/异步共用一套策略。
-- **两个 interruptible 分开**：`BodyInterruptible` 管“工具体执行中能否被 Stop/插话终止”，`WaitInterruptible` 管“等待期能否被安全放弃或恢复”。写文件的工具体不可抢占，但它若只是等一个无关回执，等待可以安全放弃；长轮询的等待可抢占，工具体却可能已经产生副作用。
+- **取消模式只由 `read_only` + `risk` 决定**：`risk=irreversible` → cooperative（绝不 abort）；
+  `read_only=true` → abort；其余 → cooperative。`wait_interruptible` 独立于取消模式，
+  只决定等待期能否插话/放弃（默认 true，保持既有语义）。
 - **长轮询工具反模式**：工具内部 `sleep`/轮询会让同步 `Dispatch` 阻塞，插话无法打断。
   正确做法：工具只做一次查询，返回 `{state:"running", poll_after}`；引擎进入 `awaiting_task`，
   由 `task_done` / `inbox insert` / 定时器三源唤醒。
@@ -510,7 +513,7 @@ type ToolCallState struct {
 }
 ```
 
-`Interruptible` 只描述**当前等待**能否被插话安全抢占：`waiting` 取 `WaitInterruptible`，其余阶段恒为 `false`（插话不抢占执行中的工具体）。`detached` 不阻塞当前 Turn，不参与可中断性判定。`BodyInterruptible` 不进入这个字段，它只参与 Stop/Cancel 决策；两者不可混用。
+`Interruptible` 只描述**当前等待**能否被插话安全抢占：`waiting` 取 `WaitInterruptible`，其余阶段恒为 `false`（插话不抢占执行中的工具体）。`detached` 不阻塞当前 Turn，不参与可中断性判定。`BodyInterruptible` 已移除（工具体抢占不纳入内核策略；长任务走任务树/子会话）。
 
 **Turn 暴露派生能力**，不持久化为独立状态：
 
@@ -811,7 +814,7 @@ type RetryState struct {
 | G4 | Stop 三态 + 安全点 | graceful / immediate / after_turn；停止时落快照 | Chat / Turn FSM |
 | G5 | 统一 interruption 协议 | ask / 审批 / 长任务 / 异步工具共用 id + response schema + long-running ids | Turn / Tool |
 | G6 | 订阅者隔离与 lag | 每订阅者独立游标；慢消费者只丢 delta | Chat.Subscribe / Agent emitter |
-| G7 | 工具策略与元数据 | readonly/side-effect/interruptible/detachable/risk；只收窄 | Actor / ToolPolicy |
+| G7 | 工具策略与元数据 | read_only/risk（声明）+ wait_interruptible（运行时）；只收窄 | Actor / ToolPolicy（宿主） |
 | G8 | 工具批次并发与合并 | 有界并发、首错仲裁、按 call id 合并 | Step / ToolInvoker |
 | G9 | 回放/conformance 测试基线 | 脚本化 LLM/Tool/Store + 事件断言 | testkit |
 | G10 | 附件/产物版本化 | 事件只记 artifact_delta，不塞正文 | Store / Snapshot |
@@ -1075,3 +1078,23 @@ event_lagged
 | G18/G19 | P3（成员/显式状态） |
 | G20 | P5（等待外置/插话抢占） |
 | G9/G12 | P5（测试/便捷层） |
+---
+
+## 附录 E：剩余风险登记（2026-11-29 交付后）
+
+> 本表是**长期风险台账**（不是待办清单）：每条都写明触发条件、当前兜底、收敛方向。状态随实施更新。
+
+| # | 风险 | 触发条件 / 影响 | 当前兜底 | 收敛方向 | 状态 |
+|---|---|---|---|---|---|
+| R1 | 审批缓存重启失效（已收敛：宿主默认持久） | 宿主未注入 `Options.ApprovalStore` → 进程内 map；重启后已同意项丢失 → 再次询问 | fail-closed（安全上无问题，仅体验成本） | 宿主注入持久 store（`data/runtimecache.ApprovalCache`，usr 库 + 过期索引）；**已实施** | ✅ 已收敛（2026-11-29） |
+| R2 | 计费记录未落库（已收敛：宿主默认持久） | 宿主未注入 `Options.CostStore` → 进程内环形 4096 条；进程退出即丢 | 仅广播/内存保留，不影响轮次 | 宿主注入批量落库 store（`data/runtimecache.CostStore`，有界保留 + 天级清理）；**已实施** | ✅ 已收敛（2026-11-29） |
+| R3 | `pre_hook_scope` 语义需显式声明 | 新插件若需跨 server 打点却按缺省 `self` 声明 → 看似生效实则漏打点 | 缺省 `self` 防误伤；history 已显式 `global` | 插件 manifest 评审项（28-plugins 已标注）；契约测试可加“声明了 subject 未声明 scope”的提示 | 已记录 |
+| R4 | `TestAgentRuntimePilotAsk` 负载敏感 | 整包 `go test ./...` 与其它模块并发时偶发失败（单测 10 次 + 整包重跑均绿） | CI 单包执行 | 排查该用例等待超时/CPU 竞争；如需可给 `waitEvent` 增加显式超时日志 | 已记录 |
+| R5 | `S-DOCS-01` 依赖外部产物 | `dist/mcps/markitdown/markitdown-mcp.exe` 未构建 → 恒 SKIP | 与旧套件同口径 SKIP | 发布流水线增加转换器构建步骤 | 已记录 |
+| R6 | 计费/审批的 UI 展示缺口 | 主题与 msgkeys 已就绪，前端尚无金额/审批审计视图 | 数据面可查询（`CostStore` 记录、审批缓存仅内部） | 后续功能点：设置页用量统计、审批审计面板 | 已记录 |
+| R7 | e2e 期间不得并发触碰被测 exe | 单实例转发会把 `--help`/额外启动当作激活 → 打开真实默认工作区，污染项目清单 | 本轮已确认（S-WS-DRAG-01 假失败根因） | 测试流程约定 + harness 预检改为读 PE 字符串/`build -Debug` 元数据，不发真实进程 | 已记录 |
+| R8 | 布局层英文缺失（已收敛） | 布局页签/栏条目/编辑器校验提示曾只渲染中文（`viewLabel` 未消费 `labelKey`；机制层 setHint 中文直写） | — | `viewLabel` 优先 `labelKey` + 布局机制提示/校验全部走 `layoutFree.hint.*`（zh/en 各一套）；`bar.*` 由 `labelI18n` 渲染期取值 | ✅ 已收敛（2026-11-30） |
+| R9 | 忙碌暂存通知判定依赖本地 isLoading（已收敛） | 前端本地流式态可能滞后于服务端运行态 → 忙碌期通知提前弹出（E2E S-CHAT-TOP-01 抖动） | — | 忙碌判定 = 本地 isLoading **或** `sessionStatus.running[sid]`（服务端快照）；收敛 flush 要求**显式同会话**终态，且 `llm-complete` 处理器必须把载荷传给 `clearTaskProgress(d)`（漏传 = flush 拿不到会话 → 暂存通知永不弹出；2026-11-30 实修 + 源码守卫） | ✅ 已收敛（2026-11-30） |
+| R10 | setup 外调用 `useI18n()`（已收敛） | 启动路径在 `await` 之后调 `useI18n()` → vue-i18n 抛 `MUST_BE_CALL_SETUP_TOP`（SyntaxError，未处理拒绝）；`maybeShowUnfinishedSubChats` 因此从未真正弹过启动提醒 | — | 叶子/非 setup 模块统一用全局实例 `i18n.global.t`（`useSubChats.js`，2026-11-30）；e2e 重启阶段出现该拒绝即为回归信号（run10 R-MQ-SCOPE-01 噪声来源） | ✅ 已收敛（2026-11-30） |
+| R11 | e2e 冷启动「插件工具面未就绪」（已收敛于 harness 闸门） | 全新构建后首次执行：Defender 扫描新插件 exe，13 个插件逐个拉起可达 1–2 分钟；期间 `tools-list` 缺项 → 群聊调度 / 智能体候选工具 / MCP hot_tools 三例假失败（run11；预热后同三例全绿） | — | e2e `_start_gui` 增「基线工具就绪」闸门（file_read/file_write/task_run/mcp_find，180s，超时告警不转 SKIP）；S-GROUP-02 钉 3 轮预算、M6 改同快照判定 | ✅ 已收敛（2026-11-30） |
+| R12 | 群聊参与者不收敛 → 上下文膨胀直至触顶 | 参与者始终不产出「【已收敛】」（如 mock 纯回显）→ 每轮 3× 回显放大，20 轮预算（D49）耗尽前即触发 `message content 超长（262144）`；群聊终态推迟到终审，耗时可超测试等待窗 | 到上限仍会终审收口（finished + 提示「可能未完成」）；`group_chat.max_rounds` 可配置（20–40） | 子会话启用压缩 / 每轮输入与工作会话历史设预算（截断或摘要）；长任务化并给进度 | 已记录 |

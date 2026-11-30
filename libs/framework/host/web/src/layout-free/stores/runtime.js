@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
-import { sortPinnedFirst } from '../utils/regions'
+import { sortPinnedFirst, tabKeyOf } from '../utils/regions'
+import { notifyLayoutState } from '../deps.js'
 
 /**
  * 运行时状态：自由 tab 容器的标签页、抽屉、当前激活区域、提示。
@@ -7,6 +8,26 @@ import { sortPinnedFirst } from '../utils/regions'
  * 所有变更都由域动作驱动（见 stores/actions.js）。
  */
 let tabSeq = 0
+
+/** 提示文案里的页签标题：view → viewKey；子布局 → layoutId */
+function tabTitleOf(ref) {
+  return ref?.layoutId ? ref.layoutId : ref?.viewKey || ''
+}
+
+/** 运行态通知：当前激活页签（layout v10 → MQ `layout-state{kind:'active-tab'}`） */
+function notifyActiveTab(leafId, key) {
+  if (!leafId) return
+  const tabKey = key || ''
+  const payload = { leaf_id: leafId, tab_key: tabKey }
+  if (tabKey.startsWith('layout:')) {
+    payload.layout_id = tabKey.slice(7)
+  } else if (tabKey) {
+    const [viewKey, instanceKey] = tabKey.split('|')
+    payload.view_key = viewKey
+    if (instanceKey) payload.instance_key = instanceKey
+  }
+  notifyLayoutState('active-tab', payload)
+}
 
 export const useRuntimeStore = defineStore('runtime', {
   state: () => ({
@@ -45,17 +66,18 @@ export const useRuntimeStore = defineStore('runtime', {
       if (!this.tabs[leafId]) this.tabs[leafId] = []
     },
 
-    /** 把一个 view 装入自由 tab 容器（已存在则激活） */
+    /** 把一个 view / 子布局装入自由 tab 容器（已存在则激活） */
     openTab(leafId, ref, source = 'command') {
       this.ensureTabs(leafId)
       const list = this.tabs[leafId]
       const label = ref.label || ''
-      const existing = list.find(
-        (t) => t.viewKey === ref.viewKey && t.instanceKey === ref.instanceKey && (t.label ?? '') === label,
-      )
+      // 页签内容：viewKey XOR layoutId（子布局页签的稳定标识 = `layout:<id>`）
+      const key = tabKeyOf(ref)
+      const existing = list.find((t) => tabKeyOf(t) === key && (t.label ?? '') === label)
       if (existing) {
         this.activeTab[leafId] = existing.tabId
-        this.hint = `已激活标签页：${existing.label || existing.viewKey}`
+        this.hint = `已激活标签页：${existing.label || tabTitleOf(existing)}`
+        notifyActiveTab(leafId, tabKeyOf(existing))
         return existing.tabId
       }
       tabSeq += 1
@@ -64,7 +86,8 @@ export const useRuntimeStore = defineStore('runtime', {
       list.push({ ...ref, tabId, source })
       this.tabs[leafId] = sortPinnedFirst(list)
       this.activeTab[leafId] = tabId
-      this.hint = `已打开：${ref.label || ref.viewKey}`
+      this.hint = `已打开：${ref.label || tabTitleOf(ref)}`
+      notifyActiveTab(leafId, key)
       return tabId
     },
 
@@ -77,6 +100,7 @@ export const useRuntimeStore = defineStore('runtime', {
       if (this.activeTab[leafId] === tabId) {
         const next = list[Math.min(idx, list.length - 1)]
         this.activeTab[leafId] = next ? next.tabId : ''
+        notifyActiveTab(leafId, next ? tabKeyOf(next) : '')
       }
     },
 
@@ -87,6 +111,8 @@ export const useRuntimeStore = defineStore('runtime', {
 
     activateTab(leafId, tabId) {
       this.activeTab[leafId] = tabId
+      const tab = (this.tabs[leafId] ?? []).find((t) => t.tabId === tabId)
+      notifyActiveTab(leafId, tab ? tabKeyOf(tab) : '')
     },
 
     /**
@@ -97,6 +123,7 @@ export const useRuntimeStore = defineStore('runtime', {
      */
     setFixedTab(nodeId, keyOrIndex) {
       this.activeFixedTab[nodeId] = keyOrIndex
+      notifyActiveTab(nodeId, typeof keyOrIndex === 'string' ? keyOrIndex : '')
     },
 
     /** 把某个自由 tab 移到首位（溢出弹框选中；只改显示顺序，不改配置） */
@@ -179,6 +206,7 @@ export const useRuntimeStore = defineStore('runtime', {
         existing.label = d.label ?? existing.label
         existing.icon = d.icon ?? existing.icon
         this.hint = `抽屉已激活：${d.drawerId}`
+        notifyLayoutState('drawer', { drawer_id: d.drawerId, open: true })
         return existing.drawerId
       }
       this.drawers.push({
@@ -189,12 +217,16 @@ export const useRuntimeStore = defineStore('runtime', {
         icon: d.icon ?? '',
       })
       this.hint = `抽屉已打开：${d.drawerId}`
+      notifyLayoutState('drawer', { drawer_id: d.drawerId, open: true })
       return d.drawerId
     },
 
     closeDrawer(drawerId) {
       const idx = this.drawers.findIndex((d) => d.drawerId === drawerId)
-      if (idx >= 0) this.drawers.splice(idx, 1)
+      if (idx >= 0) {
+        this.drawers.splice(idx, 1)
+        notifyLayoutState('drawer', { drawer_id: drawerId, open: false })
+      }
     },
 
     closeAllDrawers() {

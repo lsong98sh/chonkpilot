@@ -41,15 +41,29 @@ def _entry(env, name):
     return next((x for x in rows if x.get("name") == name), None)
 
 
-def _gw(env, name, args=None, work_dir=None):
-    res = env.req("chonk.mcp-tools-call", {
-        "name": name, "arguments": dict(args or {}),
-        "tool_call_display_name": "e2e-mcp", "work_dir": work_dir or env.workspace}) or {}
-    if res.get("isError"):
-        raise AssertionError("工具 %s isError: %r" % (name, res))
-    parts = [b.get("text") or "" for b in (res.get("content") or [])
-             if isinstance(b, dict) and b.get("type") == "text"]
-    return json.loads("\n".join(parts)) if parts else {}
+def _gw(env, name, args=None, work_dir=None, retries=25):
+    """调用网关工具并解析 JSON 结果。
+
+    配置变更（isolate/hot/enabled）会触发该 MCP server 的**异步重载**：工具会在
+    「摘除 → 重新注册」窗口内短暂 unknown tool。此处对 unknown tool 做有界重试
+    （其它 isError 仍立即失败，避免掩盖真实错误）。
+    """
+    last = None
+    for _ in range(retries):
+        res = env.req("chonk.mcp-tools-call", {
+            "name": name, "arguments": dict(args or {}),
+            "tool_call_display_name": "e2e-mcp",
+            "work_dir": work_dir or env.workspace}) or {}
+        parts = [b.get("text") or "" for b in (res.get("content") or [])
+                 if isinstance(b, dict) and b.get("type") == "text"]
+        text = "\n".join(parts)
+        if not res.get("isError"):
+            return json.loads(text) if text else {}
+        if "unknown tool" not in text:
+            raise AssertionError("工具 %s isError: %r" % (name, res))
+        last = res
+        time.sleep(0.4)
+    raise AssertionError("工具 %s 持续 unknown tool（重载窗口未收敛）: %r" % (name, last))
 
 
 def _wait_tools(env, names, present=True, timeout=90):
@@ -197,10 +211,16 @@ def s_mcp_fields_01(env):
         env.check("M9 「*」→ 全部工具 hot", _hot(tool_info) is True and _hot(tool_pid) is True,
                   {tool_info: _hot(tool_info), tool_pid: _hot(tool_pid)})
         _save(env, dict(base, hot_tools=[]))
-        env.wait(lambda: True if _hot(tool_info) is None and _hot(tool_pid) is None else None,
-                 "清空 hot_tools → hot 标记消失", timeout=90)
-        env.check("M6 清空 hot_tools → hot 消失（工具仍在工具面）",
-                  _hot(tool_info) is None and tool_info in _names(env))
+        # 空 hot_tools 保存会触发网关重载（工具面短暂重建）→ 「hot 已清」与「工具仍在」
+        # 必须**同一次快照**判定，否则两次查询之间工具被暂时摘除会造成假失败（run11）。
+        def _cleared_snapshot():
+            rows = _names(env)
+            hot_info = (rows.get(tool_info) or {}).get("_meta", {}).get("hot")
+            hot_pid = (rows.get(tool_pid) or {}).get("_meta", {}).get("hot")
+            return tool_info in rows and hot_info is None and hot_pid is None
+        env.wait(lambda: True if _cleared_snapshot() else None,
+                 "清空 hot_tools → hot 标记消失（工具仍在工具面）", timeout=90)
+        env.check("M6 清空 hot_tools → hot 消失（工具仍在工具面）", _cleared_snapshot())
 
         # M7 enabled=false → 工具面移除；恢复 → 重新出现
         _save(env, dict(base, enabled=False))

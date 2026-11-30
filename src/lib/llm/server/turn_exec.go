@@ -96,7 +96,7 @@ func (tc *turnCtx) finishTurn(res chat.TurnResult, err error, text string) {
 		Failed:       err != nil,
 		Canceled:     tc.ctx.Err() != nil,
 		MaxSteps:     err != nil && errors.Is(err, chat.ErrMaxSteps),
-		Retryable:    err != nil && retryableErr(err),
+		Retryable:    err != nil && tc.server.retryPolicy().Retryable(err),
 		Finish:       res.Finish,
 		Text:         text,
 		AutoContinue: tc.autoContinueEnabled(),

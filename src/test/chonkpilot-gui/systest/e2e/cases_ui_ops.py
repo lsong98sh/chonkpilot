@@ -2,12 +2,15 @@
 """`seeded` 阶段测试点 ⑩：**会话导航（原会话抽屉）/ 状态栏 / 长任务状态条目**。
 
 迁移自旧套件（仍保留在 run_all.py）：
-* `test_session_drawer.py` → S-SESS-UI-01（页签切换 / 列表 / 切换 / 重命名 / 删除 / fork / 复制对话 / 新建）
+* `test_session_drawer.py` → S-SESS-UI-01（工作区树列会话 / 点击开页签 / 活动高亮 / 折叠展开）
 * `test_statusbar.py`       → S-STATUS-01（条目化结构 / 语言切换 / DevTools / 记忆总量入口）
                               S-STATUS-02（记忆提取 & 上下文压缩：进行中/失败/完成 + 详情页）
 """
 
 import json
+import os
+import shutil
+import tempfile
 import time
 
 from .framework import case
@@ -17,15 +20,20 @@ def _js(env, code):
     return env.js(code)
 
 
-def _pane_open(env):
-    return env.js("(()=>{const p=document.querySelector('.sessions-pane');"
-                  "return !!p&&p.getBoundingClientRect().width>0})()") is True
-
-
 def _mode(env, mode):
     env.js("window.mq.emit('filetree-mode-select', {mode: %s}); 'ok'"
            % json.dumps(mode))
     time.sleep(0.4)
+
+
+def _left_tabs(env):
+    return env.jsj(
+        "JSON.stringify([...document.querySelectorAll("
+        "'.layout-leaf[data-leaf-id=\"leaf_file\"] > .leaf-main > .leaf-content > .tabbed > .tabbar .tab[data-tab-key]')]"
+        ".map(n=>({k:(n.dataset.tabKey||'').split('|')[0],"
+        "t:(n.querySelector('.tab-txt')?.textContent||'').trim()||n.title||'',"
+        "a:n.classList.contains('active')})))"
+    ) or []
 
 
 def _dialog_of(env, sid):
@@ -39,25 +47,6 @@ def _mk_session(env, sid, title):
     env.req("data-session-ensure-session", {"data": {"session_id": sid}})
     env.req("data-session-title", {"data": {"id": sid, "title": title}})
     return _dialog_of(env, sid)
-
-
-def _card(title):
-    """按会话标题定位卡片（`.session-id` 仅显示前 8 位，测试 id 前缀相同 → 不可用）。"""
-    return ("[...document.querySelectorAll('.sessions-pane .session-card')]"
-            ".find(c=>((c.querySelector('.session-title')||{}).textContent||'').trim()===%s)"
-            % json.dumps(title))
-
-
-def _titles(env):
-    return env.jsj("JSON.stringify([...document.querySelectorAll("
-                   "'.sessions-pane .session-title')].map(e=>e.textContent.trim()))") or []
-
-
-def _click_card_action(env, title, nth):
-    r = env.js("(()=>{const c=%s;if(!c)return 'no-card';"
-               "const b=c.querySelector('.session-actions button:nth-child(%d)');"
-               "if(!b)return 'no-btn';b.click();return 'ok';})()" % (_card(title), nth))
-    env.check("点击会话卡片「%s」第 %d 个动作" % (title, nth), r == "ok", r)
 
 
 def _primary_dialog(env):
@@ -96,11 +85,10 @@ def s_sess_ui_01(env):
     # 树可能在本用例建会话之前就已挂载（ensure-session 不同真实创建面，不广播 session-new）
     # → 显式沿真实消费路径触发一次会话表刷新，消除冷启动竞态（2026-11-22 批跑复现）。
     env.js("window.mq.emit('session-new', {}); 'ok'")
-    segs = env.jsj("JSON.stringify([...document.querySelectorAll('.explorer-seg-btn')]"
-                   ".map(e=>e.textContent.trim()))") or []
-    env.check("左侧导航含 工作区·项目·记忆·扩展",
-              segs[:4] in (["工作区", "项目", "记忆", "扩展"],
-                           ["Workspaces", "Project", "Memory", "Extensions"]), segs[:6])
+    tabs = _left_tabs(env)
+    env.check("左侧导航 = 工作区·项目·会话·记忆·扩展（5 个独立 view）",
+              [t.get("k") for t in tabs] == ["workspace", "filetree", "sessions", "memory", "extensions"],
+              tabs)
 
     env.wait(lambda: True if {"E2E Drawer One", "E2E Drawer Two"} <= set(_ws_titles(env))
              else None, "两条会话行就绪", timeout=30)
@@ -140,6 +128,186 @@ def s_sess_ui_01(env):
     env.check("会话导航组无前端错误", len(errs) == 0, errs[:3])
 
 
+def _ctx_items(env):
+    return env.jsj("JSON.stringify([...document.querySelectorAll('.ck-ctx-menu .ck-ctx-label')]"
+                   ".map(n=>n.textContent.trim()))") or []
+
+
+def _ctx_click(env, label):
+    return env.js("""(()=>{const b=[...document.querySelectorAll('.ck-ctx-menu .ck-ctx-item')]
+      .find(n=>((n.querySelector('.ck-ctx-label')||{}).textContent||'').trim()===%s);
+      if(!b)return 'no-item';b.dispatchEvent(new MouseEvent('click',{bubbles:true}));return 'ok';})()"""
+                   % json.dumps(label))
+
+
+def _ctx_open(env, sel):
+    return env.js("""(()=>{const r=%s;if(!r)return 'no-row';
+      r.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,
+        clientX:420,clientY:320}));return 'ok';})()""" % sel)
+
+
+@case("S-WS-MENU-01", "工作区", "工作区右键菜单：会话置顶/归档/恢复 + 项目显示归档/置顶",
+      stage="seeded", order=331, fp="左侧工作区树 · 右键菜单（2026-11-28）",
+      desc="会话右键含 置顶/重命名/在新窗口打开/归档；归档后默认隐藏，项目菜单「显示归档」后灰色置底；"
+           "恢复归档回到活动区；项目/会话置顶标记生效。")
+def s_ws_menu_01(env):
+    sid = "e2e-menu-%s" % env.run_id
+    title = "E2E Menu Session"
+    # B7：基线必须落在「会话行尚不存在」时（先切到工作区树，再建会话）——
+    # 若先 ensure 再建基线，树已渲染该行，`session-new` 刷新不会产生 DOM 变化。
+    _mode(env, "workspaces")
+    env.wait(lambda: True if _ws_open(env) else None, "工作区树可见", timeout=20)
+    env.snap()  # B7：新增会话前基线
+    for _ in range(3):
+        _mk_session(env, sid, title)
+        if sid in {str(x.get("session_id")) for x in
+                   ((env.req("data-session-list", {}) or {}).get("list") or []) if isinstance(x, dict)}:
+            break
+    env.js("window.mq.emit('session-new', {}); 'ok'")
+    env.wait(lambda: True if title in _ws_titles(env) else None, "目标会话行就绪", timeout=30)
+    env.snap_diff("新增会话后 DOM 变化（工作区树出现新行）")
+    row_sel = ("[...document.querySelectorAll('.ws-tree .ws-session')]"
+               ".find(x=>((x.querySelector('.ws-label')||{}).textContent||'').trim()===%s)"
+               % json.dumps(title))
+
+    # 会话右键：菜单项齐备；置顶 → 行带 pinned。
+    env.capture(["data-session-meta-changed", "gui.project.changed"])
+    env.snap()  # B7：右键前基线
+    env.check("右键会话行", _ctx_open(env, row_sel) == "ok")
+    env.snap_diff("打开右键菜单后 DOM 变化（菜单出现）")
+    items = _ctx_items(env)
+    env.check("会话菜单含 置顶/重命名/在新窗口打开/归档",
+              all(x in items for x in ("置顶", "重命名", "在新窗口打开", "归档")), items)
+    env.snap()  # B7：置顶前基线
+    env.check("点击会话「置顶」", _ctx_click(env, "置顶") == "ok")
+    env.wait(lambda: True if env.js("!!document.querySelector('.ws-tree .ws-session.pinned')") is True
+             else None, "会话置顶标记", timeout=10)
+    env.snap_diff("置顶后 DOM 变化（pinned 标记/排序）")
+    env.check("会话行 pinned", env.js("!!document.querySelector('.ws-tree .ws-session.pinned')") is True)
+    # 广播证据：菜单 → workspace-action → 数据面写入 → data-session-meta-changed（全局）。
+    # env.events 返回 {topic,payload,ts} 信封（不是裸 payload）→ 判据取 payload。
+    def _meta_pinned():
+        return [e.get("payload") or {} for e in env.events("data-session-meta-changed")
+                if (e.get("payload") or {}).get("session_id") == sid
+                and (e.get("payload") or {}).get("pinned") is True]
+
+    env.wait(lambda: _meta_pinned() or None, "会话置顶广播", timeout=10)
+    env.check("会话置顶产生 meta-changed 广播（pinned=true）", bool(_meta_pinned()),
+              (env.events("data-session-meta-changed") or [])[-2:])
+
+    # 归档（空闲会话无需确认）→ 默认隐藏。
+    env.check("再次右键会话行", _ctx_open(env, row_sel) == "ok")
+    env.snap()  # B7：归档前基线
+    env.check("点击会话「归档」", _ctx_click(env, "归档") == "ok")
+    env.wait(lambda: True if title not in _ws_titles(env) else None, "归档后默认隐藏", timeout=10)
+    env.snap_diff("归档后 DOM 变化（会话行移出活动区）")
+    env.check("归档会话默认不显示", title not in _ws_titles(env), _ws_titles(env))
+
+    # 项目右键：显示归档 → 灰色置底可见。
+    proj_sel = ("document.querySelector('.ws-tree .ws-project-row')")
+    env.check("右键项目行", _ctx_open(env, proj_sel) == "ok")
+    pitems = _ctx_items(env)
+    env.check("项目菜单含 置顶/重命名/在资源管理器/ PowerShell / CMD /复制路径/显示归档/清理归档/删除",
+              all(any(lbl in x for x in pitems) for lbl in
+                  ("置顶", "重命名", "在资源管理器", "PowerShell", "CMD", "复制路径", "显示归档", "清理归档", "删除")),
+              pitems)
+    env.check("点击项目「显示归档」", _ctx_click(env, "显示归档") == "ok")
+    env.wait(lambda: True if env.js("!!document.querySelector('.ws-tree .ws-session.archived')") is True
+             else None, "归档行显示", timeout=15)
+    env.check("归档行灰色置底（archived class）",
+              env.js("!!document.querySelector('.ws-tree .ws-session.archived')") is True)
+
+    # 恢复归档 → 回到活动区（不再 archived）。
+    env.check("右键归档行", _ctx_open(env, row_sel) == "ok")
+    env.check("点击会话「恢复归档」", _ctx_click(env, "恢复归档") == "ok")
+    env.wait(lambda: True if env.js("!!document.querySelector('.ws-tree .ws-session.archived')") is False
+             else None, "恢复归档", timeout=10)
+    env.check("恢复后不再 archived",
+              env.js("!!document.querySelector('.ws-tree .ws-session.archived')") is False)
+
+    # 项目置顶标记（菜单项变成取消置顶）。
+    env.check("右键项目行（置顶）", _ctx_open(env, proj_sel) == "ok")
+    env.check("点击项目「置顶」", _ctx_click(env, "置顶") == "ok")
+    env.wait(lambda: True if env.js("!!document.querySelector('.ws-tree .ws-project-row .ws-pin')") is True
+             else None, "项目置顶标记", timeout=10)
+    env.check("项目行 pinned", env.js("!!document.querySelector('.ws-tree .ws-project-row .ws-pin')") is True)
+    def _proj_pinned():
+        return [e.get("payload") or {} for e in env.events("gui.project.changed")
+                if any((x or {}).get("pinned") is True
+                       for x in ((e.get("payload") or {}).get("projects") or []))]
+
+    env.wait(lambda: _proj_pinned() or None, "项目置顶广播", timeout=10)
+    env.check("项目置顶产生 project.changed 广播", bool(_proj_pinned()),
+              (env.events("gui.project.changed") or [])[-2:])
+    env.check("右键项目行（取消置顶）", _ctx_open(env, proj_sel) == "ok")
+    env.check("点击项目「取消置顶」", _ctx_click(env, "取消置顶") == "ok")
+    env.wait(lambda: True if env.js("!!document.querySelector('.ws-tree .ws-project-row .ws-pin')") is False
+             else None, "取消置顶", timeout=10)
+
+    # 能力验证：模拟 LLM/插件（服务端发布）直接发 `workspace-action`（与菜单同一主题）→
+    # 后端执行 + 广播 → 本窗口行状态随 data-session-meta-changed 收敛。
+    row_pin = ("(()=>{const r=[...document.querySelectorAll('.ws-tree .ws-session')]"
+               ".find(x=>((x.querySelector('.ws-label')||{}).textContent||'').trim()===%s);"
+               "return !!(r&&r.classList.contains('pinned'));})()" % json.dumps(title))
+    env.check("工具动作前会话仍置顶", env.js(row_pin) is True)
+    raw = env.publish("workspace-action", {
+        "kind": "session", "session_id": sid, "work_dir": env.workspace, "pinned": False})
+    env.check("workspace-action 受理", (raw or {}).get("ok") is True
+              and (((raw or {}).get("result") or {}).get("ok") is True), raw)
+    env.wait(lambda: True if env.js(row_pin) is False else None,
+             "工具触发的取消置顶经广播生效", timeout=10)
+    env.check("工具动作与菜单同主题（广播收敛）", env.js(row_pin) is False)
+
+    _mode(env, "project")
+
+
+@case("S-WS-DRAG-01", "工作区", "项目拖拽排序：同分区内拖拽 → gui.project.update{order} 持久化",
+      stage="seeded", order=332, fp="左侧工作区树 · 项目拖拽排序（2026-11-28）",
+      desc="临时添加项目 B（gui.project.add）→ 两个项目行；合成 HTML5 拖拽把首行拖到次行 → "
+           "GUI 发送 order 全量数组 → gui.project.list 顺序变为 B 在前。")
+def s_ws_drag_01(env):
+    bdir = tempfile.mkdtemp(prefix="e2e-ws-drag-")
+    try:
+        env.req("gui.project.add", {"work_dir": bdir})
+        _mode(env, "workspaces")
+        env.wait(lambda: True if _ws_open(env) else None, "工作区树可见", timeout=20)
+        env.wait(lambda: True if int(env.js(
+            "document.querySelectorAll('.ws-tree .ws-project-row').length") or 0) >= 2 else None,
+            "两个项目行", timeout=20)
+        before = env.jsj("JSON.stringify([...document.querySelectorAll('.ws-tree .ws-project-row')]"
+                         ".map(n=>n.getAttribute('title')))") or []
+        env.check("初始项目行 ≥2", len(before) >= 2, before)
+
+        res = env.js("""(()=>{const rows=[...document.querySelectorAll('.ws-tree .ws-project-row')];
+          if(rows.length<2)return 'no-rows';
+          const a=rows[0], b=rows[1], dt=new DataTransfer();
+          a.dispatchEvent(new DragEvent('dragstart',{bubbles:true,cancelable:true,dataTransfer:dt}));
+          b.dispatchEvent(new DragEvent('dragover',{bubbles:true,cancelable:true,dataTransfer:dt}));
+          b.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:dt}));
+          a.dispatchEvent(new DragEvent('dragend',{bubbles:true,cancelable:true,dataTransfer:dt}));
+          return 'ok';})()""")
+        env.check("合成拖拽事件", res == "ok", res)
+
+        want = os.path.normcase(os.path.normpath(bdir))
+
+        def ordered():
+            ps = (env.req("gui.project.list", {}) or {}).get("projects") or []
+            wds = [os.path.normcase(os.path.normpath(p.get("work_dir") or "")) for p in ps]
+            return wds if len(wds) >= 2 and wds[0] == want else None
+
+        env.wait(ordered, "项目顺序持久化（B 在前）", timeout=15)
+        wds = ordered()
+        env.check("拖拽后 gui.project.list 顺序 = B 在前", bool(wds), wds)
+        env.check("原首项目已移到第二位", len(wds) >= 2 and wds[1] != want, wds[:3])
+    finally:
+        try:
+            env.req("gui.project.remove", {"work_dir": bdir})
+        except Exception:
+            pass
+        shutil.rmtree(bdir, ignore_errors=True)
+        _mode(env, "project")
+
+
 def _ws_open(env):
     """工作区树面板是否可见（切到 workspaces 模式后首帧/异步切换的等待判据）。"""
     return bool(env.js("(()=>{const n=document.querySelector('.ws-tree');"
@@ -161,8 +329,10 @@ def _ws_active(env):
 
 
 def _ws_tabs(env):
-    return env.jsj("JSON.stringify([...document.querySelectorAll('.ws-tabs .ws-tab-label')]"
-                   ".map(n=>(n.textContent||'').trim()))") or []
+    # v10（2026-11-30）：右侧聊天取消页签栏 → 以「已挂载的聊天实例」为用户可见的页签等价物
+    # （最多 3 个 LRU，data-session-title = 会话标题）。
+    return env.jsj("JSON.stringify([...document.querySelectorAll('.ws-pane[data-session-title]')]"
+                   ".map(n=>(n.getAttribute('data-session-title')||'').trim()))") or []
 
 
 def _ws_click(env, title):

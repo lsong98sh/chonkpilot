@@ -9,15 +9,22 @@ import { uid } from '../utils/layout'
 import { getView } from '../config/views'
 import { defaultConfig } from '../config/defaultConfig'
 import { walk, isLeaf } from '../utils/layout'
-import { regionKind, upgradeLeaf, TOOLBAR_POSITIONS } from '../utils/regions'
+import { regionKind, upgradeLeaf, upgradeTab, TOOLBAR_POSITIONS, TAB_LABEL_MODES } from '../utils/regions'
+import { normalizeSize } from '../utils/cssSize'
 
 export const STORAGE_KEY = 'layout-free:config:v1'
 
 /** 栏条目的三个区 */
 export const BAR_ZONES = ['left', 'center', 'right']
 
-/** 配置版本：6 = 栏统一成对象结构（background / zoneBackground / items）+ 背景色 */
-export const CONFIG_VERSION = 6
+/**
+ * 配置版本：10 = 命名布局库（mainLayoutId/layouts）+ layoutId 引用 + 栏 size/新条目。
+ * （历史：6 = 栏统一成对象结构 + 背景色。）
+ */
+export const CONFIG_VERSION = 10
+
+/** 布局文档版本（与 CONFIG_VERSION 同口径；宿主 layout.free 也用它） */
+export const DOC_VERSION = 10
 
 /** 自定义工具栏在 barKey 里的前缀 */
 export function customBarKey(id) {
@@ -73,31 +80,37 @@ function normBg(v) {
 }
 
 /**
- * 栏内 view 条目的尺寸：正数 = px；`数字%` = 百分比（相对所在区）；
- * 其它非法值 → 默认值。与 `LfBarItem#viewStyle` / 编辑器单位下拉同一口径。
+ * 栏内 view/image 条目的尺寸：px/em/rem/auto/fit-content/`数字%`，非法 → fallback。
+ * 与 `LfBarItem` / 编辑器单位下拉同一口径。
  */
 function normBarSize(v, fallback) {
-  if (typeof v === 'string') {
-    const s = v.trim()
-    if (/^\d+(\.\d+)?%$/.test(s)) return s
-  }
-  const n = Number(v)
-  return Number.isFinite(n) && n > 0 ? n : fallback
+  return normalizeSize(v, { fallback, allowPercent: true, allowAuto: true, allowFit: true })
+}
+
+/** 分割线厚度 / 间距：px/em/rem（不支持 auto / 百分比） */
+function normThickness(v, fallback) {
+  return normalizeSize(v, { fallback, allowPercent: false, allowAuto: false, allowFit: false })
+}
+
+/** 栏（整条）厚度：横向 = 高、纵向 = 宽；px/em/rem/auto/fit-content */
+function normBarThickness(v) {
+  return normalizeSize(v, { fallback: 'auto' })
 }
 
 /** 把「可能是数组（旧结构）」的栏统一成对象结构 */
 function asBar(raw) {
   if (Array.isArray(raw)) {
-    return { background: '', zoneBackground: normZoneBg(null), items: raw }
+    return { background: '', zoneBackground: normZoneBg(null), items: raw, size: 'auto' }
   }
   if (raw && typeof raw === 'object') {
     return {
       background: normBg(raw.background),
       zoneBackground: normZoneBg(raw.zoneBackground),
       items: Array.isArray(raw.items) ? raw.items : [],
+      size: normBarThickness(raw.size),
     }
   }
-  return { background: '', zoneBackground: normZoneBg(null), items: [] }
+  return { background: '', zoneBackground: normZoneBg(null), items: [], size: 'auto' }
 }
 
 /**
@@ -111,26 +124,70 @@ function asBar(raw) {
 export function collectToolbarRefs(cfg, id) {
   const out = []
   if (!cfg || !id) return out
-  walk(cfg.layout, (n) => {
-    if (n.toolbar?.toolbarId !== id) return
-    out.push(n.type === 'leaf' ? `区域「${n.title || regionKind(n)}」` : `容器「${n.id}」`)
-  })
+  const scan = (root) => {
+    if (!root) return
+    walk(root, (n) => {
+      if (n.toolbar?.toolbarId !== id) return
+      out.push(n.type === 'leaf' ? `区域「${n.title || regionKind(n)}」` : `容器「${n.id}」`)
+    })
+  }
+  scan(cfg.layout)
+  for (const entry of Object.values(cfg.layouts || {})) scan(entry?.root)
   ;(cfg.drawers ?? []).forEach((d) => {
     if (d.toolbarId === id) out.push(`抽屉「${d.label}」`)
   })
   return out
 }
 
+/** 尺寸约束（表达式）：非法 → 删除；合法保留规范值 */
+function normConstraint(v) {
+  if (v === undefined || v === null || v === '') return undefined
+  return normalizeSize(v, { fallback: null, allowPercent: false, allowAuto: true, allowFit: true })
+}
+
+/** 规范化一个节点树（主布局 / 每个子布局共用） */
+function normNodeTree(root, toolbarIds) {
+  if (!root || typeof root !== 'object') return root
+  walk(root, (node) => {
+    node.background = normBg(node.background)
+    if (node.layoutId !== undefined && typeof node.layoutId !== 'string') node.layoutId = undefined
+    if (!isLeaf(node)) {
+      const tb = node.toolbar
+      if (tb && !toolbarIds.has(tb.toolbarId)) node.toolbar = null
+      else if (tb && !TOOLBAR_POSITIONS.some((p) => p.value === tb.position)) tb.position = 'top'
+      return
+    }
+    upgradeLeaf(node)
+    // 尺寸约束：px/em/rem/auto/fit-content；非法值清掉
+    for (const k of ['minWidth', 'maxWidth', 'minHeight', 'maxHeight']) {
+      const v = normConstraint(node[k])
+      if (v === undefined || v === null) delete node[k]
+      else node[k] = v
+    }
+    // 页签：viewKey XOR layoutId + 显示字段规范化
+    if (Array.isArray(node.tabs)) {
+      node.tabs.forEach((t) => {
+        if (!t || typeof t !== 'object') return
+        upgradeTab(t)
+        if (t.layoutId !== undefined && typeof t.layoutId !== 'string') t.layoutId = undefined
+        if (t.icon !== undefined) t.icon = String(t.icon || '')
+        if (t.params !== undefined && (typeof t.params !== 'object' || t.params === null)) t.params = undefined
+      })
+    }
+    if (!TAB_LABEL_MODES.some((m) => m.value === node.tabLabelMode)) node.tabLabelMode = 'both'
+    // 懒挂载（仅 tab 容器）：首次激活前不挂载（重型 view 不必启动时全部取数）
+    node.lazyTabs = node.lazyTabs === true ? true : undefined
+    // 区域自定义工具栏：位置合法 + 引用存在
+    const tb = node.toolbar
+    if (tb && !toolbarIds.has(tb.toolbarId)) node.toolbar = null
+    else if (tb && !TOOLBAR_POSITIONS.some((p) => p.value === tb.position)) tb.position = 'top'
+  })
+  return root
+}
+
 /**
- * 规范化配置：
- * - 栏条目补齐 kind / zone；
- * - 每个区域升级为 kind 结构（tabs 挂在区域上），补齐尺寸约束与背景色；
- * - 旧字段 toolbar → topToolbar（顶部工具栏），自定义工具栏列表补齐；
- * - 区域 / 容器 / 抽屉引用的自定义工具栏做存在性校验，悬空引用清空；
- * - 背景色：顶部工具栏 / 状态栏（含每区）/ 自定义工具栏（含每区）/ 容器 / 区域。
- *
- * ⚠️ 会**原地修改** `config.layout`（`walk` 直接改 node）并复用其中的节点对象。
- * 调用方如果要保留原对象，必须先 `cloneTree` 再传进来（store 里的 save/init 都是这么做的）。
+ * 规范化配置（v10）：命名布局库 + 栏尺寸 + 新条目类型。
+ * ⚠️ 会原地修改传入对象；store 的 save/init 已先 clone。
  */
 export function normalize(config) {
   const base = defaultConfig()
@@ -138,7 +195,8 @@ export function normalize(config) {
 
   const bar = (list) =>
     (Array.isArray(list) ? list : []).map((it) => {
-      const kind = it.kind === 'menu' || it.kind === 'view' ? it.kind : 'button'
+      const allowed = ['button', 'menu', 'view', 'image', 'separator']
+      const kind = allowed.includes(it.kind) ? it.kind : 'button'
       const out = {
         ...it,
         kind,
@@ -155,6 +213,26 @@ export function normalize(config) {
         out.width = normBarSize(out.width, def?.defaultWidth ?? 260)
         out.height = normBarSize(out.height, def?.defaultHeight ?? 120)
         out.grow = out.grow === true
+      } else if (kind === 'image') {
+        out.children = undefined
+        out.style = undefined
+        out.src = typeof out.src === 'string' ? out.src : ''
+        out.alt = typeof out.alt === 'string' ? out.alt : ''
+        out.width = normBarSize(out.width, 'auto')
+        out.height = normBarSize(out.height, 'auto')
+        out.grow = out.grow === true
+        out.fit = ['cover', 'contain', 'fill', 'none', 'scale-down'].includes(out.fit) ? out.fit : 'contain'
+        // 图片条目可点击（例如 logo → 打开主页 / 关于）
+        if (!out.command || typeof out.command !== 'object') out.command = undefined
+      } else if (kind === 'separator') {
+        out.children = undefined
+        out.command = undefined
+        out.style = undefined
+        out.icon = undefined
+        out.label = ''
+        out.thickness = normThickness(out.thickness, 1)
+        out.color = typeof out.color === 'string' ? out.color : ''
+        out.margin = normThickness(out.margin, 4)
       } else {
         out.children = undefined
         if (!out.style) out.style = 'icon-text'
@@ -169,6 +247,7 @@ export function normalize(config) {
       label: t.label || '自定义工具栏',
       background: b.background,
       zoneBackground: b.zoneBackground,
+      size: b.size,
       items: bar(b.items),
     }
   })
@@ -176,37 +255,33 @@ export function normalize(config) {
   const topBar = asBar(config.topToolbar ?? config.toolbar)
   const statusBar = asBar(config.statusbar)
 
-  const layout = config.layout
-  walk(layout, (node) => {
-    // 容器（split）与区域都能设背景色
-    node.background = normBg(node.background)
-    // 容器（split）也可以挂自定义工具栏
-    if (!isLeaf(node)) {
-      const tb = node.toolbar
-      if (tb && !toolbarIds.has(tb.toolbarId)) node.toolbar = null
-      else if (tb && !TOOLBAR_POSITIONS.some((p) => p.value === tb.position)) tb.position = 'top'
-      return
+  const layout = normNodeTree(config.layout, toolbarIds)
+  const layouts = {}
+  if (config.layouts && typeof config.layouts === 'object') {
+    for (const [id, entry] of Object.entries(config.layouts)) {
+      if (!entry || typeof entry !== 'object' || !entry.root) continue
+      layouts[id] = {
+        name: typeof entry.name === 'string' && entry.name ? entry.name : id,
+        root: normNodeTree(entry.root, toolbarIds),
+      }
     }
-    upgradeLeaf(node)
-    // 尺寸约束：只保留合法正数
-    for (const k of ['minWidth', 'maxWidth', 'minHeight', 'maxHeight']) {
-      const n = Number(node[k])
-      if (!Number.isFinite(n) || n <= 0) delete node[k]
-    }
-    // 区域自定义工具栏：位置合法 + 引用存在
-    const tb = node.toolbar
-    if (tb && !toolbarIds.has(tb.toolbarId)) node.toolbar = null
-    else if (tb && !TOOLBAR_POSITIONS.some((p) => p.value === tb.position)) tb.position = 'top'
-  })
+  }
+  const mainLayoutId = typeof config.mainLayoutId === 'string' && config.mainLayoutId
+    ? config.mainLayoutId
+    : 'main-layout'
 
   const drawers = (Array.isArray(config.drawers) ? config.drawers : []).map((d) => ({
     ...d,
+    layoutId: typeof d.layoutId === 'string' && d.layoutId ? d.layoutId : undefined,
+    size: normalizeSize(d.size, { fallback: 360, allowPercent: false, allowAuto: false, allowFit: false }),
     toolbarId: toolbarIds.has(d.toolbarId) ? d.toolbarId : null,
     toolbarPosition: TOOLBAR_POSITIONS.some((p) => p.value === d.toolbarPosition) ? d.toolbarPosition : 'top',
   }))
 
   return {
-    version: config.version ?? CONFIG_VERSION,
+    version: CONFIG_VERSION,
+    mainLayoutId,
+    layouts,
     layout,
     topToolbar: { ...topBar, items: bar(topBar.items) },
     statusbar: { ...statusBar, items: bar(statusBar.items) },

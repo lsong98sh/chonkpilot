@@ -146,6 +146,13 @@ const props = defineProps({
   // 命中消息加高亮描边（关键字不在 markdown/代码块里二次包裹，避免破坏既有渲染）。
   findText: { type: String, default: '' },
   findActiveId: { type: String, default: '' },
+  /**
+   * 是否当前可见实例（多 ChatPanel LRU，v10）：只有可见实例声明
+   * `data-session-active-set`（后端据此判断「当前活动会话」，用于取消自动续写）。
+   */
+  active: { type: Boolean, default: true },
+  /** 是否跟随全局 `session-changed`（页签绑定面板传 false；只认自己的 props.sessionId） */
+  followSelection: { type: Boolean, default: true },
 })
 
 // 主会话 cancel（§〇.7）：全部级联，无弹框
@@ -507,6 +514,9 @@ const prevTurnActive = ref(false)
 
 // ── Auto-scroll on content updates ──
 onUpdated(() => {
+  // 多实例 LRU：同步可见性 / 会话绑定（不引入 watch，按 §4.2 项目约定）
+  syncActiveProp()
+  syncSessionProp()
   const ta = turnActive.value
   // When turn becomes active, re-enable auto-scroll
   if (ta && !prevTurnActive.value) {
@@ -692,6 +702,40 @@ async function revealMessage(messageId, maxPages = 5) {
 // Tracks the last session id this component has processed to avoid duplicate
 // reloads when ChatPanel (the prop source) updates before we receive the event.
 const activeSessionId = ref(null)
+
+/* ── 活动会话声明（多实例 LRU，v10）────────────────────────────
+ * 同一窗口可能同时挂载最多 3 个 ChatPanel（只有 1 个可见）。后端只认「当前活动会话」，
+ * 若每个实例挂载/切换都声明，隐藏实例会把活动会话抢走 → 自动续写取消判定错乱。
+ * 规则：只有 props.active !== false 的实例声明；切到隐藏时只放弃声明（不发空，避免
+ * 与新可见实例的声明竞态）；卸载时若仍持有声明才发空。
+ */
+let activeClaimed = false
+let lastActiveProp = props.active !== false
+let lastSessionProp = props.sessionId || ''
+
+function emitActiveSet(sid) {
+  // 只读 viewer（会话详情 / 预览区聊天记录）不代表「当前活动会话」，不得抢声明
+  if (props.active === false || props.viewer) return
+  mq.emit(EventNames.dataSessionActiveSet, { session_id: sid || '', work_dir: props.workDir })
+  activeClaimed = true
+}
+
+/** 可见性变化（v-show 切换）：新可见 → 声明；转隐藏 → 放弃声明（不发空） */
+function syncActiveProp() {
+  const isActive = props.active !== false
+  if (isActive === lastActiveProp) return
+  lastActiveProp = isActive
+  if (isActive) emitActiveSet(activeSessionId.value || props.sessionId || '')
+  else activeClaimed = false
+}
+
+/** props.sessionId 变化（草稿页签首条消息绑定 / 绑定面板换会话）→ 与全局事件同一条收敛路径 */
+function syncSessionProp() {
+  const sid = props.sessionId || ''
+  if (sid === lastSessionProp) return
+  lastSessionProp = sid
+  if ((activeSessionId.value || '') !== sid) onSessionChanged({ session_id: sid })
+}
 
 // 滚动事件按会话隔离：主 LLM（ChatPanel）与子 LLM（SessionChat viewer）是
 // 独立的 MessageList 实例，全局 msg-scroll-top/bottom 事件必须只作用于
@@ -883,7 +927,7 @@ async function onSessionChanged({ session_id }) {
   // 切换会话：重置续写计数（自动续写由后端承担，切换即取消；见 data-session-active-set）
   autoContinueCount.value = 0
   activeSessionId.value = newId
-  mq.emit(EventNames.dataSessionActiveSet, { session_id: newId || '', work_dir: props.workDir })
+  emitActiveSet(newId || '')
   // 空回复/输出标记随会话重置（S21）
   turnHadOutput = false
   notifyTurn.value = false
@@ -1572,17 +1616,20 @@ onMounted(async () => {
     sendContinue()
   })
 
-  if (props.viewer) {
+  if (props.viewer && props.followSelection) {
     // 子会话详情（只读查看）：跟随 subsession-changed 切换会话，流订阅已常驻。
+    // followSelection=false（预览区聊天记录）= 固定页面传入的会话，不跟随任何切换。
     unsubSessionChanged = mq.on(EventNames.subsessionChanged, onSessionChanged)
-  } else {
+  } else if (!props.viewer && props.followSelection) {
+    // 页签绑定面板（followSelection=false）只认自己的 props.sessionId，
+    // 否则隐藏的 LRU 实例会被全局切换带走。
     unsubSessionChanged = mq.on(EventNames.sessionChanged, onSessionChanged)
   }
 
   // If already have sessionId on mount, load messages + 评估"继续"
   if (props.sessionId) {
     activeSessionId.value = props.sessionId
-    mq.emit(EventNames.dataSessionActiveSet, { session_id: props.sessionId, work_dir: props.workDir })
+    emitActiveSet(props.sessionId)
     await loadMessages(props.sessionId, resolveDialogId())
     pruneItemHeights() // 整体重载后淘汰旧 msg.id 高度缓存条目
     await refreshInbox() // 重启拉回：pending inbox（默认不自动发送，仅显示队列）
@@ -1606,7 +1653,11 @@ onMounted(async () => {
 
 onUnmounted(() => {
   // 关窗/卸载 → 清空活动会话（后端据此取消待触发的自动续写；提示条随窗口消失）。
-  mq.emit(EventNames.dataSessionActiveSet, { session_id: '', work_dir: props.workDir })
+  // 只有仍持有声明的实例才清空：隐藏实例 / 被 LRU 淘汰的实例不能把可见实例的声明抹掉。
+  if (activeClaimed) {
+    activeClaimed = false
+    mq.emit(EventNames.dataSessionActiveSet, { session_id: '', work_dir: props.workDir })
+  }
   if (listResizeObserver) { listResizeObserver.disconnect(); listResizeObserver = null }
   if (measureRafId != null) { cancelAnimationFrame(measureRafId); measureRafId = null }
   if (scrollRafId != null) { cancelAnimationFrame(scrollRafId); scrollRafId = null }

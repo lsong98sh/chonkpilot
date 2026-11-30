@@ -35,8 +35,20 @@ def s_prj_data_01(env):
         _prj(env).get(k) == v for k, v in vals.items()) else None, "压缩三键落库", timeout=20)
     for k, v in vals.items():
         env.eq("prj %s 回读" % k, got.get(k), v)
-    refs = env.events("data-prj-config-refresh")
-    env.check("批量写只广播 1 条 refresh", len(refs) == 1, "n=%d" % len(refs))
+    # 只统计「本次三键组」的 refresh：同窗口其它业务（active_session_id 等）的配置写入也可能
+    # 广播 refresh，不能把无关键的刷新算成批量写多发（旧断言在跨用例时序下会偶发 n=2）。
+    # prj-config 是**项目共享配置**，同 work_dir 的每个在册实例各收 1 条（Ask 中心/对话窗口
+    # 也是独立实例）→ 断言「每个目标实例恰好 1 条」，而不是「全窗口共 1 条」。
+    refs_all = env.events("data-prj-config-refresh")
+    refs = [r for r in refs_all
+            if set(CTX_KEYS) <= set((r.get("payload") or {}).get("ids") or [])]
+    per_inst = {}
+    for r in refs:
+        inst = str((r.get("payload") or {}).get("instance_id") or "")
+        per_inst[inst] = per_inst.get(inst, 0) + 1
+    env.check("批量写每实例只广播 1 条 refresh（同一三键组）",
+              bool(per_inst) and all(n == 1 for n in per_inst.values()),
+              "per_instance=%r all=%d" % (per_inst, len(refs_all)))
     if refs:
         ids = (refs[0].get("payload") or {}).get("ids") or []
         env.check("refresh ids 覆盖三键", set(CTX_KEYS) <= set(ids), ids)

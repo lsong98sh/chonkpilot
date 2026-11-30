@@ -19,12 +19,12 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/lsong98sh/chonkpilot-framework/host/fileserver"
-	"github.com/lsong98sh/chonkpilot-framework/host/themefs"
-	"github.com/lsong98sh/chonkpilot-framework/host/core/exedir"
-	"github.com/lsong98sh/chonkpilot-framework/host/core/msgkeys"
 	webview2 "github.com/jchv/go-webview2"
 	"github.com/jchv/go-webview2/pkg/edge"
+	"github.com/lsong98sh/chonkpilot-framework/host/core/exedir"
+	"github.com/lsong98sh/chonkpilot-framework/host/core/msgkeys"
+	"github.com/lsong98sh/chonkpilot-framework/host/fileserver"
+	"github.com/lsong98sh/chonkpilot-framework/host/themefs"
 	"golang.org/x/sys/windows"
 )
 
@@ -609,11 +609,12 @@ func (h *appHandler) dispatchPublish(topic, payload string) (any, []error) {
 	return h.br.PublishEvent(topic, payload)
 }
 
-// dispatchPublishWS 是 WS 通道用的适配：errors 由 []error 转为字符串数组（回包 JSON 形状）。
-func (h *appHandler) dispatchPublishWS(topic, payload string) (any, []string) {
+// dispatchPublishWS 是 WS 通道用的适配：errors 由 []error 转为字符串数组（回包 JSON 形状），
+// 并保留稳定错误码（error_codes，与 errors 同序；前端 err.code 用）。
+func (h *appHandler) dispatchPublishWS(topic, payload string) (any, []string, []string) {
 	res, errs := h.dispatchPublish(topic, payload)
 	if len(errs) == 0 {
-		return res, nil
+		return res, nil, nil
 	}
 	out := make([]string, 0, len(errs))
 	for _, e := range errs {
@@ -621,7 +622,26 @@ func (h *appHandler) dispatchPublishWS(topic, payload string) (any, []string) {
 			out = append(out, e.Error())
 		}
 	}
-	return res, out
+	return res, out, errorCodes(errs)
+}
+
+// codedError 是可暴露稳定错误码的错误（filesys 的 mapErr 等实现）。
+type codedError interface{ Code() string }
+
+// errorCodes 提取错误码（与 errs 同序；无码 = 空串，前端按需取第一个非空）。
+func errorCodes(errs []error) []string {
+	if len(errs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(errs))
+	for _, e := range errs {
+		if ce, ok := e.(codedError); ok {
+			out = append(out, ce.Code())
+		} else {
+			out = append(out, "")
+		}
+	}
+	return out
 }
 
 // handleWindowStatus 统一窗口控制/查询（gui.window.status，61-消息一览 §1）：
@@ -691,12 +711,16 @@ func writePublishResult(w http.ResponseWriter, run func() (any, []error)) {
 	for _, e := range errs {
 		emsg = append(emsg, e.Error())
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	body := map[string]any{
 		"ok":     len(emsg) == 0,
 		"result": result,
 		"errors": emsg,
-	})
+	}
+	if codes := errorCodes(errs); len(codes) > 0 {
+		body["error_codes"] = codes
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 // serveStatic 从 embedded dist 提供静态资源。

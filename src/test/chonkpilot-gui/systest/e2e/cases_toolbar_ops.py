@@ -42,10 +42,10 @@ def s_toolbar_01(env):
     kb = env.jsj("""JSON.stringify((()=>{
       const ts=[...document.querySelectorAll('.ck-topbar .bar-btn')]
         .map(b=>b.getAttribute('title')||'');
-      const seg=[...document.querySelectorAll('.explorer-seg-btn')]
-        .some(s=>/扩展|Extensions/.test(s.getAttribute('title')||''));
+      const seg=!!document.querySelector(
+        '.layout-leaf[data-leaf-id="leaf_file"] .tab[data-tab-key^="extensions|"]');
       return {kb:ts.some(t=>/知识库|Knowledge/.test(t)),seg}})())""")
-    env.check("顶栏无知识库 + Explorer 有扩展分段",
+    env.check("顶栏无知识库 + 左侧有扩展页签",
               kb.get("kb") is False and kb.get("seg") is True, kb)
     env.check("存在「打开目录」条目", env.js(
         "(()=>[...document.querySelectorAll('.ck-topbar .bar-btn')]"
@@ -123,14 +123,15 @@ def s_toolbar_01(env):
     env.check("statusbar 条目 ≥2", int(env.js(
         "document.querySelectorAll('.statusbar .bar-item-shell').length") or 0) >= 2)
 
-    # 会话入口（多 workdir 后 = 左侧「工作区」段：会话挂在项目工作区树下）
+    # 会话入口（2026-11-28：工具栏 Sessions = 激活左侧「会话」固定页签）
     env.check("点击会话入口", _bar_click(env, "会话|Sessions") == "ok")
     env.wait(lambda: True if env.js(
-        "(()=>{const p=document.querySelector('.ws-tree');"
-        "return !!p&&p.getBoundingClientRect().width>0})()") is True else None,
-        "左侧工作区树打开", timeout=15)
-    env.check("会话入口 → 左侧工作区树", env.js(
-        "(()=>{const p=document.querySelector('.ws-tree');"
+        "(()=>{const t=document.querySelector("
+        "'.layout-leaf[data-leaf-id=\"leaf_file\"] .tab[data-tab-key^=\"sessions|\"]');"
+        "return !!t&&t.classList.contains('active')})()") is True else None,
+        "左侧会话页签激活", timeout=15)
+    env.check("会话入口 → 左侧会话页签", env.js(
+        "(()=>{const p=document.querySelector('.sessions-pane');"
         "return !!p&&p.getBoundingClientRect().width>0})()") is True)
     env.js("window.mq.emit('filetree-mode-select', {mode:'project'}); 'ok'")
     time.sleep(0.4)

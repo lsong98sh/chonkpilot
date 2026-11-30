@@ -242,6 +242,11 @@ func (s *Server) onAskUserReply(_ context.Context, _ string, v *mq.Value) error 
 		logf("[chonkpilot-server] ask-user-reply 的 dialog_id 与提问不一致: ask_id=%s 提问=%s 回带=%s\n",
 			askID, w.dialogID, replyDialog)
 	}
+	// 工具执行审批（B5）：答复用于「执行 / 拒绝」结算，不向 LLM 投递用户消息。
+	if w.approval != nil {
+		s.settleApprovalAnswer(w, answer)
+		return nil
+	}
 	if w.taskID != "" {
 		s.tasks.done(w.taskID, TaskStateDone, answer, "")
 	}
@@ -437,6 +442,21 @@ func (s *Server) ask(turnID, toolID string, args map[string]any, taskID string) 
 
 // askWithID 同 ask，但 ask_id 由调用方给定（MOD-1 M6b：turn 循环先落库 ask_id，再广播卡片）。
 func (s *Server) askWithID(turnID, toolID string, args map[string]any, taskID, askID string) string {
+	return s.askRegister(turnID, toolID, args, taskID, askID, nil)
+}
+
+// askWithApproval 登记一张**工具执行审批**确认卡（B5）：与 ask_user 同一条 ask 生命周期，
+// 但答复/超时不投递用户消息，而走审批结算（settleApprovalAnswer / settleApprovalTimeout）。
+// 返回 false = 登记失败（卡片无法发布），调用方按拒绝处理。
+func (s *Server) askWithApproval(turnID, toolID string, args map[string]any, taskID, askID string, ap *approvalAsk) bool {
+	if ap == nil {
+		return false
+	}
+	return s.askRegister(turnID, toolID, args, taskID, askID, ap) != ""
+}
+
+// askRegister 是 ask / askWithID / askWithApproval 的唯一登记实现。
+func (s *Server) askRegister(turnID, toolID string, args map[string]any, taskID, askID string, ap *approvalAsk) string {
 	if askID == "" {
 		askID = "ask-" + newID()
 	}
@@ -552,6 +572,7 @@ func (s *Server) askWithID(turnID, toolID string, args map[string]any, taskID, a
 		receivedAt:    now.UnixMilli(),
 		payload:       rawPayload,
 		autoAnswer:    askAutoAnswer(args),
+		approval:      ap,
 	}
 	b.open[askID] = w
 	s.asks[instKey(turnInstance, askID)] = w
@@ -598,6 +619,11 @@ func (s *Server) expireAsk(askID string) {
 	w, ok := s.takeAskLocked("", askID)
 	s.mu.Unlock()
 	if !ok {
+		return
+	}
+	// 工具执行审批（B5）：超时 = 拒绝（fail-closed），不投递自动答复。
+	if w.approval != nil {
+		s.settleApprovalTimeout(w)
 		return
 	}
 	if w.taskID != "" {

@@ -21,6 +21,51 @@ func withTempLocalAppData(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", dir)
 }
 
+// TestGlobalPathMachineScoped：整机级路径不随 HOME/LOCALAPPDATA 变化；测试隔离用
+// CHONKPILOT_INSTANCE_DIR 显式覆盖到临时目录。
+func TestGlobalPathMachineScoped(t *testing.T) {
+	t.Setenv("CHONKPILOT_INSTANCE_DIR", "")
+	p := GlobalPath()
+	if filepath.Base(p) != "global.sock" {
+		t.Fatalf("GlobalPath=%q 应以 global.sock 结尾", p)
+	}
+	if !strings.Contains(strings.ToLower(p), "chonkpilot") {
+		t.Fatalf("GlobalPath=%q 应在 chonkpilot 目录下", p)
+	}
+	// 按用户的 LOCALAPPDATA 变化不得影响整机路径。
+	userDir := t.TempDir()
+	t.Setenv("LOCALAPPDATA", userDir)
+	if got := GlobalPath(); got != p {
+		t.Fatalf("GlobalPath 不应受 LOCALAPPDATA 影响: %q != %q", got, p)
+	}
+	// 测试隔离覆盖。
+	iso := t.TempDir()
+	t.Setenv("CHONKPILOT_INSTANCE_DIR", iso)
+	if got, want := GlobalPath(), filepath.Join(iso, "global.sock"); got != want {
+		t.Fatalf("CHONKPILOT_INSTANCE_DIR 覆盖失败: got %q want %q", got, want)
+	}
+}
+
+// TestAcquireGlobalSingleton：同一实例目录只能有一个持有者；释放后可重新获取。
+func TestAcquireGlobalSingleton(t *testing.T) {
+	t.Setenv("CHONKPILOT_INSTANCE_DIR", t.TempDir())
+	a, err := AcquireGlobal()
+	if err != nil {
+		t.Fatalf("first AcquireGlobal: %v", err)
+	}
+	if _, err := AcquireGlobal(); !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("second AcquireGlobal 应为 ErrAlreadyRunning, got %v", err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	b, err := AcquireGlobal()
+	if err != nil {
+		t.Fatalf("re-AcquireGlobal after close: %v", err)
+	}
+	_ = b.Close()
+}
+
 func TestDataRootFingerprint(t *testing.T) {
 	base := `E:\TEMP\ck-pf-a\.chonkpilot`
 	fp := DataRootFingerprint(base)

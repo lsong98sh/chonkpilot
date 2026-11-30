@@ -72,6 +72,7 @@ def s_chat_01_turn_roundtrip(env):
 
     # DOM 落点：切到该会话 → 等历史应答 → user 气泡含哨兵
     _h.install_session_history_spy(env.client)
+    env.snap()  # B7：切回会话前基线
     env.emit("session-changed", {"session_id": sid})
     _h.wait_session_history(env.client, sid, timeout=25)
     text = env.wait(lambda: env.js(
@@ -81,6 +82,7 @@ def s_chat_01_turn_roundtrip(env):
     env.check("user 气泡渲染哨兵", mark in text, text[:160])
     n_user = int(env.js("document.querySelectorAll('.message-item.user').length") or 0)
     env.check("存在 user 气泡", n_user >= 1, "n_user=%d" % n_user)
+    env.snap_diff("切回会话后 DOM 变化（消息列表渲染）")
 
 
 @case("S-CHAT-02", "工具链路", "LLM 工具调用：file_read 执行 → tool-result 回填 → 轮次收尾",

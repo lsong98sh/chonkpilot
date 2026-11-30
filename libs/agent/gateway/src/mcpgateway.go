@@ -795,21 +795,48 @@ func (g *Gateway) CancelTurn(instanceID, turnID string) (int, error) {
 // hasPreHooks 合并两处前置钩子声明：kind=tool（registeredProvider）与 server 级（registry）。
 func (g *Gateway) hasPreHooks() bool { return g.regProv.HasPreHooks() || g.reg.HasPreHooks() }
 
-// preHookSubjects 返回两处声明的去重主题（稳定序）。
-func (g *Gateway) preHookSubjects() []string {
-	seen := make(map[string]struct{})
-	for _, s := range g.regProv.PreHookSubjects() {
-		seen[s] = struct{}{}
-	}
-	for _, s := range g.reg.PreHookSubjects() {
-		seen[s] = struct{}{}
-	}
-	if len(seen) == 0 {
+// preHookSubjectsFor 返回**本次工具调用**适用的前置钩子主题（去重、稳定序）。
+//
+// 作用域语义（2026-11-29）：
+//   - server 级声明默认 **self**：仅该 server 名下工具的调用触发（避免无关 server 的工具被连累）；
+//   - server 级声明显式 `pre_hook_scope: "global"`：**全工具面**生效（文件历史「执行任何工具前
+//     打点」必须覆盖其它 server 的写文件工具，故 history 声明 global）；
+//   - kind=tool（tools/register）：仅该工具自身声明的主题。
+//
+// 修复前是「任一注册方声明钩子 → 对任意工具执行全部钩子」，且**声明常在**（插件静态注册）→
+// 所有工具调用被强制转 pending（e2e 大面积失败）。现在：hook 只在真正需要时存在（history 仅在
+// 启用 + git 时登记 MCP），global 由声明方显式选择。
+func (g *Gateway) preHookSubjectsFor(route *toolRoute) []string {
+	if !g.hasPreHooks() || route == nil {
 		return nil
 	}
-	out := make([]string, 0, len(seen))
-	for s := range seen {
-		out = append(out, s)
+	var (
+		out  []string
+		seen = map[string]struct{}{}
+	)
+	add := func(subj string) {
+		subj = strings.TrimSpace(subj)
+		if subj == "" {
+			return
+		}
+		if _, dup := seen[subj]; dup {
+			return
+		}
+		seen[subj] = struct{}{}
+		out = append(out, subj)
+	}
+	// 全局作用域的 server 钩子：对任何工具调用生效。
+	for _, subj := range g.reg.GlobalPreHookSubjects() {
+		add(subj)
+	}
+	if route.Provider == g.regKey {
+		// 注册工具：按「工具自身声明」收窄。
+		add(g.regProv.PreHookSubjectFor(route.Scope, route.Original))
+	} else if ps, ok := g.reg.provider(route.Provider); ok && ps.entry != nil {
+		// 下游 server（proxied / spawned）：self 作用域时仅该 server 的工具（global 已在上面计入）。
+		if !strings.EqualFold(strings.TrimSpace(ps.entry.PreHookScope), "global") {
+			add(ps.entry.PreHookSubject)
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -826,11 +853,7 @@ func (g *Gateway) preHookSubjects() []string {
 // ctx 由执行池下发（用户取消可打断钩子），并仍以 Params.PreHookTimeout 为单次上限。
 //
 // **零开销**：无任何注册方声明钩子时 HasPreHooks() 为 false，调用方不进入本方法（不发消息）。
-func (g *Gateway) runPreHooks(ctx context.Context, req CallReq, route *toolRoute, entry *ServerEntry) (int, string) {
-	if !g.hasPreHooks() {
-		return 0, ""
-	}
-	subjects := g.preHookSubjects()
+func (g *Gateway) runPreHooks(ctx context.Context, req CallReq, route *toolRoute, entry *ServerEntry, subjects []string) (int, string) {
 	if len(subjects) == 0 {
 		return 0, ""
 	}
@@ -976,7 +999,9 @@ func (g *Gateway) doCall(ctx context.Context, req CallReq) (map[string]any, int,
 	// 2026-11-06（统一异步执行专题稿 §10.3）：钩子改在**执行池后台 goroutine** 内串行执行，
 	// doCall 立即返回 pending（不再同步等 PreHookTimeout）——结果/失败经 mcp-tasks-report 交付。
 	// **无钩子声明时零开销**：只做一次原子计数判定，不进入任何异步分支、不发消息。
-	hasPreHooks := g.hasPreHooks()
+	// 前置钩子按**本次工具所属 server/工具**收窄（B7：只对声明方生效；无声明零开销）。
+	hookSubjects := g.preHookSubjectsFor(route)
+	hasPreHooks := len(hookSubjects) > 0
 
 	// 契约策略（_meta）：async / async-threshold / timeout / policy_lock + usr `tool_async` 覆盖。
 	// 四模式（2026-11-14）：sync 仅同步 / async 仅异步 / auto 自动异步 / manual 手动异步。
@@ -1045,7 +1070,7 @@ func (g *Gateway) doCall(ctx context.Context, req CallReq) (map[string]any, int,
 		// 经 mcp-tasks-report state=error 交付）。钩子失败不计熔断失败，但须复位试探标志
 		//（allow() 已放行 → 本调用仍须以 cancel/failure/success 之一收尾）。
 		if hasPreHooks {
-			if _, msg := g.runPreHooks(ctx2, req, route, ps.entry); msg != "" {
+			if _, msg := g.runPreHooks(ctx2, req, route, ps.entry, hookSubjects); msg != "" {
 				ps.cb.cancel(isProbe)
 				return nil, fmt.Errorf("%s", msg)
 			}
@@ -1627,10 +1652,12 @@ type regServerSpec struct {
 	Headers     map[string]string `json:"headers,omitempty"`
 	Cwd         string            `json:"cwd,omitempty"`
 	HotTools    []string          `json:"hot_tools,omitempty"`
-	// PreHookSubject：server 级前置钩子主题（执行任意工具前同步调用；失败即拒绝该调用）。
+	// PreHookSubject：server 级前置钩子主题（工具执行前调用；失败即拒绝该调用）。
 	PreHookSubject string `json:"pre_hook_subject,omitempty"`
-	TimeoutSec     int    `json:"timeout,omitempty"`
-	Isolate        *bool  `json:"isolate,omitempty"` // 按 workdir 隔离连接；缺省（null）= 按 transport 推断：stdio→true / http|sse→false
+	// PreHookScope：钩子作用域（self 缺省 = 仅本 server 工具 / global = 全工具面）。
+	PreHookScope string `json:"pre_hook_scope,omitempty"`
+	TimeoutSec   int    `json:"timeout,omitempty"`
+	Isolate      *bool  `json:"isolate,omitempty"` // 按 workdir 隔离连接；缺省（null）= 按 transport 推断：stdio→true / http|sse→false
 	// 池化配置（L6；键名与 servers.list / ServerEntry 一致）。
 	PoolKey       string `json:"pool_key,omitempty"`       // shared（缺省）| call
 	MaxConcurrent int    `json:"max_concurrent,omitempty"` // 每键实例上限（缺省 5；且 ≤ Params.MaxTasks）
@@ -1712,6 +1739,7 @@ func (g *Gateway) registerServer(v *call, req regMsg) error {
 	entry.Cwd = s.Cwd
 	entry.HotTools = s.HotTools
 	entry.PreHookSubject = s.PreHookSubject
+	entry.PreHookScope = s.PreHookScope
 	entry.TimeoutSec = s.TimeoutSec
 	entry.Isolate = s.Isolate // nil = 按 transport 推断（stdio→true）
 	entry.PoolKey = s.PoolKey

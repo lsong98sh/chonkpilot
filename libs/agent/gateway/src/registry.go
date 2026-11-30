@@ -186,6 +186,10 @@ type registry struct {
 	// serverHookN = 快速判定（原子，无钩子时 doCall 零开销不发消息）。kind=tool 的钩子在 regProv 内独立计数。
 	serverHooks map[string]int
 	serverHookN atomic.Int64
+	// globalHooks = server 级钩子中显式声明 `pre_hook_scope:"global"` 的主题引用计数：
+	// 对**任何**工具调用生效（history 打点）；其余 server 钩子仅对声明方工具生效。
+	globalHooks map[string]int
+	globalHookN atomic.Int64
 }
 
 func newRegistry() *registry {
@@ -279,6 +283,13 @@ func (r *registry) addServerHookLocked(ps *providerState) {
 	r.serverHooks[subj]++
 	ps.hooked = true
 	r.serverHookN.Add(1)
+	if strings.EqualFold(strings.TrimSpace(ps.entry.PreHookScope), "global") {
+		if r.globalHooks == nil {
+			r.globalHooks = make(map[string]int)
+		}
+		r.globalHooks[subj]++
+		r.globalHookN.Add(1)
+	}
 }
 
 // removeServerHookLocked 回收 provider 的 server 级前置钩子声明（须持 r.mu；幂等）。
@@ -297,12 +308,36 @@ func (r *registry) removeServerHookLocked(ps *providerState) {
 		} else {
 			r.serverHooks[subj] = n - 1
 		}
+		if ps.entry != nil && strings.EqualFold(strings.TrimSpace(ps.entry.PreHookScope), "global") {
+			if n := r.globalHooks[subj]; n <= 1 {
+				delete(r.globalHooks, subj)
+			} else {
+				r.globalHooks[subj] = n - 1
+			}
+			r.globalHookN.Add(-1)
+		}
 	}
 	r.serverHookN.Add(-1)
 }
 
 // HasPreHooks 是否存在 server 级前置钩子（原子快速判定；kind=tool 钩子见 registeredProvider）。
 func (r *registry) HasPreHooks() bool { return r.serverHookN.Load() > 0 }
+
+// GlobalPreHookSubjects 返回全局作用域的 server 级前置钩子主题（去重稳定序；无 → nil）。
+// 这些主题对**任意**工具调用生效（声明方显式选择 global；见 preHookSubjectsFor）。
+func (r *registry) GlobalPreHookSubjects() []string {
+	if r.globalHookN.Load() <= 0 {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, 0, len(r.globalHooks))
+	for subj := range r.globalHooks {
+		out = append(out, subj)
+	}
+	sort.Strings(out)
+	return out
+}
 
 // PreHookSubjects 返回去重后的 server 级前置钩子主题（稳定序；无钩子 → nil）。
 func (r *registry) PreHookSubjects() []string {

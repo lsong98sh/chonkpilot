@@ -151,6 +151,51 @@ func TestRunSingleStep(t *testing.T) {
 	}
 }
 
+// TestRunStepEventCarriesProviderUsage：step 事件携带 provider/model/单步 usage（含原始明细）；
+// 内核不计算金额（只透传事实）。
+func TestRunStepEventCarriesProviderUsage(t *testing.T) {
+	t.Parallel()
+
+	step := func(context.Context, StepRequest) (StepReply, error) {
+		return StepReply{
+			Text:  "hi",
+			Usage: agent.Usage{InputTokens: 10, OutputTokens: 20, TotalTokens: 30},
+			UsageRaw: map[string]any{
+				"cached_tokens": 4,
+			},
+		}, nil
+	}
+	onUpdate, updates := collectUpdates()
+	r := New(Config{Step: step})
+	if _, err := r.RunTurn(context.Background(), agent.TurnRequest{
+		TurnID:   "t-u",
+		Messages: []agent.Message{{Role: agent.RoleUser, Text: "hi"}},
+		Actor:    agent.Actor{LLM: agent.LLMRef{Provider: "prov", Model: "m1"}},
+		OnUpdate: onUpdate,
+	}); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	var done *agent.StepState
+	for _, u := range withoutMessages(updates()) {
+		if u.Kind == agent.TurnUpdateStep && u.Step.Status == agent.StepComplete {
+			st := u.Step
+			done = &st
+		}
+	}
+	if done == nil {
+		t.Fatal("应上报 step complete")
+	}
+	if done.Provider != "prov" || done.Model != "m1" {
+		t.Fatalf("provider/model = %q/%q", done.Provider, done.Model)
+	}
+	if done.Usage.InputTokens != 10 || done.Usage.OutputTokens != 20 || done.Usage.TotalTokens != 30 {
+		t.Fatalf("usage = %+v", done.Usage)
+	}
+	if done.Usage.Raw["cached_tokens"] != 4 {
+		t.Fatalf("raw usage 未透传: %+v", done.Usage.Raw)
+	}
+}
+
 func TestRunStepError(t *testing.T) {
 	t.Parallel()
 

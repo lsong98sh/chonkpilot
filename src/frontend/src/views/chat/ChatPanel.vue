@@ -115,6 +115,8 @@
       :data-dir="dataDir"
       :find-text="findQuery"
       :find-active-id="findActiveId"
+      :active="active"
+      :follow-selection="followSelection"
       direction="right"
     />
 
@@ -296,6 +298,7 @@ import { needsLLMConfigHint } from '../../utils/llmSetup'
 import { pluginFailureText } from '../../../packages/plugin-ui/src/pluginNotice.js'
 import { classifyError } from '../../utils/errorMessage'
 import { useSelectionStore } from '../../stores/selection'
+import { useSessionStatusStore } from '../../stores/sessionStatus'
 import { seedSessionScope } from '../../api/session'
 import { useSessionSearch } from '../../composables/useSessionSearch'
 import { useLlmUsage } from '../../composables/useLlmUsage'
@@ -315,6 +318,10 @@ const props = defineProps({
   dataDir: { type: String, default: '' },
   /** 绑定模式：不读写全局 selection，会话固定为 props.sessionId。 */
   bound: { type: Boolean, default: false },
+  /** 是否当前可见实例（多 ChatPanel LRU）：只有可见实例声明活动会话。 */
+  active: { type: Boolean, default: true },
+  /** 是否跟随全局 session-changed（页签绑定面板传 false）。 */
+  followSelection: { type: Boolean, default: true },
 })
 
 // T-1 入口：新建对话窗口（仅主窗口；达上限置灰）—— 状态来自共享的 useChatWindows 单例。
@@ -742,6 +749,14 @@ const { handleNotice: handleLongTaskNotice } = useQueueStatus()
 
 // ── Tool task notifications (executor tool-notify events) ──
 const pendingNotifications = ref([])
+// 服务端运行态快照（sessionStatus store）：本地 isLoading 可能滞后/被其它会话终态扰动 →
+// 「忙碌暂存」以**服务端在跑**为权威兜底（同一份 session-running-list）。
+const sessionStatus = useSessionStatusStore()
+function isBusyNow() {
+  if (isLoading.value) return true
+  const sid = currentSessionId.value
+  return !!(sid && sessionStatus.running[sid])
+}
 
 function sendNotify(text) {
   if (!text) return
@@ -750,10 +765,33 @@ function sendNotify(text) {
   message.info(text)
 }
 
-function flushPendingNotifications() {
-  if (pendingNotifications.value.length === 0) return
-  const items = pendingNotifications.value.splice(0)
-  items.forEach((text) => sendNotify(text))
+/**
+ * 弹出**指定会话**的暂存通知（llm-complete 到达时调用；2026-11-30）。
+ * 队列项自带入队时所属会话：别的会话终态/无法归属的终态不弹（notifications 留待其会话收尾）。
+ */
+function flushPendingNotifications(sid) {
+  const target = String(sid || '')
+  if (!target || pendingNotifications.value.length === 0) return
+  const keep = []
+  const send = []
+  for (const it of pendingNotifications.value) {
+    if (String(it.sid || '') === target) send.push(it.msg)
+    else keep.push(it)
+  }
+  if (!send.length) return
+  pendingNotifications.value = keep
+  send.forEach((text) => sendNotify(text))
+}
+
+// 事件归属本窗口当前会话？`llm-complete`（及其兼容 `complete`/`error`）是**实例**级广播，
+// 别的会话（后台记忆提取 / 压缩 / 另一窗口会话）收尾不得打断本会话的「忙碌暂存」语义
+// —— 否则暂存通知会在本会话仍忙碌时被提前弹出（E2E S-CHAT-TOP-01 抖动根因）。
+// 无会话归属（服务就绪等兼容事件）→ 视作本窗口。
+function eventBelongsToCurrentSession(d) {
+  const sid = String((d && (d.session || d.session_id)) || '')
+  if (!sid) return true
+  const cur = currentSessionId.value
+  return !cur || sid === cur
 }
 
 // ── inbox 一览（2026-11-01）：显示该会话**全量** pending 项（两端共享、不按 LLM / 来源过滤）──
@@ -888,13 +926,13 @@ function handleSubChatChildClosed(item) {
 // ── Cancel current LLM turn ──
 function handleCancel() {
   mq.emit(EventNames.messageCancel, { session_id: currentSessionId.value || '', work_dir: props.workDir || '' })
-  flushPendingNotifications()
+  flushPendingNotifications(currentSessionId.value)
 }
 
 // ── Cancel LLM handler (from SessionsPane via session-cancel-llm) ──
 function handleCancelLLM() {
   mq.emit(EventNames.messageCancel, { session_id: currentSessionId.value || '', work_dir: props.workDir || '' })
-  flushPendingNotifications()
+  flushPendingNotifications(currentSessionId.value)
   import('../../utils/askUserManager').then(({ askUserManager }) => {
     askUserManager.cancelAll()
   })
@@ -1110,8 +1148,8 @@ onMounted(() => {
       ? pluginFailureText(data, t, te)
       : (data.message || data.text || '')
     if (msg) {
-      if (isLoading.value) {
-        pendingNotifications.value.push(msg)
+      if (isBusyNow()) {
+        pendingNotifications.value.push({ msg, sid: String(currentSessionId.value || '') })
       } else {
         sendNotify(msg)
       }
@@ -1197,16 +1235,19 @@ onMounted(() => {
 
   // Clear progress on complete/error, and flush notifications queued during
   // the turn (turn end signal replaces the removed isLoading watch)
-  const clearTaskProgress = () => {
+  // 仅本会话终态才收敛：实例级广播里的其它会话 turn 结束不影响本会话（见 eventBelongsToCurrentSession）。
+  const clearTaskProgress = (d) => {
+    if (!eventBelongsToCurrentSession(d)) return
     taskProgress.value = ''
-    flushPendingNotifications()
+    flushPendingNotifications(d && (d.session || d.session_id))
   }
   permanentUnsubs.push(mq.on(EventNames.complete, clearTaskProgress))
   permanentUnsubs.push(mq.on(EventNames.error, clearTaskProgress))
   // LLM turn 结束（llm-complete）也是 turn 边界：flush 忙碌期间暂存的通知；
   // 同时判定本轮失败是否「未配置可用 LLM」→ 给出可行动提示（去配置）。
   permanentUnsubs.push(mq.on(EventNames.llmComplete, (d) => {
-    clearTaskProgress()
+    // 必须把事件载荷传下去：flush 按 `d.session` 精确收敛本会话暂存通知（漏传 = 永不弹出）
+    clearTaskProgress(d)
     onLlmCompleteHint(d)
   }))
 

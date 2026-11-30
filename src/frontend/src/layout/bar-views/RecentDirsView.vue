@@ -8,7 +8,7 @@
 <template>
   <div class="recent-dirs" ref="triggerRef">
     <button class="rd-arrow" :title="$t('toolbar.recent_dirs')" @click="toggle">
-      <Icon name="arrow-down" :size="13" />
+      <Icon name="chevron-down" :size="13" />
     </button>
     <Teleport to="body">
       <div v-if="show" class="b-dropdown-popper" :style="popperStyle" @click.stop>

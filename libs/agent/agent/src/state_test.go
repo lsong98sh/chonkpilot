@@ -380,7 +380,7 @@ func TestStateRefreshInterruptible(t *testing.T) {
 		for _, waitInterruptible := range []bool{false, true} {
 			for _, stale := range []bool{false, true} {
 				s := ToolCallState{CallID: "c", Phase: phase, Interruptible: stale}
-				s.RefreshInterruptible(ToolMeta{BodyInterruptible: true, WaitInterruptible: waitInterruptible})
+				s.RefreshInterruptible(ToolMeta{WaitInterruptible: waitInterruptible})
 
 				want := phase == ToolWaiting && waitInterruptible
 				if s.Interruptible != want {

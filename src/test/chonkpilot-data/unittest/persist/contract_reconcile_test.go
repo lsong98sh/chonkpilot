@@ -527,6 +527,7 @@ func TestDataDownlinkEventRegistry(t *testing.T) {
 		{"config-refresh", "由 user-config save/delete 额外兼容广播（user-config 子测试事件侧对账）"},
 		{"data-user-config-changed", "由 user-config save/delete 触发（user-config 子测试事件侧对账）"},
 		{"data-session-title-changed", "由 data-session-title 写库成功后广播（session 子测试事件侧对账）"},
+		{"data-session-meta-changed", "由会话归档/置顶写入（workspace-action / data-session-meta-set）成功后广播；数据单测不驱动 GUI 菜单，e2e S-WS-MENU-01 覆盖"},
 		{"task-deleted", "由 data-tasktree-delete（非 shadow）后广播（tasktree 子测试事件侧对账）"},
 		{"session-new", "由 data-session-ensure-session 首次落库后广播（session 子测试事件侧对账）"},
 	}

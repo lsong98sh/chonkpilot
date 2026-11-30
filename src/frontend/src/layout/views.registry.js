@@ -11,7 +11,16 @@
  * `{ key, component }`；新增插件视图 = 插件 manifest 的 `ui.views`（随 exe 内嵌，经 `plugin.hello` 上报；无需改本文件）。
  */
 import { defineAsyncComponent, defineComponent, h } from 'vue'
-import ExplorerPane from '../views/filetree/ExplorerPane.vue'
+import WorkspaceTree from '../views/workdirs/WorkspaceTree.vue'
+import FileTree from '../views/filetree/FileTree.vue'
+import SessionsPane from '../views/sessions/SessionsPane.vue'
+import MemoryPane from '../views/filetree/MemoryPane.vue'
+import ExtensionsPane from '../views/extensions/ExtensionsPane.vue'
+import ExtResourceView from '../views/extensions/ExtResourceView.vue'
+import ExtSkillView from '../views/extensions/ExtSkillView.vue'
+import ExtToolView from '../views/extensions/ExtToolView.vue'
+import ExtPromptView from '../views/extensions/ExtPromptView.vue'
+import ExtAgentView from '../views/extensions/ExtAgentView.vue'
 import WorkspaceContent from '../views/workspace/WorkspaceContent.vue'
 import SessionTree from '../views/tasks/SessionTree.vue'
 import SessionChat from '../views/tasks/SessionChat.vue'
@@ -50,8 +59,17 @@ const PreviewView = defineAsyncComponent(() => import('../views/codeview/CodeVie
  * 栏视图条目（`host:'bar'`，UILAYOUT-1 §3.4 / §7 P4①）在 `layout/bar-views/` 下。
  */
 registerViews([
-  // ── 布局区块 ──
-  { key: 'explorer', component: ExplorerPane },
+  // ── 布局区块（左侧导航 5 视图 + 右侧主区）──
+  { key: 'workspace', component: WorkspaceTree },
+  { key: 'filetree', component: FileTree },
+  { key: 'sessions', component: SessionsPane },
+  { key: 'memory', component: MemoryPane },
+  { key: 'extensions', component: ExtensionsPane },
+  { key: 'ext-resource', component: ExtResourceView },
+  { key: 'ext-skill', component: ExtSkillView },
+  { key: 'ext-tool', component: ExtToolView },
+  { key: 'ext-prompt', component: ExtPromptView },
+  { key: 'ext-agent', component: ExtAgentView },
   { key: 'preview', component: PreviewView },
   { key: 'chat', component: WorkspaceContent },
   { key: 'session-tree', component: SessionTree },

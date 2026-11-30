@@ -249,7 +249,7 @@ func TestMCPRegisterCarriesPreHookSubject(t *testing.T) {
 	defer srv.Close()
 
 	embedded := []byte(`{"schema":"chonkpilot.plugin/v1","id":"demo-hook","version":"1.0.0","name":"hook demo",
-		"mcp":{"mode":"http","namespace":"-","hot_tools":[],"pre_hook_subject":"demo-pre-tool-hook"}}`)
+		"mcp":{"mode":"http","namespace":"-","hot_tools":[],"pre_hook_subject":"demo-pre-tool-hook","pre_hook_scope":"global"}}`)
 	cli, err := sdk.New(sdk.Options{Addr: srv.Addr(), Manifest: embedded})
 	if err != nil {
 		t.Fatalf("sdk.New: %v", err)
@@ -267,10 +267,102 @@ func TestMCPRegisterCarriesPreHookSubject(t *testing.T) {
 		if req.PreHookSubject != "demo-pre-tool-hook" {
 			t.Fatalf("PreHookSubject = %q, want demo-pre-tool-hook", req.PreHookSubject)
 		}
+		if req.PreHookScope != "global" {
+			t.Fatalf("PreHookScope = %q, want global（history 打点需覆盖其它 server 工具）", req.PreHookScope)
+		}
 		if len(req.HotTools) != 0 {
 			t.Fatalf("hot_tools 应为空，got %v", req.HotTools)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("plugin.mcp.register 未到达宿主")
+	}
+}
+
+// TestMCPDeferredDynamicRegister：`Options.MCPDeferred` → `Run` **不**自动起 MCP；
+// 插件显式 `StartMCP` 才登记，`StopMCP` 注销（history 的工具面随「启用 + git」动态暴露）。
+// 动态登记必须晚于 `plugin.register`（StartMCP 等待 ready，宿主随后补发活动实例）。
+func TestMCPDeferredDynamicRegister(t *testing.T) {
+	bus, err := mq.New(mq.Options{})
+	if err != nil {
+		t.Fatalf("bus: %v", err)
+	}
+	defer bus.Close()
+	regCh := make(chan bridge.PluginMCPRegister, 4)
+	unregCh := make(chan string, 4)
+	srv := bridge.New(bridge.Options{
+		Bus:     bus,
+		Addr:    "127.0.0.1:0",
+		Version: "test",
+		Plugins: bridge.PluginHooks{
+			RegisterManifest: func(string, json.RawMessage) error { return nil },
+			RegisterMCP: func(_ context.Context, id string, req bridge.PluginMCPRegister) error {
+				regCh <- req
+				return nil
+			},
+			UnregisterMCP: func(_ context.Context, id string) error {
+				unregCh <- id
+				return nil
+			},
+		},
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer srv.Close()
+
+	embedded := []byte(`{"schema":"chonkpilot.plugin/v1","id":"demo-deferred","version":"1.0.0","name":"deferred",
+		"mcp":{"mode":"http","namespace":"-"}}`)
+	cli, err := sdk.New(sdk.Options{Addr: srv.Addr(), Manifest: embedded, MCPDeferred: true, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("sdk.New: %v", err)
+	}
+	defer cli.Close()
+	cli.Tool("demo_tool", "demo", map[string]any{"type": "object", "properties": map[string]any{}},
+		func(context.Context, map[string]any, sdk.CallContext) (any, error) { return sdk.Text("ok"), nil })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = cli.Run(ctx) }()
+
+	// plugin.register 回执后（ready）仍**不**自动登记 MCP。
+	time.Sleep(400 * time.Millisecond)
+	select {
+	case r := <-regCh:
+		t.Fatalf("MCPDeferred 下 Run 不应自动登记 MCP：%+v", r)
+	default:
+	}
+	if err := cli.StartMCP(context.Background()); err != nil {
+		t.Fatalf("StartMCP: %v", err)
+	}
+	select {
+	case <-regCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartMCP 未登记 MCP")
+	}
+	// 幂等：重复 Start 不再登记。
+	if err := cli.StartMCP(context.Background()); err != nil {
+		t.Fatalf("StartMCP(2): %v", err)
+	}
+	select {
+	case r := <-regCh:
+		t.Fatalf("重复 StartMCP 不应再登记：%+v", r)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	cli.StopMCP(context.Background())
+	select {
+	case id := <-unregCh:
+		if id != "demo-deferred" {
+			t.Fatalf("unregister id = %q", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopMCP 未注销 MCP")
+	}
+	// 幂等：重复 Stop 不再注销。
+	cli.StopMCP(context.Background())
+	select {
+	case id := <-unregCh:
+		t.Fatalf("重复 StopMCP 不应再注销：%s", id)
+	case <-time.After(150 * time.Millisecond):
 	}
 }

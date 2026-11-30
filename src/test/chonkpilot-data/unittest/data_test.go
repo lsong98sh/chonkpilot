@@ -31,7 +31,7 @@ func TestBuckets(t *testing.T) {
 		has     []string
 		missing []string
 	}{
-		{data.LayerUsr, []string{"config", "llms"}, []string{"sessions", "file_list", "inbox_items", "index_queue"}},
+		{data.LayerUsr, []string{"config", "llms", "projects"}, []string{"sessions", "file_list", "inbox_items", "index_queue"}},
 		{data.LayerPrj, []string{"config"}, []string{"llms", "sessions", "inbox_items", "file_list", "index_queue"}},
 		// 2026-11-03：prjusr 只建「宿主/server 独占」的表（config + 对话目录 + 进度/名册 + 事件）；
 		// 会话正文桶与二级索引已随旧布局退场 → 不再创建（读写都只走对话库）。

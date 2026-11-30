@@ -4,6 +4,7 @@
     :class="{ selected: isSelected, empty: isEmpty, runtime: !design, 'has-bg': !!node.background }"
     :data-leaf-id="node.id"
     :data-leaf-kind="kind"
+    :data-layout-id="node.layoutId || undefined"
     :style="node.background ? { background: node.background } : {}"
     @mousedown="onMouseDown"
     @contextmenu="onContextMenu"
@@ -13,8 +14,8 @@
       <span class="dot" />
       <span class="txt">{{ title }}</span>
       <span class="kind">
-        <LfIcon :name="kindMeta.icon" :size="11" />
-        {{ kindMeta.label }}
+        <LfIcon :name="node.layoutId ? 'layout-template' : kindMeta.icon" :size="11" />
+        {{ node.layoutId ? tr('container.layoutRefKind') : kindMeta.label }}
       </span>
       <span v-if="toolbarDef" class="kind" :title="tr('container.leafToolbarTitle')">
         <LfIcon name="wrench" :size="11" />
@@ -31,6 +32,7 @@
         :background="toolbarDef?.background ?? ''"
         :zone-background="toolbarDef?.zoneBackground ?? {}"
         :default-side-width="120"
+        :size="toolbarDef?.size"
       />
       <LfBarStrip
         v-if="toolbarItems.length && toolbarPos === 'left'"
@@ -40,30 +42,55 @@
         :background="toolbarDef?.background ?? ''"
         :zone-background="toolbarDef?.zoneBackground ?? {}"
         :default-side-width="100"
+        :size="toolbarDef?.size"
       />
 
       <div class="leaf-content" :class="{ 'is-design': design }">
+        <!-- 区域内容 = 子布局（layoutId）：递归渲染子布局根；区域自身的工具栏/背景保留 -->
+        <LfLayoutNodeRenderer
+          v-if="node.layoutId && subRoot"
+          :node="subRoot"
+          :depth="depth + 1"
+          :design="design"
+          :selected-id="selectedId"
+          :layout-chain="subChain"
+        />
+        <div v-else-if="node.layoutId" class="leaf-ref-missing">
+          {{ refMissingText }}
+        </div>
         <!-- 保活（§3.11）：三种区域类型**全部渲染 + v-show 隐藏** —— 切换区域类型不卸载
              （区块身份 / 会话 / 流式增量 / 页签集合不因切换或设计态预览而丢失）。 -->
         <!-- 自由 tab 容器 -->
         <LfFreeTabsView
-          v-show="kind === 'free-tabs'"
+          v-show="!node.layoutId && kind === 'free-tabs'"
           :leaf-id="node.id"
           :tab-position="tabPos"
           :design="design"
+          :tab-label-mode="node.tabLabelMode ?? 'both'"
+          :layout-chain="layoutChain"
         />
         <!-- 固定 tab 容器 -->
         <LfFixedTabsView
-          v-show="kind === 'fixed-tabs'"
+          v-show="!node.layoutId && kind === 'fixed-tabs'"
           :node-id="node.id"
           :tabs="node.tabs ?? []"
           :tab-position="tabPos"
           :design="design"
+          :tabs-closable="node.tabsClosable !== false"
+          :tabs-menu="node.tabsMenu !== false"
+          :compact-labels="node.compactLabels === true"
+          :tab-label-mode="node.tabLabelMode ?? 'both'"
+          :lazy-tabs="node.lazyTabs === true"
+          :layout-chain="layoutChain"
         />
         <!-- 单容器：一个 view -->
-        <LfViewHost v-show="kind === 'single' && !!viewRef" :view-ref="viewRef" :design="design" />
+        <LfViewHost
+          v-show="!node.layoutId && kind === 'single' && !!viewRef"
+          :view-ref="viewRef"
+          :design="design"
+        />
         <!-- 空白区域 -->
-        <div v-show="isEmpty" class="leaf-empty">
+        <div v-show="!node.layoutId && isEmpty" class="leaf-empty">
           <LfIcon name="square-dashed" :size="22" />
           <div class="hint">{{ tr('container.emptyRegion') }}</div>
           <div class="sub">{{ tr('container.emptyRegionHint') }}</div>
@@ -78,6 +105,7 @@
         :background="toolbarDef?.background ?? ''"
         :zone-background="toolbarDef?.zoneBackground ?? {}"
         :default-side-width="100"
+        :size="toolbarDef?.size"
       />
       <LfBarStrip
         v-if="toolbarItems.length && toolbarPos === 'bottom'"
@@ -87,6 +115,7 @@
         :background="toolbarDef?.background ?? ''"
         :zone-background="toolbarDef?.zoneBackground ?? {}"
         :default-side-width="120"
+        :size="toolbarDef?.size"
       />
     </div>
   </div>
@@ -97,12 +126,14 @@ import { computed } from 'vue'
 import LfViewHost from '../../views/LfViewHost.vue'
 import LfFreeTabsView from '../../views/LfFreeTabsView.vue'
 import LfFixedTabsView from '../../views/LfFixedTabsView.vue'
+import LfLayoutNodeRenderer from './LfLayoutNodeRenderer.vue'
 import LfBarStrip from '../../components/bar/LfBarStrip.vue'
 import { useConfigStore } from '../../stores/config'
 import { useEditStore } from '../../stores/edit'
 import { useRuntimeStore } from '../../stores/runtime'
 import { viewLabel } from '../../config/views'
 import { regionKind, regionKindMeta, tabPosition } from '../../utils/regions'
+import { useLayoutRefRoot, layoutDisplayName } from '../../composables/layout-ref'
 import { tr } from '../../deps.js'
 
 const props = defineProps({
@@ -113,6 +144,8 @@ const props = defineProps({
   design: { type: Boolean, default: false },
   /** 设计态下选中的节点 id */
   selectedId: { type: String, default: '' },
+  /** 已进入的 layoutId 链（子布局引用防环） */
+  layoutChain: { type: Array, default: () => [] },
 })
 
 const edit = useEditStore()
@@ -128,9 +161,28 @@ const isEmpty = computed(() => kind.value === 'single' && !props.node.view)
 const viewRef = computed(() => props.node.view || { viewKey: '', instanceKey: null })
 const title = computed(() => {
   if (props.node.title) return props.node.title
+  if (props.node.layoutId) return refLayoutName.value
   if (kind.value === 'single') return viewLabel(props.node.view?.viewKey)
   return kindMeta.value.label
 })
+
+/* ── 区域内容 = 子布局（layoutId）── */
+const resolveRoot = useLayoutRefRoot(props.design)
+const subChain = computed(() => [...props.layoutChain, props.node.layoutId])
+const subRoot = computed(() => {
+  if (!props.node.layoutId) return null
+  if (props.layoutChain.includes(props.node.layoutId)) return null
+  if (props.layoutChain.length >= 32) return null
+  return resolveRoot(props.node.layoutId)
+})
+const refMissingText = computed(() =>
+  tr('container.layoutRefMissing', { layoutId: props.node.layoutId }),
+)
+const refLayoutName = computed(() =>
+  props.node.layoutId
+    ? layoutDisplayName(props.design ? config.draft : config.live, props.node.layoutId)
+    : '',
+)
 
 /* ── 区域挂载的自定义工具栏（四向）───────────────────── */
 
@@ -301,5 +353,16 @@ function onContextMenu(event) {
 .leaf-empty .sub {
   font-size: 11px;
   opacity: 0.8;
+}
+
+.leaf-ref-missing {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  text-align: center;
+  color: var(--lf-text-weak);
+  font-size: 12px;
 }
 </style>

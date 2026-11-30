@@ -21,7 +21,11 @@
 import { defineStore } from 'pinia'
 import { publishHostState } from './hostState.js'
 
-/** 左侧（ExplorerPane）四模式（与既有 filetree-mode-select 载荷取值一致）。 */
+/**
+ * 左侧模式的**兼容状态**（旧分段时代；与既有 filetree-mode-select 载荷取值一致）。
+ * 2026-11-28 起左侧 = 布局 fixed-tabs 的 5 个独立 view，激活真相源 = `runtime.activeFixedTab`
+ * （由 `layout/leftTabs.js` 适配既有事件）；本字段仅为 hostState/旧测试兼容保留。
+ */
 export const EXPLORER_MODES = ['workspaces', 'project', 'memory', 'extensions']
 
 /** 左侧默认模式。 */

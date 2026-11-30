@@ -46,7 +46,7 @@ def s_wizard_01(env):
         h = _h.start_gui(port=_h.free_port(), work_dir=ws, home=home,
                          ensure_spec=False,
                          extra_args=("-llm-base=http://127.0.0.1:%d/v1"
-                                     % env.mock_port, "-llm-model=mock-model"))
+                                     % env.mock_port, "-llm-model=mock-model"), isolated_instance=True)
         c = h.client
         c.wait_ready(120)
         _h.wait_probe(c, ["!!document.querySelector('.panel-inner')"], timeout=60)

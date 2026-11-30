@@ -443,6 +443,7 @@ export function useTaskView() {
     nodeTree,
     nodeTimeOf,
     getNode,
+    nodeBySession,
     deleteTreeNode,
     activeTasks,
     tasksOfSession,

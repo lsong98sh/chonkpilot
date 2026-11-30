@@ -69,9 +69,9 @@ def s_chat_ui_01(env):
     sid = "e2e-chatui-%s" % env.run_id
     env.js("window.mq.emit('session-changed', {session_id: %s}); 'ok'" % json.dumps(sid))
     tag = env.wait(lambda: env.jsj(
-        "JSON.stringify((()=>{const t=document.querySelector('.chat-session-tag');"
+        "JSON.stringify((()=>{const t=document.querySelector('.ws-pane[data-active=true] .chat-session-tag, .ws-body > .panel-inner .chat-session-tag');"
         "return t?{text:t.textContent.trim(),title:t.getAttribute('title')||''}:null})())")
-        if (env.jsj("JSON.stringify((()=>{const t=document.querySelector('.chat-session-tag');"
+        if (env.jsj("JSON.stringify((()=>{const t=document.querySelector('.ws-pane[data-active=true] .chat-session-tag, .ws-body > .panel-inner .chat-session-tag');"
                     "return t?{text:t.textContent.trim(),title:t.getAttribute('title')||''}:null})())")
             or {}).get("title") == sid else None, "会话 tag 显示该会话", timeout=15)
     env.eq("会话 tag #前8", (tag or {}).get("text"), "#" + sid[:8])
@@ -87,12 +87,12 @@ def s_chat_ui_01(env):
               bool(h6.get("ta")) and bool(h6.get("send")) and bool(h6.get("think")), h6)
 
     env.js("document.querySelector('.new-session-btn')?.click(); 'ok'")
-    env.wait(lambda: True if env.js("!document.querySelector('.chat-session-tag')") is True
+    env.wait(lambda: True if env.js("!document.querySelector('.ws-pane[data-active=true] .chat-session-tag, .ws-body > .panel-inner .chat-session-tag')") is True
              else None, "新建会话清除 tag", timeout=15)
-    env.check("新建会话清空会话 tag", env.js("!document.querySelector('.chat-session-tag')") is True)
+    env.check("新建会话清空会话 tag", env.js("!document.querySelector('.ws-pane[data-active=true] .chat-session-tag, .ws-body > .panel-inner .chat-session-tag')") is True)
 
     env.client.console(clear=True)
-    env.js("window.__sendSpy=[];window.mq.post('message-send',"
+    env.js("window.__sendSpy=[];window.mq.pre('message-send',"
            "d=>window.__sendSpy.push(d));'ok'")
     _set_text(env, "hello chat ui")
     time.sleep(0.3)
@@ -123,9 +123,13 @@ def s_chat_rich_01(env):
     # 前置：上一测试点可能留下未结束轮次 → 等发送按钮恢复可用
     env.wait(lambda: True if not _cancel_visible(env) else None,
              "上一轮已结束（无 Cancel）", timeout=60)
+    # 前置：清空输入区（上一测试点可能残留文本 → 空态 placeholder 不显示）。
+    env.js("(()=>{const el=%s;el.innerHTML='';"
+           "el.dispatchEvent(new Event('input',{bubbles:true}));return 'ok'})()" % INPUT)
+    time.sleep(0.2)
     r1 = env.jsj("""JSON.stringify((()=>{const el=%s;
       const cs=getComputedStyle(el,'::before');
-      return {el:!!el,ph:cs.content||''}})())""" % INPUT)
+      return {el:!!el,ph:cs.content||'',len:(el.innerText||'').length}})())""" % INPUT)
     env.check("富文本输入区存在", bool(r1.get("el")))
     env.check("空态 placeholder 非空", "none" not in str(r1.get("ph"))
               and str(r1.get("ph")) != "", r1.get("ph"))
@@ -195,9 +199,13 @@ def s_chat_rich_01(env):
     # 序列化发送：图片在前 + 文本在后
     _set_text(env, "看图解释一下")
     time.sleep(0.3)
-    env.js("window.__sendSpy=[];window.mq.post('message-send',"
+    env.js("window.__sendSpy=[];window.mq.pre('message-send',"
            "d=>window.__sendSpy.push(d));'ok'")
     env.check("点击发送", _click_send(env) == "ok")
+    env.check("发送后诊断（队列/提示）", True,
+              {"queue": env.jsj("JSON.stringify(window.__sessQueue||null)"),
+               "toasts": env.jsj("JSON.stringify([...document.querySelectorAll('#b-message-container .b-message-text')]"
+                                 ".map(e=>e.textContent.trim()))")})
     spy = env.wait(lambda: env.jsj("JSON.stringify(window.__sendSpy)")
                    if (env.jsj("JSON.stringify(window.__sendSpy)") or []) else None,
                    "message-send 载荷", timeout=10)
@@ -526,7 +534,7 @@ def s_tool_retry_01(env):
             "中断后重试按钮", timeout=15)
         env.check("中断 → 重试按钮出现", retry is True)
 
-        env.js("window.__retrySpy=[];window.mq.post('tool-retry',"
+        env.js("window.__retrySpy=[];window.mq.pre('tool-retry',"
                "d=>window.__retrySpy.push(d));'ok'")
         env.js("document.querySelector('.retry-tool-btn')?.click(); 'ok'")
         spy = env.wait(lambda: env.jsj("JSON.stringify(window.__retrySpy)")

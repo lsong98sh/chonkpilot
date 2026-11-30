@@ -24,7 +24,7 @@ test('ChonkTopBar 根节点：原生 @dblclick，且不再有 window-toggle 的 
   const s = readSrc('layout/ChonkTopBar.vue')
   assert.match(
     s,
-    /<div\s+class="toolbar ck-topbar"[^>]*@dblclick="onTopBarDblClick"/,
+    /<div\s+ref="rootRef"\s+class="toolbar ck-topbar"[\s\S]{0,200}@dblclick="onTopBarDblClick"/,
     '根节点须使用原生 @dblclick="onTopBarDblClick"',
   )
   assert.doesNotMatch(s, /v-mq:\[EventNames\.windowToggle\]/, '不得再绑定 window-toggle')

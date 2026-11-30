@@ -1,4 +1,5 @@
-import { findNode } from '../utils/layout'
+import { findNodeInDoc } from '../utils/layout'
+import { normalizeSize } from '../utils/cssSize'
 import { createBarItem, createMenuNode } from '../config/defaultConfig'
 import { BAR_ZONES, migrateBarKey } from '../config/config-normalize'
 
@@ -40,6 +41,14 @@ export function createBarActions() {
       this.markDirty()
     },
 
+    /** 整条栏厚度（上/下 = 高，左/右 = 宽）：px / em / rem / auto / fit-content */
+    setBarSize(barKey, size) {
+      const obj = this.barObject(barKey)
+      if (!obj) return
+      obj.size = normalizeSize(size, { fallback: 'auto', allowPercent: false, allowAuto: true, allowFit: true })
+      this.markDirty()
+    },
+
     /** 设置栏里某个区的背景色（zone = left | center | right） */
     setZoneBackground(barKey, zone, color) {
       const obj = this.barObject(barKey)
@@ -53,7 +62,7 @@ export function createBarActions() {
 
     /** 设置节点（区域 / 容器）背景色 */
     setNodeBackground(nodeId, color) {
-      const node = findNode(this.draft.layout, nodeId)
+      const node = findNodeInDoc(this.draft, nodeId)
       if (!node) return
       node.background = typeof color === 'string' ? color : ''
       this.markDirty()

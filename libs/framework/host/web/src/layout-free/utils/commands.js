@@ -48,6 +48,7 @@ export function runCommand(cmd) {
         targetLeafId: cmd.targetLeafId ?? null,
         viewKey: cmd.viewKey,
         instanceKey: cmd.instanceKey ?? null,
+        layoutId: cmd.layoutId,
       })
       break
     case 'open-drawer':

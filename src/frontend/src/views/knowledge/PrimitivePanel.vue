@@ -4,27 +4,9 @@
        **首个默认页签 = 预览**；「基本信息」必填/默认键（name + 类型默认键）**恒显示且不可删**；
        正文含【AI 生成】+【AI 优化】+ 插入变量（**无「大纲」按钮**：默认正文 = 该类型大纲，新建时由后端 Template 预填）；描述【从正文提取】改走 LLM（zprompt-summarize）。
        保存走 SavePrimitive（后端按 v2 契约 H1 分区序列化）。 -->
-  <div class="prim-panel" @input="clearAiMarks" @change="clearAiMarks">
-    <!-- 顶部标题：类型标签 + 标题（可编辑，智能体模式由 AgentEditor 承载名称）+ 路径 + 未保存标记 -->
-    <div class="prim-head">
-      <Tag v-if="token" size="small" :type="tagType">{{ typeLabel }}</Tag>
-      <Input v-if="!isAgent" v-model="form.title" :maxlength="MAX_TITLE" required class="prim-title" :placeholder="t('knowledgeList.title_ph')" />
-      <span class="prim-path" :title="path">{{ path }}</span>
-      <span v-if="dirty" class="prim-dirty">{{ t('common.unsaved') }}</span>
-      <!-- 目标文件（当前编辑的契约 md）的系统处理：与导航右键同口径（gui.reveal / gui.open-with） -->
-      <span class="prim-actions">
-        <Button text size="small" :title="t('fileTree.reveal_in_explorer')" @click="handleReveal">
-          <Icon name="folder-tree" :size="14" />
-        </Button>
-        <Button text size="small" :title="t('fileTree.open')" @click="handleOpen">
-          <Icon name="new-window" :size="14" />
-        </Button>
-        <Button text size="small" :title="t('fileTree.open_with')" @click="handleOpenWith">
-          <Icon name="link" :size="14" />
-        </Button>
-      </span>
-    </div>
-
+  <div class="prim-panel" :data-path="path" @input="clearAiMarks" @change="clearAiMarks">
+    <!-- 顶部标题区（v10，2026-11-30）：类型标签**只在预览区第一行**（.code-header）出现；
+         本面板不再画第二行标题（智能体模式原先的 .prim-head 已删，未保存标记在 footer）。 -->
     <!-- 智能体原语（*.agent.md）渲染**智能体编辑器**（复用场景编辑的 AgentEditor），
          保存仍走原语保存通道（data-knowledge-save，见 handleSave）；其余类型走通用分区 Tabs。 -->
     <div v-if="isAgent" class="prim-agent-body">
@@ -125,12 +107,6 @@
       <!-- 摘要：LLM 从正文生成 + 变量插入 -->
       <template #summary>
         <div class="prim-tab-body">
-          <div class="pf-desc-head">
-            <Button size="small" text class="pf-extract" :loading="summarizing" :disabled="summarizing" @click="handleExtractDescription">
-              {{ t('knowledgeList.extract_from_content') }}
-            </Button>
-            <PromptVariablesButton @insert="insertDescription" />
-          </div>
           <Textarea
             ref="descRef"
             v-model="form.description"
@@ -177,13 +153,6 @@
            默认正文 = 该类型大纲（新建时由后端 Template 预填），故不再有「大纲」按钮。 -->
       <template #content>
         <div class="prim-tab-body">
-          <div class="pf-desc-head">
-            <AiFormFill :form="formFill" :values="primitiveValues()" />
-            <Button size="small" text :loading="optimizingContent" :disabled="optimizingContent" @click="handleOptimizeContent">
-              <Icon name="magic-stick" :size="14" /> {{ t('knowledgeList.ai_optimize') }}
-            </Button>
-            <PromptVariablesButton @insert="insertContent" />
-          </div>
           <Textarea
             ref="contentRef"
             v-model="form.content"
@@ -194,8 +163,25 @@
       </template>
     </Tabs>
 
-    <!-- 底部：保存 / 恢复（+ 恢复默认） -->
+    <!-- 底部：左 = 当前页签的 AI 操作（正文 / 摘要），右 = 保存 / 恢复（+ 恢复默认）。
+         AI 按��一律 text 轻量样式，与主操作「保存」在视觉上区分。 -->
     <div class="prim-footer">
+      <span class="pf-footer-ai">
+        <template v-if="!isAgent && activeTab === 'summary'">
+          <Button size="small" text class="pf-extract" :loading="summarizing" :disabled="summarizing" @click="handleExtractDescription">
+            {{ t('knowledgeList.extract_from_content') }}
+          </Button>
+          <PromptVariablesButton @insert="insertDescription" />
+        </template>
+        <template v-else-if="!isAgent && activeTab === 'content'">
+          <AiFormFill :form="formFill" :values="primitiveValues()" />
+          <Button size="small" text :loading="optimizingContent" :disabled="optimizingContent" @click="handleOptimizeContent">
+            <Icon name="magic-stick" :size="14" /> {{ t('knowledgeList.ai_optimize') }}
+          </Button>
+          <PromptVariablesButton @insert="insertContent" />
+        </template>
+      </span>
+      <span v-if="dirty" class="prim-dirty">{{ t('common.unsaved') }}</span>
       <span v-if="saveError" class="pf-error">{{ saveError }}</span>
       <Button
         v-if="upperLevels.length > 0"
@@ -215,7 +201,7 @@ import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { MarkdownRender } from '@ashlesss/markstream-vue'
 import Icon from '@ckfw/components/icon/Icon.vue'
-import { Input, Textarea, Button, Tag, Select, Switch, message, confirm } from '@ckfw/components/ui/index.js'
+import { Input, Textarea, Button, Select, Switch, message, confirm } from '@ckfw/components/ui/index.js'
 import Tabs from '@ckfw/components/ui/Tabs.vue'
 import JsonSchemaEditor from '../../components/editor/JsonSchemaEditor.vue'
 import { readPrimitive, savePrimitive, getKnowledgeRoot } from '../../api/knowledge'
@@ -754,38 +740,9 @@ onUnmounted(() => {
   overflow: hidden;
   position: relative;
 }
-.prim-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 12px;
-  flex-shrink: 0;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-secondary);
-}
-.prim-title {
-  width: 240px;
-  flex-shrink: 0;
-}
-.prim-path {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  color: var(--text-muted);
-  font-family: var(--font-mono, Consolas, monospace);
-}
 .prim-dirty {
   font-size: 11px;
   color: var(--warning, #e6a23c);
-}
-.prim-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
 }
 .prim-tabs {
   flex: 1;
@@ -917,6 +874,14 @@ onUnmounted(() => {
   padding: 8px 12px;
   border-top: 1px solid var(--border);
   flex-shrink: 0;
+}
+/* AI 操作条靠左（margin-right:auto），保存/恢复靠右 */
+.pf-footer-ai {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+  min-width: 0;
 }
 .pf-error {
   flex: 1;

@@ -13,12 +13,14 @@ Ask 中心是**同进程独立窗口**（`gui.window.list.ask_window_id`，用 w
 """
 
 import json
+import os
 import time
 
 import harness as _h
 import ask_center as ac_mod
 
-from .framework import case
+from .cases_mw import _wait_win as _wait_chat_win
+from .framework import CaseSkip, case
 from .workspace import SCENARIO_ID, SCENARIO_MAIN, SCENARIO_PEERS, ensure_scenario
 
 
@@ -203,13 +205,25 @@ def s_ask_02_timeout_auto(env):
     env.wait(lambda: not any((a or {}).get("ask_id") == ask_id for a in _ask_list(env)),
              "gui.ask.list 不再含该待办", timeout=15)
 
-    tr = [p for p in _payloads(env, "tool-result")
-          if (p.get("tool") or "").endswith("ask_user")]
+    # 产品口径（AskUser S4）：超时自动答复 = **后续用户消息**，本次 tool-result 只留**历史占位**
+    # （「已超时，自动答复见后续用户消息」），不回填答案正文。故这里不等 result=B：
+    # 先断言 ask_user 的 tool-result 存在，再在历史里断言占位文案 + 自动答复用户消息。
+    tr = env.wait(lambda: [p for p in _payloads(env, "tool-result")
+                           if (p.get("tool") or "").endswith("ask_user")] or None,
+                  "ask_user 工具结果（超时占位）已回填", timeout=30)
     env.check("ask_user 工具结果已回填", len(tr) >= 1, [p.get("tool") for p in tr])
-    env.eq("超时自动答复 = 推荐值 B", (tr[-1] or {}).get("result"), "B")
 
     # 自动答复同样以「后续用户消息」投递（推荐值 B）
     dlg = ask.get("dialog_id") or ""
+
+    def timeout_placeholder():
+        rows = _history_rows(env, sid, dlg)
+        return next((m for m in rows
+                     if "已超时" in json.dumps(m, ensure_ascii=False)), None)
+
+    ph = env.wait(timeout_placeholder, "历史 tool-result 保留超时占位", timeout=30)
+    env.check("tool-result 保留超时占位", bool(ph), ph)
+
     def auto_answer():
         rows = _history_rows(env, sid, dlg)
         return next((m for m in rows
@@ -365,48 +379,57 @@ def s_group_02_scheduler(env):
     sc = ensure_scenario(env)
     _h.wait_tools(env.client, ("subchat_open",), max_wait=60)
     sid = "e2e-groupmain-%s" % env.run_id
-    env.capture(["turn-start", "subchat-opened", "subchat-state", "subchat-participant-state",
-                 "llm-complete", "tool-result"])
-    pres = _start(env, sid, "【T-E2E-GROUP】t-e2e-group e2escenario=%s e2eparticipants=%s,%s"
-                  % (sc, SCENARIO_PEERS[0], SCENARIO_PEERS[1]))
-    dlg = pres.get("dialog_id") or _dialog_for(env, sid)
-    env.wait_events("turn-start", lambda p: p.get("session") == sid, "主轮 turn-start", timeout=30)
-    opened = env.wait_events("subchat-opened",
-                             lambda p: p.get("parent_session_id") == sid and p.get("session_id"),
-                             "subchat-opened（群聊）", timeout=60)
-    gid = opened.get("session_id")
-    env.eq("群聊标题 = purpose", opened.get("title"), "E2E 群聊")
-    grow = _sess_get(env, gid, dlg)
-    env.eq("群聊会话 kind", grow.get("kind"), "group_chat")
-    env.check("群聊会话 participant 名册可读",
-              len(((env.req("data-session-group-participants-load",
-                            {"session_id": gid}) or {}).get("list") or [])) >= 2,
-              (env.req("data-session-group-participants-load", {"session_id": gid}) or {})
-              .get("list"))
+    # 群聊预算上限钉 3 轮（D49 默认 20）：mock 只会回显、不会产出「【已收敛】」→ 参与者每轮
+    # 以 3× 回声膨胀，20 轮在冷启动下可能越过本用例等待窗（run11 假失败）。本用例断言的是
+    # 「调度 → 依次发言 → 终止」语义（不含预算上限本身），3 轮仍覆盖多轮发言 + 达上限终审；
+    # 结束后删除键恢复默认，避免影响后续（如真实 LLM 群聊）用例。
+    budget_key = "group_chat.max_rounds"
+    env.req("data-prj-config-save", {"data": {"key": budget_key, "value": "3"}})
+    try:
+        env.capture(["turn-start", "subchat-opened", "subchat-state", "subchat-participant-state",
+                     "llm-complete", "tool-result"])
+        pres = _start(env, sid, "【T-E2E-GROUP】t-e2e-group e2escenario=%s e2eparticipants=%s,%s"
+                      % (sc, SCENARIO_PEERS[0], SCENARIO_PEERS[1]))
+        dlg = pres.get("dialog_id") or _dialog_for(env, sid)
+        env.wait_events("turn-start", lambda p: p.get("session") == sid, "主轮 turn-start", timeout=30)
+        opened = env.wait_events("subchat-opened",
+                                 lambda p: p.get("parent_session_id") == sid and p.get("session_id"),
+                                 "subchat-opened（群聊）", timeout=60)
+        gid = opened.get("session_id")
+        env.eq("群聊标题 = purpose", opened.get("title"), "E2E 群聊")
+        grow = _sess_get(env, gid, dlg)
+        env.eq("群聊会话 kind", grow.get("kind"), "group_chat")
+        env.check("群聊会话 participant 名册可读",
+                  len(((env.req("data-session-group-participants-load",
+                                {"session_id": gid}) or {}).get("list") or [])) >= 2,
+                  (env.req("data-session-group-participants-load", {"session_id": gid}) or {})
+                  .get("list"))
 
-    st = env.wait_events("subchat-state", lambda p: p.get("session_id") == gid,
-                         "subchat-state（群聊生命周期）", timeout=60)
-    env.check("群聊生命周期 chatting/finished",
-              (st or {}).get("lifecycle") in ("chatting", "finished", "ready"), st)
+        st = env.wait_events("subchat-state", lambda p: p.get("session_id") == gid,
+                             "subchat-state（群聊生命周期）", timeout=60)
+        env.check("群聊生命周期 chatting/finished",
+                  (st or {}).get("lifecycle") in ("chatting", "finished", "ready"), st)
 
-    ps = env.wait_events("subchat-participant-state", lambda p: p.get("session_id") == gid,
-                         "participant-state（参与者依次发言）", timeout=90)
-    env.check("参与者状态合法",
-              (ps or {}).get("state") in ("thinking", "idle", "spoken"), ps)
+        ps = env.wait_events("subchat-participant-state", lambda p: p.get("session_id") == gid,
+                             "participant-state（参与者依次发言）", timeout=90)
+        env.check("参与者状态合法",
+                  (ps or {}).get("state") in ("thinking", "idle", "spoken"), ps)
 
-    def group_history_has_sender():
-        rows = _history_rows(env, gid, dlg)
-        return next((m for m in rows if m.get("sender_agent")), None)
+        def group_history_has_sender():
+            rows = _history_rows(env, gid, dlg)
+            return next((m for m in rows if m.get("sender_agent")), None)
 
-    hit = env.wait(group_history_has_sender, "群聊历史出现 sender_agent", timeout=60)
-    env.check("群聊消息带发言者", bool(hit.get("sender_agent")), hit)
+        hit = env.wait(group_history_has_sender, "群聊历史出现 sender_agent", timeout=60)
+        env.check("群聊消息带发言者", bool(hit.get("sender_agent")), hit)
 
-    env.req("subchat-finish", {"session_id": gid})
-    fin = env.wait_events("subchat-state",
-                          lambda p: p.get("session_id") == gid
-                          and p.get("lifecycle") in ("finished", "ready"),
-                          "终止后 subchat-state", timeout=30)
-    env.check("群聊已终止", fin.get("lifecycle") in ("finished", "ready"), fin)
+        env.req("subchat-finish", {"session_id": gid})
+        fin = env.wait_events("subchat-state",
+                              lambda p: p.get("session_id") == gid
+                              and p.get("lifecycle") in ("finished", "ready"),
+                              "终止后 subchat-state", timeout=30)
+        env.check("群聊已终止", fin.get("lifecycle") in ("finished", "ready"), fin)
+    finally:
+        env.req("data-prj-config-delete", {"id": budget_key})
 
 
 def _answer_multi(env, ac, ask, labels):
@@ -437,7 +460,7 @@ def _answer_multi(env, ac, ask, labels):
 @case("S-ASK-03", "ask_user", "Ask 多选作答：勾选多项 → 顿号拼接回填 → 待办移除",
       stage="seeded", order=205, fp="61 §4.3 ask-user(multi) · 33 CHAT-014",
       desc="ask_user multi=true（构建/测试/部署，推荐「测试」）→ 勾选「构建」「部署」提交 → "
-           "tool-result = 「构建、部署」、历史用户答复同值、待办移除。")
+           "tool-result 保留答复占位、历史用户答复 = 「构建、部署」、待办移除。")
 def s_ask_03_multi_select(env):
     sid = "e2e-askmulti-%s" % env.run_id
     env.capture(["turn-start", "ask-user", "llm-complete", "tool-result"])
@@ -457,14 +480,23 @@ def s_ask_03_multi_select(env):
     env.check("多选提交", res == "ok", res)
     env.check("待办已移除", ac_mod.wait_no_item(ac, ask_id, timeout=20), ask_id)
 
+    # 产品口径（AskUser S4，2026-11-10）：真实答案只进**后续用户消息**，本次 tool-result 写
+    # **历史占位**（「用户已回复（答案见后续用户消息）」）。故不断言 result=「构建、部署」，
+    # 而是断言 ask_user 的 tool-result 存在 + 历史占位 + 后续用户消息里的顿号拼接答案。
     tr = env.wait(lambda: [p for p in _payloads(env, "tool-result")
-                           if (p.get("tool") or "").endswith("ask_user")
-                           and (p.get("result") is not None)] or None,
-                  "ask_user 结果回填（异步：作答后）", timeout=30)
+                           if (p.get("tool") or "").endswith("ask_user")] or None,
+                  "ask_user 工具结果（答复占位）已回填", timeout=30)
     env.check("ask_user 结果已回填", len(tr) >= 1, [p.get("tool") for p in tr])
-    env.eq("多选答案顿号拼接", (tr[-1] or {}).get("result"), "构建、部署")
 
     dlg = ask.get("dialog_id") or ""
+
+    def answered_placeholder():
+        rows = _history_rows(env, sid, dlg)
+        return next((m for m in rows
+                     if "用户已回复" in json.dumps(m, ensure_ascii=False)), None)
+
+    ph = env.wait(answered_placeholder, "历史 tool-result 保留答复占位", timeout=30)
+    env.check("tool-result 保留答复占位", bool(ph), ph)
 
     def answer_row():
         rows = _history_rows(env, sid, dlg)
@@ -477,5 +509,188 @@ def s_ask_03_multi_select(env):
     env.check("历史用户答复含顿号拼接值", bool(hit), (hit or {}).get("content"))
     try:
         ac_mod.close_center(ac, env.client, timeout=10)
+    except Exception:
+        pass
+
+
+# ── 真实 LLM：CRUD 项目 + 四角色群聊 ──────────────────────────────────
+
+REAL_SCN = "e2e-real-crud-group"
+AG_ARCH, AG_DEV, AG_TEST, AG_REVIEW = "架构师", "开发", "测试", "代码审查"
+
+
+def _write_agent_file(env, name, role, body):
+    d = os.path.join(env.workspace, ".chonkpilot", "capability", "agents")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, name + ".agent.md"), "w", encoding="utf-8") as f:
+        f.write("# 基本信息\n```yaml\nname: %s\ntitle: %s\nroletag: %s\n```\n\n"
+                "# 摘要\n%s\n\n# 正文\n%s\n" % (name, role, role, role + " agent", body))
+
+
+def _ensure_crud_project(env):
+    env.write_text("crud/README.md",
+                   "# 简易 CRUD\n\n内存版条目增删改查；`app.py` 为服务，`test_app.py` 为测试。\n")
+    env.write_text("crud/app.py", """class ItemStore:
+    \"\"\"内存 CRUD 存储（演示用）。\"\"\"
+    def __init__(self):
+        self._items = {}
+        self._seq = 0
+
+    def create(self, name):
+        if not name:
+            raise ValueError("name required")
+        self._seq += 1
+        self._items[self._seq] = name
+        return self._seq
+
+    def list(self):
+        return dict(self._items)
+
+    def update(self, item_id, name):
+        if item_id not in self._items:
+            raise KeyError(item_id)
+        self._items[item_id] = name
+
+    def delete(self, item_id):
+        return self._items.pop(item_id)
+""")
+    env.write_text("crud/test_app.py", """from app import ItemStore
+
+
+def test_crud_roundtrip():
+    s = ItemStore()
+    i = s.create("a")
+    assert s.list() == {i: "a"}
+    s.update(i, "b")
+    assert s.list() == {i: "b"}
+    assert s.delete(i) == "b"
+    assert s.list() == {}
+""")
+
+
+def _ensure_real_group_scenario(env):
+    _write_agent_file(env, AG_ARCH, "架构师",
+                      "你是架构师。从模块边界、依赖方向、扩展性与风险评审本项目；"
+                      "只给有业务影响的结论，简洁。发言末行 @ 下一位。")
+    _write_agent_file(env, AG_DEV, "开发",
+                      "你是后端开发。从实现正确性、输入校验、事务/并发、错误处理评审；"
+                      "只给可执行建议，简洁。发言末行 @ 下一位。")
+    _write_agent_file(env, AG_TEST, "测试",
+                      "你是测试工程师。从测试覆盖、边界条件、回归风险评审；"
+                      "指出缺失的用例，简洁。发言末行 @ 下一位。")
+    _write_agent_file(env, AG_REVIEW, "代码审查",
+                      "你是代码审查员。从安全、可维护性、约定一致性评审；"
+                      "按严重度列问题，简洁。四人发言后不 @ 或报【已收敛】。")
+    ref = lambda n: "${workDir}/.chonkpilot/capability/agents/%s.agent.md" % n  # noqa: E731
+    agents = [
+        {"name": AG_ARCH, "roleTag": "架构师", "isMain": True,
+         "prompt": "你是架构师兼主协调者：从架构角度评估，并在全员发言后判定收敛。"},
+        {"name": AG_DEV, "roleTag": "开发", "ref": ref(AG_DEV)},
+        {"name": AG_TEST, "roleTag": "测试", "ref": ref(AG_TEST)},
+        {"name": AG_REVIEW, "roleTag": "代码审查", "ref": ref(AG_REVIEW)},
+    ]
+    env.req("data-scenario-save", {"data": {
+        "id": REAL_SCN, "name": "CRUD 多角色评审", "level": "project", "agents": agents,
+    }})
+    return REAL_SCN
+
+
+def _real_llm_config(env):
+    key = os.environ.get("LLM_API_KEY", "")
+    if os.environ.get("E2E_REAL_LLM") != "1":
+        raise CaseSkip("真实 LLM 用例默认跳过（设置 E2E_REAL_LLM=1 启用）")
+    if not key:
+        raise CaseSkip("LLM_API_KEY 未设置")
+    base = os.environ.get("LLM_BASE_URL") or "https://api.deepseek.com/v1"
+    model = os.environ.get("LLM_MODEL") or "deepseek-chat"
+    env.req("data-user-config-save", {"data": {
+        "llms": [{"name": "real", "protocol": "openai", "model": model,
+                  "baseUrl": base, "apiKey": key, "maxToolIterations": 20}],
+        "defaultLLM": 0,
+    }})
+    env.emit("config-refresh", {})
+    return base, model
+
+
+@case("S-GROUP-REAL-01", "群聊", "真实 LLM：CRUD 项目 + 架构/开发/测试/审查四角色群聊",
+      stage="seeded", order=299, fp="真实 LLM 群聊 · 33 CHAT-025 · 61 §4.3 subchat-open",
+      desc="建简易 CRUD 项目 + 4 个角色 agent + 场景 → 配置真实 LLM（LLM_API_KEY）→ 主 agent 调 "
+           "subchat_open 建群聊，开局「请各位从自己的专业角度来评估一下本项目」→ 断言 4 名角色发言、"
+           "展示板 UI 出现发言与 4 个参与者头像。")
+def s_group_real_01(env):
+    # 真实 LLM 用例会**替换** usr `llms`（只剩 real）：必须在退出时还原，否则后续
+    # S-CHAT-UI-01（选 mock）/ S-CFG-DATA-01（列表含 mock）等全部失败（2026-11-29 归因）。
+    with _h.user_config_guard(env.client, ["llms", "defaultLLM"]):
+        return _s_group_real_01_body(env)
+
+
+def _s_group_real_01_body(env):
+    base, model = _real_llm_config(env)
+    env.note("真实 LLM", {"base": base, "model": model})
+    _ensure_crud_project(env)
+    scn = _ensure_real_group_scenario(env)
+    _h.wait_tools(env.client, ("subchat_open",), max_wait=90)
+
+    sid = "e2e-real-group-%s" % env.run_id
+    env.req("data-session-ensure-session", {"data": {
+        "session_id": sid, "scenario_id": scn, "agent": AG_ARCH, "llm": "real",
+    }})
+    env.capture(["turn-start", "llm-complete", "subchat-opened", "subchat-state",
+                 "subchat-participant-state", "tool-result"])
+    opening = "请各位从自己的专业角度来评估一下本项目"
+    q = (
+        "只做一件事：调用 subchat_open 工具创建群聊，不要用文字回答。参数：\n"
+        '{"agent":"%s","scenario_id":"%s","llm":"real","purpose":"CRUD 多角色评审",'
+        '"prompt":"%s","participants":['
+        '{"agent":"%s","role":"架构师"},{"agent":"%s","role":"开发"},'
+        '{"agent":"%s","role":"测试"},{"agent":"%s","role":"代码审查"}],'
+        '"goal":"四名角色各从专业角度评估 CRUD 项目并给出结论",'
+        '"playbook":"架构师→开发→测试→代码审查；发言末行 @ 下一位；四人发言后主 agent 判收敛",'
+        '"convergence":"四名角色均已发言且无新的实质问题"}\n'
+        "开场问题：%s" % (AG_ARCH, scn, opening, AG_ARCH, AG_DEV, AG_TEST, AG_REVIEW, opening)
+    )
+    env.emit("llm-start", {"session_id": sid, "turn": "t-" + sid, "q": q,
+                           "llm": "real", "think": "", "effort": "", "scenario_id": scn})
+    env.wait_events("turn-start", lambda p: p.get("session") == sid, "主轮 turn-start", timeout=60)
+    try:
+        opened = env.wait_events("subchat-opened",
+                                 lambda p: p.get("parent_session_id") == sid and p.get("session_id"),
+                                 "subchat-opened（真实 LLM 群聊）", timeout=240)
+    except Exception:
+        done = [p for p in _payloads(env, "llm-complete") if p.get("session") == sid]
+        raise AssertionError("真实 LLM 未创建群聊；主轮终态=%r" % (done[-1] if done else None))
+    gid = opened.get("session_id")
+    dlg = _dialog_for(env, sid)
+    env.eq("群聊会话 kind", _sess_get(env, gid, dlg).get("kind"), "group_chat")
+    parts = (env.req("data-session-group-participants-load", {"session_id": gid}) or {}).get("list") or []
+    env.eq("群聊参与者数", len(parts), 4)
+    names = [(p.get("agent") or "").split("/")[-1] for p in parts]
+    env.eq("群聊参与者名（归一化）", names, [AG_ARCH, AG_DEV, AG_TEST, AG_REVIEW])
+
+    def speakers():
+        rows = _history_rows(env, gid, dlg)
+        got = {m.get("sender_agent") for m in rows if m.get("sender_agent")}
+        return got if len(got) >= 4 else None
+
+    senders = env.wait(speakers, "四名角色均已发言", timeout=300)
+    env.note("真实群聊发言者", sorted(senders))
+    env.check("四名角色均发言", len(senders) >= 4, sorted(senders))
+
+    r = env.req("gui.window.open-chat", {"session_id": gid, "dialog_id": dlg}) or {}
+    env.check("群聊窗口已打开", bool(r.get("ok") and r.get("window_id")), r)
+    wc = _wait_chat_win(env, r.get("window_id"), timeout=60)
+
+    def board_text():
+        return str(_h._plain(wc.eval("(document.querySelector('.group-board')||document.body).innerText||''")) or "")
+
+    text = env.wait(lambda: board_text() if opening in board_text() else None,
+                    "群聊展示板显示开局问题", timeout=40)
+    env.check("展示板含开局问题", opening in text, text[:200])
+    n_msg = int(_h._plain(wc.eval("document.querySelectorAll('.gb-msg').length")) or 0)
+    n_av = int(_h._plain(wc.eval("document.querySelectorAll('.gb-avatar').length")) or 0)
+    env.check("展示板发言 ≥4", n_msg >= 4, n_msg)
+    env.check("展示板参与者头像 = 4", n_av == 4, n_av)
+    try:
+        wc.publish("gui.window.status", {"command": "close"})
     except Exception:
         pass

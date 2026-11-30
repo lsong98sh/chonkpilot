@@ -310,6 +310,11 @@ func (m *Manager) registerMCP(ctx context.Context, pluginID string, req pluginbr
 	if timeout <= 0 {
 		timeout = 60
 	}
+	// 前置钩子作用域：上报值优先，其次 manifest（缺省 = self：仅本 server 名下工具）。
+	hookScope := strings.TrimSpace(req.PreHookScope)
+	if hookScope == "" {
+		hookScope = strings.TrimSpace(mf.MCP.PreHookScope)
+	}
 	if m.opts.RegisterMCP != nil {
 		if err := m.opts.RegisterMCP(ctx, pluginbridge.MCPRegistration{
 			Name:           name,
@@ -321,6 +326,7 @@ func (m *Manager) registerMCP(ctx context.Context, pluginID string, req pluginbr
 			HotTools:       hot,
 			TimeoutSec:     timeout,
 			PreHookSubject: req.PreHookSubject,
+			PreHookScope:   hookScope,
 		}); err != nil {
 			m.setStatus(p, StatusError, "MCP 注册失败: "+err.Error())
 			return err

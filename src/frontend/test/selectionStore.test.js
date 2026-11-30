@@ -229,10 +229,10 @@ test('P2③ 双源已消除：相关 view / api 改为读 store，本地状态 r
   assert.doesNotMatch(sess, /const sessionId = ref\(/)
   assert.doesNotMatch(sess, /const taskId = ref\(/)
 
-  // ExplorerPane：左侧模式（原 `const mode = ref('project')`）
-  const pane = SRC('views/filetree/ExplorerPane.vue')
-  assert.match(pane, /const \{ explorerMode: mode \} = storeToRefs\(selection\)/)
-  assert.doesNotMatch(pane, /const mode = ref\(/)
+  // 左侧 5 页签（2026-11-28）：激活真相源 = 布局 runtime.activeFixedTab（leftTabs 适配既有事件）。
+  const leftTabs = SRC('layout/leftTabs.js')
+  assert.match(leftTabs, /setFixedTab\(leaf\.id, tabKeyOf\(tab\)\)/, '左侧页签激活走布局 runtime（单一真相源）')
+  assert.doesNotMatch(leftTabs, /const mode = ref\(/, '不得另建模式 ref（避免双源）')
 
   // CodeView：激活文件镜像（只读派生，唯一激活入口 setActiveKey）
   const cv = SRC('views/codeview/CodeView.vue')

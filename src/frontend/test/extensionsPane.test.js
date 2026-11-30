@@ -28,21 +28,13 @@ const read = (rel) => readSrc(rel)
 const readLocale = (loc, name) => JSON.parse(read('locales/' + loc + '/' + name))
 const LOCALES = ['zh-CN', 'en-US']
 
-test('扩展页：位于 ExplorerPane 末段「扩展」，内容体 = ExtensionsPane', () => {
-  const pane = read('views/filetree/ExplorerPane.vue')
-  const idxWorkspaces = pane.indexOf("mode === 'workspaces'")
-  const idxExtensions = pane.indexOf("mode === 'extensions'")
-  assert.ok(idxWorkspaces >= 0 && idxExtensions > idxWorkspaces, '「扩展」分段应在「工作区」右侧')
-  assert.match(pane, /fileTree\.mode_extensions/, '扩展分段文案应走 i18n')
-  assert.match(pane, /m === 'extensions'/, 'setMode 应受理 extensions')
-  assert.match(pane, /<ExtensionsPane/, '扩展分段内容体 = ExtensionsPane')
-  // 「知识库」「工具」两个一级分段已删除
-  assert.doesNotMatch(pane, /mode === 'knowledge'/, '「知识库」分段已删除')
-  assert.doesNotMatch(pane, /mode === 'tools'/, '「工具」分段已删除')
-  // 刷新图标在 extensions 模式也显示 + 刷新扩展页
-  assert.match(pane, /mode === 'memory' \|\| mode === 'extensions'/, 'extensions 模式应显示刷新图标')
-  assert.match(pane, /mode\.value === 'extensions'[\s\S]{0,60}extPaneRef\.value\?\.reload\(\)/,
-    'toolbar 刷新在 extensions 模式应刷新扩展页')
+test('扩展页：独立 view「extensions」注册（不再挂在 ExplorerPane 分段里）', () => {
+  const defs = read('layout/view-definitions.js')
+  const registry = read('layout/views.registry.js')
+  assert.match(defs, /key: 'extensions'[\s\S]{0,200}labelKey: 'view\.extensions'/, '扩展是独立 view 定义')
+  assert.match(registry, /\{ key: 'extensions', component: ExtensionsPane \}/, '注册到统一注册表')
+  // 「知识库」「工具」旧一级分段已删除（合并进扩展页）
+  assert.doesNotMatch(defs, /key: 'knowledge'|key: 'tools'/, '旧一级分段已删除')
 })
 
 test('扩展页：5 子 tab（知识/技能/工具/命令/智能体）+ kinds 映射', () => {
@@ -90,7 +82,7 @@ test('扩展页：子 tab 复用 filetree-mode-select（payload 增可选 ext �
   const names = read('events/event-names.js')
   assert.match(names, /filetreeModeSelect[\s\S]{0,200}ext/, 'event-names 注释登记 ext 字段')
   // 零裸主题字面量
-  for (const f of ['views/extensions/ExtensionsPane.vue', 'views/filetree/ExplorerPane.vue', 'views/filetree/KnowledgeTree.vue']) {
+  for (const f of ['views/extensions/ExtensionsPane.vue', 'views/filetree/KnowledgeTree.vue']) {
     const src = read(f)
     assert.doesNotMatch(src, /mq\.(emit|on)\(\s*['"]/, `${f} 不得用裸主题字面量（须走 EventNames）`)
   }
@@ -226,12 +218,14 @@ test('i18n：req2/req4/req5 新词条在 zh + en 齐备', () => {
   }
 })
 
-test('req12：主会话列表改就地改名（inplace-editor，非 promptInput 弹框）', () => {
+test('req12：会话条目共用 SessionItem，行内改名（非 promptInput 弹框）', () => {
   const sp = read('views/sessions/SessionsPane.vue')
-  assert.match(sp, /class="session-title-input"/, '标题行应就地渲染 Input')
-  assert.match(sp, /@keyup\.enter="confirmRename"/, 'Enter 提交')
-  assert.match(sp, /@keyup\.escape="cancelRename"/, 'Esc 取消')
+  const item = read('views/sessions/SessionItem.vue')
+  assert.match(sp, /<SessionItem/, '会话列表使用共享 SessionItem')
+  assert.match(item, /class="si-input"/, '标题行就地渲染输入框')
+  assert.match(item, /@keyup\.enter="\$emit\('rename-commit'\)"/, 'Enter 提交')
+  assert.match(item, /@keyup\.escape="\$emit\('rename-cancel'\)"/, 'Esc 取消')
   assert.match(sp, /function startRename\(session\)/, '应有 startRename')
   assert.match(sp, /sessionApi\.updateSessionTitle\(id, val\)/, '提交仍走 updateSessionTitle')
-  assert.doesNotMatch(sp, /promptInput/, '不得再用 promptInput（弹框改名）')
+  assert.doesNotMatch(sp, /promptInput/, '不得用 promptInput（弹框改名）')
 })

@@ -195,7 +195,7 @@ test('App.vue：按 URL 分派 ChatOnlyView，且对话窗口不触发主窗口�
 
 test('ChatOnlyView：整页仅 ChatPanel（绑定 URL session-id）+ 原生标题栏（不自绘）', () => {
   const v = SRC('views/chat/ChatOnlyView.vue')
-  assert.match(v, /<ChatPanel\s+:session-id="sessionId"\s+:chat-only="true"\s*\/>/,
+  assert.match(v, /<ChatPanel[^>]*:session-id="sessionId"[^>]*:chat-only="true"[^>]*:follow-selection="false"/,
     '内容 = ChatPanel 且绑定 URL 会话、标记对话窗口')
   assert.doesNotMatch(v, /MainLayout|Toolbar|ExplorerPane|StatusBar|SessionTree/,
     '不得出现 toolbar/文件树/预览/任务/状态栏')
@@ -301,20 +301,13 @@ test('T-2：会话列表标题栏「新建对话窗口」图标（达上限置�
   assert.match(row[0], /handleNewChatWindow/, '点击 → 新会话开窗')
 })
 
-test('T-3：列表项「用新窗口打开」— 主窗当前会话/达上限置灰，已开窗点击激活', () => {
+test('T-3：列表项「在新窗口打开」收敛到右键菜单（条目复用既有开窗能力）', () => {
   const p = SRC('views/sessions/SessionsPane.vue')
-  const btn = p.match(/<!-- T-3[\s\S]*?<\/Button>/)
-  assert.ok(btn, '未找到 T-3 入口')
-  assert.match(btn[0], /:disabled="isChatEntryDisabled\(session\)"/, '置灰依据 = I-1 入口态')
-  assert.match(btn[0], /:title="chatEntryTitle\(session\)"/, '置灰/激活原因有提示')
-  assert.match(btn[0], /handleOpenChatWindow\(session\)/, '点击 → 开窗/激活')
-  assert.match(p, /entryStateFor\(session && session\.session_id, currentSessionId\.value\)/,
-    '置灰判定传入主窗当前会话（判定在前端）')
-  const title = p.match(/function chatEntryTitle\(session\)\s*\{[\s\S]*?\n\}/)
-  assert.ok(title, '未找到 chatEntryTitle')
-  assert.match(title[0], /main-active[\s\S]*chat_window_main_active/, '主窗当前会话 → 置灰文案')
-  assert.match(title[0], /limit[\s\S]*chat_window_limit/, '达上限 → 置灰文案')
-  assert.match(title[0], /opened[\s\S]*activate_chat_window/, '已开窗 → 激活文案')
+  assert.match(p, /label:\s*t\('fileTree\.open_new_window'\)/, '右键菜单含「在新窗口打开」')
+  assert.match(p, /openSessionChatWindow\(sid, [^)]*dialog_id[^)]*\)/,
+    '点击 → 开窗/激活（幂等；UI 本地动作订阅后执行）')
+  // 右侧 hover 按钮已按 2026-11-28 定稿移除：统一右键菜单。
+  assert.doesNotMatch(p, /session-actions/, '不再渲染 hover 操作按钮组')
 })
 
 test('T-4 / T-5：主窗点击已绑定会话 → 不切主窗，改为激活该窗口', () => {

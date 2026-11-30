@@ -15,6 +15,7 @@ import (
 	"github.com/chonkpilot/chonkpilot-data"
 	"github.com/chonkpilot/chonkpilot-data/facade"
 	"github.com/chonkpilot/chonkpilot-data/persist"
+	"github.com/lsong98sh/chonkpilot-agent/agent"
 	"github.com/lsong98sh/chonkpilot-agent/router"
 	"github.com/lsong98sh/chonkpilot-framework/host/core/mq"
 	"github.com/lsong98sh/chonkpilot-util/pathx"
@@ -417,6 +418,10 @@ func (s *Server) onLLMCancel(_ context.Context, _ string, v *mq.Value) error {
 		Session    string `json:"session"`
 		Turn       string `json:"turn"`
 		InstanceID string `json:"instance_id"`
+		// ToolCallID + Action 可选：只操作单个在飞工具（cancel|detach），
+		// 不终止本轮。缺省（空）= 既有整轮取消语义。
+		ToolCallID string `json:"tool_call_id"`
+		Action     string `json:"action"`
 	}
 	_ = json.Unmarshal(v.Payload, &req)
 	// 关停闸门（第 1 条 C）：Stop 已置位 → 立即返回，不再写库 / 不再起后台清理 goroutine
@@ -441,6 +446,46 @@ func (s *Server) onLLMCancel(_ context.Context, _ string, v *mq.Value) error {
 		logf("[llm-cancel] no running turn for instance=%s session=%s turn=%s (busy turns=%d)\n",
 			req.InstanceID, req.Session, req.Turn, busyTurns)
 		v.Result = map[string]any{"cancelled": false, "turn": req.Turn}
+		return nil
+	}
+	// 可选：只操作单个在飞工具（cancel|detach），不终止本轮。
+	// 缺省（tool_call_id 为空）= 既有整轮取消语义，行为逐字节不变。
+	if req.ToolCallID != "" {
+		rt := tc.getRuntimeTurn()
+		if rt == nil {
+			v.Result = map[string]any{"cancelled": false, "tool_call_id": req.ToolCallID, "error": "no running turn"}
+			return nil
+		}
+		action := req.Action
+		if action == "" {
+			action = "cancel"
+		}
+		var (
+			recv agent.Receipt
+			err  error
+		)
+		switch action {
+		case "cancel":
+			recv, err = rt.ToolCancel(req.ToolCallID)
+		case "detach":
+			recv, err = rt.ToolDetach(req.ToolCallID)
+		default:
+			v.Result = map[string]any{"cancelled": false, "tool_call_id": req.ToolCallID, "error": "unknown action"}
+			return nil
+		}
+		res := map[string]any{
+			"cancelled":    err == nil && recv.Accepted,
+			"accepted":     err == nil && recv.Accepted,
+			"tool_call_id": req.ToolCallID,
+			"action":       action,
+		}
+		if err != nil {
+			res["error"] = err.Error()
+		} else if !recv.Accepted {
+			res["code"] = recv.Code
+			res["error"] = recv.Reason
+		}
+		v.Result = res
 		return nil
 	}
 	// I-35：级联取消该 turn 在飞工具/任务（含 llm_run 子树节点 + gateway 异步任务），

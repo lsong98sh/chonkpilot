@@ -84,6 +84,10 @@ func (tc *turnCtx) runAgentLoop() {
 	specs, _ := newChatToolCatalog(tc.server, func(string) []ToolDef { return tc.llmTools() }).Tools(tc.ctx, tc.req.InstanceID)
 	tools := &agentRuntimeChatInvoker{tc: tc}
 
+	// 单轮工具循环上限：provider 配置（tc.maxToolIterations）优先，缺省回落宿主默认。
+	// 这是该参数的唯一消费点；内核 Config.MaxSteps 只是库级兜底。
+	maxSteps := effectiveMaxSteps(tc.maxToolIterations)
+
 	turn, err := newAgentTurn(agentTurnConfig{
 		InstanceID:         tc.req.InstanceID,
 		SessionID:          tc.req.Session,
@@ -91,7 +95,11 @@ func (tc *turnCtx) runAgentLoop() {
 		Step:               step,
 		Specs:              specs,
 		Tools:              tools,
-		MaxSteps:           defaultMaxToolIterations,
+		MaxSteps:           maxSteps,
+		Provider:           tc.llmSpec.Name,
+		Model:              tc.effectiveModel(),
+		ToolMeta:           toolMetaFromSpecs(specs),
+		StepPolicies:       tc.stepPolicies(specs),
 		RetryCount:         &tc.retryCount,
 		RetryBudget:        tc.retryBudget,
 		PendingPlaceholder: pendingToolPlaceholder,
@@ -295,6 +303,11 @@ func (tc *turnCtx) handleAgentRuntimeEvent(ev agent.Event) {
 		if err := tc.server.inboxUpdate(tc.req.InstanceID, m.ID, sessioninbox.StatusConsumed, "", ""); err == nil {
 			tc.server.inboxSetStatus(m.ID, sessioninbox.StatusConsumed)
 		}
+	case agent.EventStepCompleted:
+		// B6：step 完成 → 宿主计费（内核不算钱）。Usage 只在完成步携带。
+		if st, ok := ev.Data.(agent.StepState); ok && st.Status == agent.StepComplete {
+			tc.reportStepCost(st)
+		}
 	case agent.EventRetryScheduled, agent.EventRetryStarted:
 		rc, ok := ev.Data.(agent.RetryState)
 		if !ok {
@@ -365,7 +378,12 @@ func (t *agentRuntimeChatInvoker) Dispatch(_ context.Context, call chat.ToolCall
 	}
 	if err != nil {
 		// 仅白名单拒绝等同步失败会走到这里（已落 failed 事实）：作为同步错误回执返回。
-		return chat.ToolOutcome{Result: chat.ToolResult{CallID: call.ID, Content: msg.Content, IsError: true}}, nil
+		// 策略拒绝（errToolDenied）额外标记 Denied，内核据此落 ToolDenied 终态。
+		out := chat.ToolOutcome{Result: chat.ToolResult{CallID: call.ID, Content: msg.Content, IsError: true}}
+		if errors.Is(err, errToolDenied) {
+			out.Denied = true
+		}
+		return out, nil
 	}
 	return chat.ToolOutcome{Result: chat.ToolResult{CallID: call.ID, Content: msg.Content}}, nil
 }

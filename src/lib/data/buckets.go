@@ -42,7 +42,11 @@ func bucketsFor(layer Layer) []string {
 	base := []string{"config"}
 	switch layer {
 	case LayerUsr:
-		return append(base, "llms")
+		// projects：工作区已打开项目清单（显示名/顺序/置顶/归档显示开关）；跨项目、跨窗口的用户级清单。
+		// ai_approval_cache / ai_approval_exp：审批「本次允许」缓存 + 过期索引（跨进程/重启复用；
+		// 见 data/runtimecache）。cost_records / ai_meta：LLM step 计费明细 + 行数计数（有界保留）。
+		return append(base, "llms", "projects",
+			"ai_approval_cache", "ai_approval_exp", "cost_records", "ai_meta")
 	case LayerPrj:
 		return base // 项目级只剩 config
 	case LayerPrjUsr:
@@ -52,7 +56,8 @@ func bucketsFor(layer Layer) []string {
 		return append([]string{}, shardBuckets...)
 	}
 	out := append([]string{}, base...)
-	out = append(out, "llms")
+	out = append(out, "llms", "projects",
+		"ai_approval_cache", "ai_approval_exp", "cost_records", "ai_meta")
 	out = append(out, personalBuckets...)
 	seen := make(map[string]bool, len(out))
 	uniq := out[:0]

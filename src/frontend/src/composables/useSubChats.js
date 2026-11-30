@@ -16,7 +16,7 @@
  * 纯逻辑（kind/lifecycle 判定与文案）见 `utils/subchat.js`（叶子模块）。
  */
 import { h } from 'vue'
-import { useI18n } from 'vue-i18n'
+import { i18n } from '../plugins/i18n'
 import mq from '@ckfw/utils/mq.js'
 import { dialog } from '@ckfw/components/dialog/index.js'
 import { message } from '@ckfw/components/ui/index.js'
@@ -109,7 +109,8 @@ export async function maybeShowUnfinishedSubChats() {
   }
   if (!items || items.length === 0) return
 
-  const { t } = useI18n()
+  // 启动路径在 setup 之外（await 之后）→ 必须用全局实例，否则 vue-i18n 抛 MUST_BE_CALL_SETUP_TOP
+  const t = (key, params) => i18n.global.t(key, params)
   let handle = null
   const close = () => { try { handle && handle.close() } catch (_) { /* noop */ } }
   handle = dialog.show(h(SubChatStartupDialog, {

@@ -50,6 +50,12 @@ const state = {
    * 返回 `null` / `false` = 未处理 → 走传统保存路径。
    */
   editorSaveHook: null,
+  /**
+   * 布局运行态通知（layout v10）：`(kind, payload) => void`。
+   * 宿主适配层把它接到 MQ `layout-state`（作用域 instance → 同项目跨窗口）。
+   * 未注入 = 不通知（standalone / 单测），布局行为不变。
+   */
+  stateNotify: null,
 }
 
 /** 注入依赖（只覆盖显式传入的非空项；`components` 做浅合并）。 */
@@ -82,6 +88,17 @@ export function getDialog() {
 /** 宿主前端状态注册表（未注入 → null；keys store 据此切换动态 / fallback）。 */
 export function getState() {
   return state.state
+}
+
+/** 布局运行态通知：未注入 / 观察者抛错都不影响布局本体。 */
+export function notifyLayoutState(kind, payload) {
+  const fn = state.stateNotify
+  if (typeof fn !== 'function' || !kind) return
+  try {
+    fn(kind, payload || {})
+  } catch {
+    /* 观察者失败不影响布局 */
+  }
 }
 
 /** 宿主「布局档案」编辑保存钩子（未注入 → null）。 */

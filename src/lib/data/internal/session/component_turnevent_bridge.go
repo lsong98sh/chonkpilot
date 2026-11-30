@@ -7,7 +7,7 @@ package session
 import (
 	"github.com/chonkpilot/chonkpilot-data"
 	"github.com/chonkpilot/chonkpilot-data/facade"
-	"github.com/lsong98sh/chonkpilot-agent/session/component"
+	sessioncomponent "github.com/chonkpilot/chonkpilot-data/internal/sessioncomponent"
 )
 
 // componentTurnEventAppend 是 `TurnEventAppend` 的组件版（校验与错误文案留在门面）。
@@ -16,7 +16,7 @@ func (s *Service) componentTurnEventAppend(prj *data.DB, req facade.TurnEventApp
 	if err != nil {
 		return facade.TurnEventAppendResponse{}, err
 	}
-	if err := comp.TurnEventAppend(component.TurnEventAppendCmd{
+	if err := comp.TurnEventAppend(sessioncomponent.TurnEventAppendCmd{
 		SessionID: req.SessionID,
 		TurnID:    req.TurnID,
 		Seq:       req.Seq,
@@ -35,5 +35,5 @@ func (s *Service) componentTurnEventCleanup(prj *data.DB, oldTurnIDs map[string]
 	if err != nil {
 		return 0, err
 	}
-	return comp.TurnEventCleanup(component.TurnEventCleanupCmd{OldTurnIDs: oldTurnIDs})
+	return comp.TurnEventCleanup(sessioncomponent.TurnEventCleanupCmd{OldTurnIDs: oldTurnIDs})
 }

@@ -99,21 +99,17 @@ test('cancelRunningTurnsOf：空 session id → 不读快照、不发取消', as
   assert.equal(touched, 0)
 })
 
-test('SessionsPane.handleDelete：删除前 await cancelRunningTurnsOf（非当前会话也取消），并保留当前会话 sessionCancelLlm', () => {
+test('SessionsPane 归档运行中会话：先确认 → await cancelRunningTurnsOf → 再发 workspace-action', () => {
   const src = readSrc('views/sessions/SessionsPane.vue')
-  const start = src.indexOf('async function handleDelete')
-  assert.ok(start >= 0, '未找到 handleDelete')
-  const next = src.indexOf('// fork（P4 已落地）', start)
-  const body = src.slice(start, next > start ? next : undefined)
+  const start = src.indexOf("if (key === 'archive')")
+  assert.ok(start >= 0, '未找到归档动作')
+  const body = src.slice(start, src.indexOf('message.success', start))
 
-  const idxCancel = body.indexOf('await cancelRunningTurnsOf(session.session_id)')
-  const idxDelete = body.indexOf('await sessionApi.deleteSession(session.session_id)')
-  assert.ok(idxCancel >= 0, '删除前必须 await cancelRunningTurnsOf')
-  assert.ok(idxDelete >= 0, '未找到 deleteSession 调用')
-  assert.ok(idxCancel < idxDelete, '取消全部运行轮次必须发生在 deleteSession 之前')
-  // 位于函数体层级（非 wasCurrent 分支内）→ 非当前会话也取消
-  assert.match(body, /^  await cancelRunningTurnsOf\(session\.session_id\)$/m,
-    'cancelRunningTurnsOf 不得包在 wasCurrent 条件内')
-  assert.match(body, /if \(wasCurrent\) \{\s*mq\.emit\(EventNames\.sessionCancelLlm\)/,
-    '当前会话仍发 session-cancel-llm（Ask 本地状态；与按轮取消重复可接受）')
+  assert.match(body, /statusStore\.running\[sid\]\s*\|\|\s*!!statusStore\.asks\[sid\]/,
+    '运行态判定 = running list + 未答 ask')
+  assert.match(body, /await confirm\(t\('fileTree\.confirm_archive_running'\)/, '运行中归档须先提醒用户')
+  const idxCancel = body.indexOf('await cancelRunningTurnsOf(sid)')
+  const idxArchive = body.indexOf('EventNames.workspaceAction')
+  assert.ok(idxCancel >= 0, '归档前必须 await cancelRunningTurnsOf（优雅结束）')
+  assert.ok(idxArchive > idxCancel, '取消必须发生在归档动作（workspace-action）之前')
 })

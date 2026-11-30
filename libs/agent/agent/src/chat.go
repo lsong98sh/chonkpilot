@@ -62,7 +62,6 @@ type Chat struct {
 	// toolResults 记录本轮已投递的工具回执 call_id：重复投递不再进 Runner，
 	// 只发 late_result。每开新轮重置（call_id 只在本轮内唯一）。
 	toolResults map[string]struct{}
-	groupIdx    int
 	active      int // -1 = 无 active turn
 	messages    []Message
 	inbox       []InboxItem
@@ -1021,6 +1020,7 @@ func (c *Chat) startTurnBatch(items []InboxItem, retryOf string, actor Actor) {
 		Messages:  msgs,
 		Actor:     actor,
 		Tools:     append([]string(nil), env.Tools...),
+		Policies:  c.a.cfg.Policies,
 		Input:     c.activeInput,
 		OnUpdate: func(u TurnUpdate) {
 			c.postCommand(&turnUpdateCmd{
@@ -3616,26 +3616,22 @@ func (c *Chat) resolveActor(m Message) (Actor, string) {
 	ti := 0
 	participant := ""
 	if len(c.targets) > 0 {
+		// 定向发言：mention 命中目标（agent/role）优先；否则首目标。
+		// 群聊的轮转/发言顺序由宿主 groupdecide 决定，内核不再持有 GroupPolicy。
 		if len(c.targets) > 1 {
-			// 群聊发言者仲裁是纯决策（P5.1）：Chat 只提供输入并保存游标，
-			// 策略不读写 Chat；非法下标回退到 0（空集不分派）。
-			policy := c.a.cfg.GroupPolicy
-			if policy == nil {
-				policy = DefaultGroupPolicy()
-			}
-			d := policy.Next(GroupState{
-				Targets:  c.targets,
-				Mentions: m.Mentions,
-				Policy:   c.opts.Group.Policy,
-				Cursor:   c.groupIdx,
-			})
-			c.groupIdx = d.NextCursor
-			switch {
-			case d.Index >= 0 && d.Index < len(c.targets):
-				ti = d.Index
-			default:
-				c.a.logger.Warn("agent: group policy returned invalid index", "index", d.Index, "targets", len(c.targets))
-				ti = 0
+			for i, t := range c.targets {
+				matched := false
+				for _, mention := range m.Mentions {
+					if (t.Agent != "" && string(t.Agent) == mention) ||
+						(t.Role != "" && string(t.Role) == mention) {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					ti = i
+					break
+				}
 			}
 		}
 		if ti < len(c.members) {

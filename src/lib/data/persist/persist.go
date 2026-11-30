@@ -77,6 +77,7 @@ var dataReqSubjects = []string{
 	// 会话域（§3.2）
 	msgkeys.TopicDataSessionList, msgkeys.TopicDataSessionGet, msgkeys.TopicDataSessionHistory, msgkeys.TopicDataSessionLatest,
 	msgkeys.TopicDataSessionTitle, msgkeys.TopicDataSessionDelete, msgkeys.TopicDataSessionActiveSet, msgkeys.TopicDataSessionActiveGet,
+	msgkeys.TopicDataSessionMetaSet,
 	msgkeys.TopicDataSessionContent, msgkeys.TopicDataSessionFork,
 	// 会话域 A3 运行时扩展（server sessionStore 总线化原语，语义对齐 chonkpilot-server/session.go）
 	msgkeys.TopicDataSessionEnsureSession, msgkeys.TopicDataSessionEnsureTurn, msgkeys.TopicDataSessionAppendMessage,

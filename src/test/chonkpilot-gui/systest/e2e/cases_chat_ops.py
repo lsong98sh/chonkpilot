@@ -97,9 +97,13 @@ def _queue_send(env, sid, text, llm):
            % json.dumps({"sessionId": sid, "text": text, "llm": llm}))
 
 
+# 聊天区 = LRU 最多 3 个实例，只有活动页签可见（v10）：必须取活动实例的 tag。
+ACTIVE_CHAT_TAG = '.ws-pane[data-active="true"] .chat-session-tag, .ws-body > .panel-inner .chat-session-tag'
+
+
 def _session_tag(env):
-    return env.js("(()=>{const t=document.querySelector('.chat-session-tag');"
-                  "return t?t.getAttribute('title'):null})()")
+    return env.js("(()=>{const t=document.querySelector(%s);"
+                  "return t?t.getAttribute('title'):null})()" % json.dumps(ACTIVE_CHAT_TAG))
 
 
 def _open_session(env, sid):
@@ -273,6 +277,22 @@ def s_chat_top_01(env):
         env.wait(lambda: True if _running(env, sid) else None, "忙碌 turn 已在跑", timeout=25)
         _remote(env, "tool-notify", {"message": "忙碌期间的通知"})
         time.sleep(0.5)
+        try:
+            diag = env.jsj("""JSON.stringify({
+              panels: document.querySelectorAll('.panel-inner').length,
+              sendBtnLoading: !!document.querySelector('.input-box .b-btn.is-loading, .input-box .b-btn.loading'),
+              stopBtn: !!document.querySelector('.input-box .stop-btn, .input-box .send-btn.stop'),
+              running: (()=>{const b=document.querySelector('.b-btn--primary .bx-stop, .bx-stop');return !!b})(),
+              activeTab: (()=>{const t=document.querySelector('.ws-pane[data-active="true"]');return t?(t.getAttribute('data-session-title')||'').trim():''})(),
+              sessionTag: (()=>{const t=document.querySelector('.chat-session-tag');return t?t.getAttribute('title'):''})(),
+              wsTabs: [...document.querySelectorAll('.ws-pane[data-session-title]')].map(n=>(n.getAttribute('data-session-title')||'').trim()),
+              userMsgs: document.querySelectorAll('.message-item.user').length,
+              toasts: [...document.querySelectorAll('#b-message-container .b-message')].map(e=>e.textContent.trim()),
+            })""") or {}
+            diag["server_running"] = bool(_running(env, sid))
+            print("    [diag] busy-notify: %s" % json.dumps(diag, ensure_ascii=False), flush=True)
+        except Exception as e:
+            print("    [diag] busy-notify 诊断失败: %s" % e, flush=True)
         env.check("忙碌期间通知暂存（未弹）",
                   not any("忙碌期间的通知" in t for t in _toasts(env)), _toasts(env)[:3])
         _remote(env, "llm-complete", {"session": sid, "status": "completed"})

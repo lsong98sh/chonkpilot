@@ -287,12 +287,17 @@ type SessionData struct {
 	BeforeTurnID    string    `json:"before_turn_id,omitempty"`
 	ExcludeTurn     string    `json:"exclude_turn,omitempty"`
 	IncludeSnapshot BoolValue `json:"include_snapshot,omitempty"`
-	Title           string    `json:"title,omitempty"`
-	Status          string    `json:"status,omitempty"`
-	FinishReason    string    `json:"finish_reason,omitempty"`
-	Summary         string    `json:"summary,omitempty"`
-	Mode            string    `json:"mode,omitempty"`
-	ParentSessionID string    `json:"parent_session_id,omitempty"`
+	// IncludeArchived 仅 data-session-list 使用：true = 已归档会话一并返回。
+	IncludeArchived BoolValue `json:"include_archived,omitempty"`
+	// Archived / Pinned 仅 data-session-meta-set 使用（nil = 不改该字段）。
+	Archived        *bool  `json:"archived,omitempty"`
+	Pinned          *bool  `json:"pinned,omitempty"`
+	Title           string `json:"title,omitempty"`
+	Status          string `json:"status,omitempty"`
+	FinishReason    string `json:"finish_reason,omitempty"`
+	Summary         string `json:"summary,omitempty"`
+	Mode            string `json:"mode,omitempty"`
+	ParentSessionID string `json:"parent_session_id,omitempty"`
 	// Kind / Title / Origin 是 `data-session-ensure-session` 的**可选**建会话参数
 	// （SANDBOX-WRITE-1 P4：定时任务 `crontab` / `crontab_task` 会话；空值 = 旧行为不变）。
 	Kind           string   `json:"kind,omitempty"`

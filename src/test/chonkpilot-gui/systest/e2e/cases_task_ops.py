@@ -2,7 +2,7 @@
 """`seeded` 阶段测试点 ⑪：**任务视图**（迁移自 test_task.py T1–T12；ask_user 分支已由 S-ASK-* 覆盖）。
 
 * 消息面契约：`data-tasktree-tasks` / `-list` / `-delete`（缺参报错 / 未知节点幂等）
-* 任务树渲染：`tasks.started(task)` → 节点标题；stop 按钮 → `task-stop` 发布（fetch spy 观测）
+* 任务树渲染：`tasks.started(task)` → 节点标题；stop 按钮 → `task-stop` 发布（mq.pre spy 观测）
 * llm 节点：`tasks.started(kind=llm)` → `.llm-task-meta` 耗时
 * 终止会话：忙碌 turn → Cancel → `llm-cancel` 发布（挂起 LLM 夹具，复用 cases_chat_ops）
 """
@@ -16,20 +16,17 @@ from .framework import case
 from .cases_chat_ops import (HANG_LLM, _add_hang, _open_session, _restore_llms,
                              _select, _send, _start_hang, _stop_hang)
 
+# 上行发布 spy（2026-11-29，WS 统一总线后修复）：旧实现包 `window.fetch('/publish')`，
+# 前端发布改走 WebSocket 后 HTTP fetch 再也观测不到上行 → 「点了没反应」误报。改用
+# `mq.pre(topic, cb)`（emit 的**前置**钩子：在 WS/HTTP 上行发出前同步调用，载荷已规整为对象）
+# 逐主题收集 —— 不能用 `mq.post`（要等上行回执；宿主繁忙/无订阅主题时会长时间不触发）。
+SPY_TOPICS = ["task-stop", "task-background", "tool-retry", "llm-cancel"]
 SPY_JS = """(()=>{
   if (window.__pubSpy) return 'exists';
   window.__pubSpy = [];
-  const orig = window.fetch.bind(window);
-  window.fetch = (...a) => {
-    try {
-      if (String(a[0]) === '/publish') {
-        window.__pubSpy.push(JSON.parse(a[1].body));
-      }
-    } catch (e) {}
-    return orig(...a);
-  };
+  %s.forEach((t) => window.mq.pre(t, (d) => { window.__pubSpy.push({type: t, payload: d}); }));
   return 'ok';
-})()"""
+})()""" % json.dumps(SPY_TOPICS)
 
 
 def _spied(env):
@@ -195,12 +192,18 @@ def s_task_ui_01(env):
     env.check("任务视图组无前端错误", len(errs) == 0, errs[:3])
 
 
+# 聊天区 = LRU 最多 3 个 ChatPanel 实例，只有当前页签的实例可见（v10）。
+# 取 tag 必须限定**活动实例**：`.ws-pane[data-active="true"]`（有页签）或未绑定面板。
+ACTIVE_CHAT_TAG = ('.ws-pane[data-active="true"] .chat-session-tag, '
+                   '.ws-body > .panel-inner .chat-session-tag')
+
+
 def _activate_task_session(env, sid):
     env.req("data-session-ensure-session", {"data": {"session_id": sid}})
     env.emit("session-changed", {"session_id": sid})
-    env.wait(lambda: True if str(env.js("document.querySelector('.chat-session-tag')"
-                                        "?.getAttribute('title') || ''")) == sid else None,
-             "任务会话激活 %s" % sid, timeout=20)
+    env.wait(lambda: True if str(env.js("document.querySelector(%s)"
+                                        "?.getAttribute('title') || ''" % json.dumps(ACTIVE_CHAT_TAG))) == sid
+             else None, "任务会话激活 %s" % sid, timeout=20)
     time.sleep(0.5)
 
 
@@ -231,11 +234,16 @@ def s_task_ui_02(env):
 
     sid0 = "e2e-task-empty-%s" % env.run_id
     _activate_task_session(env, sid0)
-    env.wait(lambda: True if env.js("!!document.querySelector('.empty-state')") is True else None,
-             "空任务树空态", timeout=15)
-    etxt = str(env.js("(()=>{const es=[...document.querySelectorAll('.empty-state')]"
-                      ".filter(e=>e.offsetParent!==null);"
-                      "const e=es[es.length-1];return e?e.textContent:''})()") or "")
+    def _empty_text():
+        return str(env.js("(()=>{const es=[...document.querySelectorAll('.empty-state')]"
+                          ".filter(e=>e.offsetParent!==null);"
+                          "const e=es[es.length-1];return e?e.textContent:''})()") or "")
+
+    # 空态节点在**加载中**也渲染（文案「加载中...」）→ 等到加载结束（出现「暂无会话」类文案）。
+    env.wait(lambda: True if any(k in _empty_text() for k in
+                                 ("暂无会话", "No sessions", "暂无子会话")) else None,
+             "空任务树空态（加载完成）", timeout=25)
+    etxt = _empty_text()
     env.check("空任务树显示暂无会话", any(k in etxt for k in
                                          ("暂无会话", "No sessions", "暂无子会话")), etxt[:80])
 
@@ -374,7 +382,15 @@ def s_task_ui_02(env):
     env.check("running 详情有 footer 按钮", int(env.js(
         "document.querySelectorAll('.task-detail .td-footer .b-btn').length") or 0) > 0)
     _done(env, sid3, "e2e-dtl", state="done")
-    time.sleep(0.4)
+    # 状态切换后组件重渲染存在时序（宿主繁忙时 0.4s 不足）；若 tasks.updated 触发的列表
+    # 刷新把详情收起，则重新点开该 done 节点再断言（契约 = done 详情仍有 footer 操作）。
+    if int(env.js("document.querySelectorAll('.task-detail .td-footer').length") or 0) == 0:
+        env.js("""(()=>{const el=[...document.querySelectorAll('.node-title')]
+          .find(e=>e.offsetParent!==null&&e.textContent.includes('详情任务'));
+          if(el)el.dispatchEvent(new MouseEvent('click',{bubbles:true}));return 'ok'})()""")
+    env.wait(lambda: True if int(env.js(
+        "document.querySelectorAll('.task-detail .td-footer').length") or 0) > 0 else None,
+        "done 详情仍有 footer", timeout=6)
     env.check("done 详情仍有 footer", int(env.js(
         "document.querySelectorAll('.task-detail .td-footer').length") or 0) > 0)
 

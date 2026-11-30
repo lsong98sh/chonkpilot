@@ -16,19 +16,19 @@ package snapshot
 import (
 	"github.com/chonkpilot/chonkpilot-data"
 	"github.com/chonkpilot/chonkpilot-data/internal/storeadapter"
-	"github.com/lsong98sh/chonkpilot-agent/session/component"
+	sessioncomponent "github.com/chonkpilot/chonkpilot-data/internal/sessioncomponent"
 )
 
 // GetInDialog 读会话快照（一树一库）。
 //
-// **实现唯一 = 会话组件** `component.GetSnapshot`（本函数只做「kernel 类型 ↔ 组件类型」搬运）。
+// **实现唯一 = 会话组件** `sessioncomponent.GetSnapshot`（本函数只做「kernel 类型 ↔ 组件类型」搬运）。
 // 库缺失 → 报错（组件读路径用 ExistingDialog，不静默建库）；无快照 → ok=false。
 func GetInDialog(prjUsrDBPath, dialogID, sessionID string) (data.Snapshot, bool, error) {
 	comp, err := newComponent(prjUsrDBPath)
 	if err != nil {
 		return data.Snapshot{}, false, err
 	}
-	res, err := comp.GetSnapshot(component.GetSnapshotCmd{DialogID: dialogID, SessionID: sessionID})
+	res, err := comp.GetSnapshot(sessioncomponent.GetSnapshotCmd{DialogID: dialogID, SessionID: sessionID})
 	if err != nil {
 		return data.Snapshot{}, false, err
 	}
@@ -41,20 +41,20 @@ func GetInDialog(prjUsrDBPath, dialogID, sessionID string) (data.Snapshot, bool,
 
 // SetInDialog 写会话快照（一树一库）。
 //
-// **实现唯一 = 会话组件** `component.SetSnapshot`（会话行必须已存在、同事务刷新 updated_at、
+// **实现唯一 = 会话组件** `sessioncomponent.SetSnapshot`（会话行必须已存在、同事务刷新 updated_at、
 // 提交后发事件）——本函数只做类型搬运，不再另写一份表访问。
 func SetInDialog(prjUsrDBPath, dialogID, sessionID string, snap data.Snapshot) error {
 	comp, err := newComponent(prjUsrDBPath)
 	if err != nil {
 		return err
 	}
-	return comp.SetSnapshot(component.SetSnapshotCmd{
+	return comp.SetSnapshot(sessioncomponent.SetSnapshotCmd{
 		DialogID: dialogID, SessionID: sessionID,
 		SnapshotTurn: snap.SnapshotTurn, History: snap.History,
 	})
 }
 
 // newComponent 构造会话组件（存储 = 本模块的 bbolt 一树一库适配器）。
-func newComponent(prjUsrDBPath string) (*component.Component, error) {
-	return component.New(component.Options{Store: storeadapter.New(prjUsrDBPath)})
+func newComponent(prjUsrDBPath string) (*sessioncomponent.Component, error) {
+	return sessioncomponent.New(sessioncomponent.Options{Store: storeadapter.New(prjUsrDBPath)})
 }

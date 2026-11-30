@@ -86,7 +86,7 @@ func (s *Service) SessionList(req facade.SessionListRequest) (facade.SessionList
 	if err != nil {
 		return facade.SessionListResponse{}, err
 	}
-	list, err := s.sessionListDialogs(prj, s.showCrontabInSessionList())
+	list, err := s.sessionListDialogs(prj, s.showCrontabInSessionList(), req.IncludeArchived)
 	if err != nil {
 		return facade.SessionListResponse{}, err
 	}
@@ -162,10 +162,97 @@ func (s *Service) SessionActiveSet(req facade.SessionActiveSetRequest) (facade.S
 	if err := kernel.PrjConfigSetVal(prj, "active_session_id", req.SessionID); err != nil {
 		return facade.SessionActiveSetResponse{}, err
 	}
-	// 打开/切到该会话 = 已读：清掉该对话的未读任务通知水位（持久化，跨重启）。
+	// 打开/切到该会话 = 已读：清掉该对话的未读任务通知与 idle 未读水位（持久化，跨重启）。
 	// 失败不阻断活动态写入（未读清理是附加语义）。
-	_ = setNotifyWatermark(prj, req.SessionID, req.DialogID, false)
+	_ = setActiveReadWatermarks(prj, req.SessionID, req.DialogID)
 	return facade.SessionActiveSetResponse{OK: true}, nil
+}
+
+// SessionMetaSet 写会话归档/置顶标记（dialogs 目录行；nil = 不改该字段）。
+//
+// 归档/置顶只动目录副本的标记列，不动对话库正文；会话不存在 → 明确失败。
+// 运行中会话的优雅结束由调用方（前端先 llm-cancel）负责，本方法不取消运行态。
+func (s *Service) SessionMetaSet(req facade.SessionMetaSetRequest) (facade.SessionMetaSetResponse, error) {
+	prj, err := s.PrjUsrFor(req.InstanceID, req.Scope)
+	if err != nil {
+		return facade.SessionMetaSetResponse{}, err
+	}
+	r, ok, err := findNotifyDialog(prj, req.SessionID, req.DialogID)
+	if err != nil {
+		return facade.SessionMetaSetResponse{}, err
+	}
+	if !ok {
+		return facade.SessionMetaSetResponse{}, errors.New("session: not found")
+	}
+	now := time.Now().UTC().Format(kernel.RFC3339FixedNano)
+	var (
+		archived, pinned bool
+	)
+	// 单事务读-改-写（A-09）：消息追加/轮次终态等并发写者不得被本写入的旧快照覆盖
+	// （反之亦然）——只改归档/置顶列。
+	updated, err := sessionstore.UpdateDialog(prj, r.DialogID, func(row *sessionstore.DialogRow) {
+		if req.Archived != nil {
+			if *req.Archived {
+				row.ArchivedAt = now
+			} else {
+				row.ArchivedAt = ""
+			}
+		}
+		if req.Pinned != nil {
+			if *req.Pinned {
+				row.PinnedAt = now
+			} else {
+				row.PinnedAt = ""
+			}
+		}
+		archived, pinned = row.ArchivedAt != "", row.PinnedAt != ""
+	})
+	if err != nil {
+		return facade.SessionMetaSetResponse{}, err
+	}
+	if !updated {
+		return facade.SessionMetaSetResponse{}, errors.New("session: not found")
+	}
+	// 写成功后**全局**广播（不带 instance_id，口径同 data-session-title-changed）：
+	// 归档/置顶可能来自本窗口菜单、另一窗口或 LLM 工具（workspace-action），所有窗口据此收敛。
+	sid := r.MainSessionID
+	if sid == "" {
+		sid = req.SessionID
+	}
+	s.emitSessionMetaChanged(sid, r.DialogID, archived, pinned)
+	return facade.SessionMetaSetResponse{OK: true}, nil
+}
+
+// emitSessionMetaChanged 广播会话归档/置顶变更（data-session-meta-changed，61 §3.2）：
+// 不带 instance_id → 全局；每个窗口的桥各自转发（发起窗口重复应用幂等）。
+func (s *Service) emitSessionMetaChanged(sessionID, dialogID string, archived, pinned bool) {
+	if s == nil || s.Bus == nil || sessionID == "" {
+		return
+	}
+	payload := map[string]any{
+		"session_id": sessionID,
+		"archived":   archived,
+		"pinned":     pinned,
+	}
+	if dialogID != "" {
+		payload["dialog_id"] = dialogID
+	}
+	b, _ := json.Marshal(payload)
+	_ = s.Bus.Publish(msgkeys.TopicDataSessionMetaChanged, b)
+}
+
+// setActiveReadWatermarks 标记该对话的通知/idle 未读已读（同一行一次写入）。
+func setActiveReadWatermarks(prj *data.DB, sessionID, dialogID string) error {
+	r, ok, err := findNotifyDialog(prj, sessionID, dialogID)
+	if err != nil || !ok {
+		return err
+	}
+	now := time.Now().UTC().Format(kernel.RFC3339FixedNano)
+	_, err = sessionstore.UpdateDialog(prj, r.DialogID, func(row *sessionstore.DialogRow) {
+		row.NotifyReadAt = now
+		row.IdleReadAt = now
+	})
+	return err
 }
 
 // SessionNotifyUnreadSet 写任务完成通知的未读水位（append-notice 置未读 / 激活会话置已读）。
@@ -174,8 +261,13 @@ func (s *Service) SessionNotifyUnreadSet(req facade.SessionNotifyUnreadSetReques
 	if err != nil {
 		return facade.SessionNotifyUnreadSetResponse{}, err
 	}
-	if err := setNotifyWatermark(prj, req.SessionID, req.DialogID, req.Unread); err != nil {
+	found, err := setNotifyWatermark(prj, req.SessionID, req.DialogID, req.Unread)
+	if err != nil {
 		return facade.SessionNotifyUnreadSetResponse{}, err
+	}
+	if !found && s.Warnf != nil {
+		// 目录行缺失 = 通知未读点不可见（可诊断；附加语义不报错、不阻断通知消息）。
+		s.Warnf("session: notify 水位目标目录行不存在（session=%s dialog=%s）", req.SessionID, req.DialogID)
 	}
 	return facade.SessionNotifyUnreadSetResponse{OK: true}, nil
 }
@@ -183,18 +275,21 @@ func (s *Service) SessionNotifyUnreadSet(req facade.SessionNotifyUnreadSetReques
 // setNotifyWatermark 在 dialogs 目录行上写未读水位（unread=true → notify_at；
 // false → notify_read_at）。优先按 dialog_id 定位；否则按 main_session_id 反查。
 // 目标对话不存在 → 无操作（通知是附加语义，不因目录未同步而失败）。
-func setNotifyWatermark(prj *data.DB, sessionID, dialogID string, unread bool) error {
+func setNotifyWatermark(prj *data.DB, sessionID, dialogID string, unread bool) (bool, error) {
 	r, ok, err := findNotifyDialog(prj, sessionID, dialogID)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	now := time.Now().UTC().Format(kernel.RFC3339FixedNano)
-	if unread {
-		r.NotifyAt = now
-	} else {
-		r.NotifyReadAt = now
-	}
-	return sessionstore.PutDialog(prj, r)
+	// 单事务读-改-写：只改水位列，不覆盖并发写者（消息追加/轮次终态/归档置顶）的其它列。
+	updated, err := sessionstore.UpdateDialog(prj, r.DialogID, func(row *sessionstore.DialogRow) {
+		if unread {
+			row.NotifyAt = now
+		} else {
+			row.NotifyReadAt = now
+		}
+	})
+	return updated, err
 }
 
 // findNotifyDialog 定位会话所属的 dialogs 目录行（含隐藏的 crontab 对话）。
@@ -567,17 +662,19 @@ func (s *Service) TurnComplete(req facade.TurnCompleteRequest) (facade.TurnCompl
 	if !turnStatusValid(req.Status) {
 		return facade.TurnCompleteResponse{}, fmt.Errorf("session: invalid turn status %q", req.Status)
 	}
-	_, db, releaseDB, err := s.openContentDB(req.InstanceID, req.Scope, req.DialogID)
+	prj, db, releaseDB, err := s.openContentDB(req.InstanceID, req.Scope, req.DialogID)
 	if err != nil {
 		return facade.TurnCompleteResponse{}, err
 	}
 	defer releaseDB()
+	turnSessionID := ""
 	// 单事务 RMW（A-09）：读-改-写原子化，避免并发 lost update；updated_at 用纳秒（A-11）。
 	// 行不存在 → 放弃写入（fn 返回 nil，不建残行；A-34 与 SessionTitle 同判据）。
 	if err := db.Table("turns").UpdateIn(req.TurnID, func(rec data.Record) data.Record {
 		if len(rec) == 0 {
 			return nil
 		}
+		turnSessionID = kernel.Sval(rec["session_id"])
 		rec["status"] = req.Status
 		rec["finish_reason"] = req.FinishReason
 		if req.FullTokens != nil {
@@ -591,7 +688,44 @@ func (s *Service) TurnComplete(req facade.TurnCompleteRequest) (facade.TurnCompl
 	}); err != nil {
 		return facade.TurnCompleteResponse{}, err
 	}
+	// 目录行状态副本（列表展示用的「错误暂停 / idle 未读」）：只对主会话生效；子会话轮次
+	// 不改变主会话状态。写失败只告警——目录是可重建索引，不能阻断轮次终态落库。
+	if turnSessionID != "" && isMainSession(db, turnSessionID) {
+		s.touchTurnStatus(prj, turnSessionID, req.DialogID, req.Status)
+	}
 	return facade.TurnCompleteResponse{OK: true}, nil
+}
+
+// touchTurnStatus 把轮次终态写到 dialogs 目录行（last_status / idle 水位）。
+//
+// idle 未读口径：complete/incomplete 且该会话不是当前 active → 写 idle_at（未读）；
+// active 正看着 → 直接写 idle_read_at（不制造未读）。error/interrupted 只写 last_status；
+// running（同轮次继续 ReopenTurn）刷新 last_status 并清掉上一轮 idle 未读。
+func (s *Service) touchTurnStatus(prj *data.DB, sessionID, dialogID, status string) {
+	r, ok, err := findNotifyDialog(prj, sessionID, dialogID)
+	if err != nil || !ok {
+		return
+	}
+	now := time.Now().UTC().Format(kernel.RFC3339FixedNano)
+	// 单事务读-改-写（只改 last_status / idle 水位）：与 append-notice 的 notify_at 水位
+	// 并发时不得互相覆盖（2026-11-29 lost update：S-CRON-03 未读点被 last_status 写回抹掉）。
+	_, err = sessionstore.UpdateDialog(prj, r.DialogID, func(row *sessionstore.DialogRow) {
+		row.LastStatus = status
+		switch status {
+		case "complete", "incomplete":
+			active, _ := kernel.PrjConfigVal(prj, "active_session_id")
+			if active == sessionID {
+				row.IdleReadAt = now
+			} else {
+				row.IdleAt = now
+			}
+		case "running":
+			row.IdleReadAt = now
+		}
+	})
+	if err != nil && s.Warnf != nil {
+		s.Warnf("session: 写 last_status 失败（列表附加语义）dialog=%s: %v", r.DialogID, err)
+	}
 }
 
 // TurnCleanupStale 启动/首次使用清理（`data-session-cleanup-stale` 触发点 = 启动/首次 llm-start）：
@@ -621,7 +755,7 @@ func (s *Service) MessageAppend(req facade.MessageAppendRequest) (facade.Message
 	if req.TurnID == "" {
 		return facade.MessageAppendResponse{}, errors.New("session: turn_id required")
 	}
-	_, db, releaseDB, err := s.openContentDB(req.InstanceID, req.Scope, req.DialogID)
+	prj, db, releaseDB, err := s.openContentDB(req.InstanceID, req.Scope, req.DialogID)
 	if err != nil {
 		return facade.MessageAppendResponse{}, err
 	}
@@ -697,7 +831,42 @@ func (s *Service) MessageAppend(req facade.MessageAppendRequest) (facade.Message
 	} else if err := tb.Upsert(key, rec); err != nil { // 就地更新：同键覆盖
 		return facade.MessageAppendResponse{}, err
 	}
+	// 会话列表排序键：只有「用户发消息」刷新 user_activity_at（agent/任务/通知/改名都不算）。
+	// 子会话、crontab 调度对话不参与（列表里也不以它们为条目）。失败只告警，不影响消息落库。
+	if m.Role == "user" && sessionID != "" && isMainSession(db, sessionID) {
+		s.touchUserActivity(prj, sessionID, req.DialogID, createdAt)
+	}
 	return facade.MessageAppendResponse{OK: true, ID: key}, nil
+}
+
+// isMainSession 判定 session 是否为对话库内的主会话（parent_id 为空）。
+// 读失败/不存在 → false（附加语义，不阻断消息写入）。
+func isMainSession(db *data.DB, sessionID string) bool {
+	var rec data.Record
+	ok, err := db.Table("sessions").Get(sessionID, &rec)
+	if err != nil || !ok {
+		return false
+	}
+	return kernel.Sval(rec["parent_id"]) == ""
+}
+
+// touchUserActivity 在 dialogs 目录行上写「用户最近发消息」时间（排序用）。
+// 目录行缺失 / 隐藏对话（crontab）/ 写失败 → 静默跳过（不阻断消息落库）。
+func (s *Service) touchUserActivity(prj *data.DB, sessionID, dialogID, at string) {
+	r, ok, err := findNotifyDialog(prj, sessionID, dialogID)
+	if err != nil || !ok || sessionstore.IsHiddenDialogKind(r.Kind) {
+		return
+	}
+	if at == "" {
+		at = time.Now().UTC().Format(kernel.RFC3339FixedNano)
+	}
+	// 单事务读-改-写：只改排序列（不得覆盖并发的 notify_at / last_status 等）。
+	_, err = sessionstore.UpdateDialog(prj, r.DialogID, func(row *sessionstore.DialogRow) {
+		row.UserActivityAt = at
+	})
+	if err != nil && s.Warnf != nil {
+		s.Warnf("session: 写 user_activity_at 失败（排序附加语义）dialog=%s: %v", r.DialogID, err)
+	}
 }
 
 // buildMessageRecord 组装 messages 行（append-message / inbox-commit 共用，落库形状单源）。

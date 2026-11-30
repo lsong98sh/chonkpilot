@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	webview2 "github.com/jchv/go-webview2"
 
@@ -145,17 +146,12 @@ func (b *Bridge) guiDo(action string, payload []byte) (result any, errs []error)
 	// 本响应只表示"已受理"（{ok}）。结果按 widget_id 关联（调用方以等待态防二次点击）。
 	// 「以新窗口打开」是另一条动作 dir.open；两处语义分离（信任目录 / 登录选工作目录等只取路径）。
 	case "select-dir":
-		m, err := callMap(callOpenDirDialog)
-		if err != nil {
-			b.emitSelectedDir(p, "", "error")
-			return fail("select-dir: %v", err)
+		// **异步受理**：原生框以主窗口为 owner（模态）；用户可能开很久，不能阻塞 publish
+		// Promise（前端 30s 超时会把结果事件丢在超时之后）。立即回 {ok}，选完发结果事件。
+		if !b.beginSelectDir() {
+			return fail("select-dir: another dialog is open")
 		}
-		path, _ := m[msgkeys.FieldPath].(string)
-		status := "cancelled"
-		if path != "" {
-			status = "ok"
-		}
-		b.emitSelectedDir(p, path, status)
+		go b.runSelectDir(p)
 		return map[string]any{msgkeys.FieldOk: true}, nil
 
 	// pick-executable：系统文件选择框挑可执行文件（纯 picker 无副作用）→ {path}（取消 {path:""}）。
@@ -213,13 +209,16 @@ func (b *Bridge) guiDo(action string, payload []byte) (result any, errs []error)
 		}
 		return map[string]any{msgkeys.FieldOk: true}, nil
 
-	// project.add/remove/list：一个窗口内的工作区项目注册（不打开新窗口）。
-	case "project.add", "project.remove", "project.list":
+	// project.add/remove/list/update：一个窗口内的工作区项目注册与清单元数据（不打开新窗口）。
+	case "project.add", "project.remove", "project.list", "project.update":
 		topic := msgkeys.TopicGuiProjectAdd
-		if action == "project.remove" {
+		switch action {
+		case "project.remove":
 			topic = msgkeys.TopicGuiProjectRemove
-		} else if action == "project.list" {
+		case "project.list":
 			topic = msgkeys.TopicGuiProjectList
+		case "project.update":
+			topic = msgkeys.TopicGuiProjectUpdate
 		}
 		var req map[string]any
 		if len(payload) > 0 {
@@ -250,9 +249,9 @@ func (b *Bridge) guiDo(action string, payload []byte) (result any, errs []error)
 		}
 		return map[string]any{msgkeys.FieldOk: true}, nil
 
-	// console.open：系统控制台打开到路径所在目录。
+	// console.open：系统终端打开到路径所在目录；payload.shell = cmd（缺省）| powershell。
 	case "console.open":
-		if _, err := callMap(callOpenInConsole, strArg(msgkeys.FieldPath)); err != nil {
+		if _, err := callMap(callOpenInConsole, strArg(msgkeys.FieldPath), strArg(msgkeys.GuiConsoleOpenPayloadShell)); err != nil {
 			return fail("console.open: %v", err)
 		}
 		return map[string]any{msgkeys.FieldOk: true}, nil
@@ -279,11 +278,22 @@ func (b *Bridge) guiDo(action string, payload []byte) (result any, errs []error)
 		_ = cmd.Process.Release()
 		return map[string]any{msgkeys.FieldOk: true}, nil
 
-	// open-with：Windows「打开方式」对话框（OS 能力，桥无旧实现）。
+	// open-with：`mode=default` = 系统默认程序打开（ShellExecute 语义：`start` 空标题 + 路径，
+	// 文件/目录都适用）；缺省 / `dialog` = Windows「打开方式」对话框。
+	// 2026-11-29 修复：此前两个菜单项（打开 / 打开方式）同走 OpenAs 对话框 → 「打开」行为错误。
 	case "open-with":
 		path := svalStr(p, msgkeys.FieldPath)
 		if path == "" {
 			return fail("open-with: path required")
+		}
+		mode := strings.ToLower(strings.TrimSpace(svalStr(p, msgkeys.GuiOpenWithPayloadMode)))
+		if mode == "default" {
+			cmd := exec.Command("cmd", "/c", "start", "", path)
+			if err := cmd.Start(); err != nil {
+				return fail("open-with(default): %v", err)
+			}
+			_ = cmd.Process.Release()
+			return map[string]any{msgkeys.FieldOk: true}, nil
 		}
 		cmd := exec.Command("rundll32", "shell32.dll,OpenAs_RunDLL", path)
 		if err := cmd.Start(); err != nil {

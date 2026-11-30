@@ -4,8 +4,10 @@ import { defineStore } from 'pinia'
 export const useEditStore = defineStore('edit', {
   state: () => ({
     open: false,
-    /** 'layout' | 'topToolbar' | 'statusbar' | 'toolbars' | 'drawer' */
+    /** 三个区：'layout'（布局段）| 'bars'（工具栏）| 'drawers'（抽屉） */
     tab: 'layout',
+    /** 布局段正在编辑的布局 id（'' = 主布局；其它 = 子布局） */
+    layoutId: '',
     /** 布局树 / 预览中选中的节点 */
     selectedNodeId: '',
     /** 树中折叠的容器（缺省展开） */
@@ -42,6 +44,7 @@ export const useEditStore = defineStore('edit', {
     openEditor(tab = 'layout') {
       this.open = true
       this.tab = tab
+      this.layoutId = ''
       this.contextMenu.visible = false
       this.dropdowns = {}
     },
@@ -54,6 +57,12 @@ export const useEditStore = defineStore('edit', {
     },
     setProfileId(id) {
       this.profileId = id ?? ''
+    },
+    /** 布局段：切换正在编辑的布局（'' = 主布局） */
+    selectLayout(layoutId) {
+      this.layoutId = layoutId ?? ''
+      this.selectedNodeId = ''
+      this.collapsed = {}
     },
     select(nodeId) {
       this.selectedNodeId = nodeId ?? ''

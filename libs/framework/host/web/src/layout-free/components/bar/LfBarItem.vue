@@ -18,8 +18,32 @@
       <span v-if="item.style !== 'icon'" class="lbl">{{ labelText }}</span>
     </button>
 
+    <!-- 图片（logo）：路径或 data URL；宽高可配 -->
+    <img
+      v-else-if="item.kind === 'image' && item.src"
+      class="bar-image"
+      :src="item.src"
+      :alt="item.alt || ''"
+      :title="tooltipText || item.alt || ''"
+      :style="imageStyle"
+      draggable="false"
+    />
+    <span
+      v-else-if="item.kind === 'image'"
+      class="bar-image-empty"
+      :title="tr('bar.imageSrcMissing')"
+    />
+
+    <!-- 分割线：厚度 / 颜色 / 间距可配（按栏方向自动取横向或纵向） -->
+    <span v-else-if="item.kind === 'separator'" class="bar-sep" :style="sepStyle" />
+
     <!-- 菜单 -->
-    <LfDropdown v-else :name="`bar-${item.id}`" :min-width="200" :align="align">
+    <LfDropdown
+      v-else-if="item.kind === 'menu'"
+      :name="`bar-${item.id}`"
+      :min-width="200"
+      :align="align"
+    >
       <template #trigger>
         <button
           class="bar-btn"
@@ -46,10 +70,11 @@ import LfViewHost from '../../views/LfViewHost.vue'
 import { runCommand } from '../../utils/commands'
 import { useEditStore } from '../../stores/edit'
 import { toggleDropdown } from '../../stores/actions'
+import { parseSize, sizeToCss } from '../../utils/cssSize'
 import { tr } from '../../deps.js'
 
 const props = defineProps({
-  /** 栏条目（button | menu | view） */
+  /** 栏条目（button | menu | view | image | separator） */
   item: { type: Object, required: true },
   /** 弹层对齐方向：left | right */
   align: { type: String, default: 'left' },
@@ -76,15 +101,36 @@ const viewRef = computed(() => ({
   instanceKey: props.item.instanceKey ?? null,
 }))
 
-/** 尺寸值 → CSS：`数字%` 原样保留，正数 → `${n}px`（与 config-normalize#normBarSize 同口径） */
+/** 尺寸值 → CSS：px / em / rem / auto / fit-content / `N%`（与 config-normalize#normBarSize 同口径） */
 function sizeCss(v) {
-  if (typeof v === 'string') {
-    const s = v.trim()
-    if (/^\d+(\.\d+)?%$/.test(s)) return s
-  }
-  const n = Number(v)
-  return Number.isFinite(n) && n > 0 ? `${n}px` : ''
+  return sizeToCss(v, '')
 }
+
+/** 正尺寸（0 / 非法 → ''，用于「未配置」回退到自然尺寸） */
+function positiveCss(v) {
+  const p = parseSize(v)
+  if (p.kind === 'invalid') return ''
+  if (p.kind === 'px' && !(p.n > 0)) return ''
+  return sizeToCss(v, '')
+}
+
+/* ── 图片条目（logo）── */
+const imageStyle = computed(() => {
+  const s = {}
+  const w = positiveCss(props.item.width)
+  const h = positiveCss(props.item.height)
+  if (w) s.width = w
+  if (h) s.height = h
+  if (props.item.fit) s.objectFit = props.item.fit
+  return s
+})
+
+/* ── 分割线 ── */
+const sepStyle = computed(() => ({
+  '--sep-thickness': sizeToCss(props.item.thickness ?? 1, '1px'),
+  '--sep-color': props.item.color || 'var(--lf-border-strong)',
+  '--sep-margin': sizeToCss(props.item.margin ?? 4, '4px'),
+}))
 
 /* ── view 条目尺寸 ──
  * 百分比必须挂在外层 shell 上才有「确定的参照物」：
@@ -187,5 +233,33 @@ const viewStyle = computed(() => {
 
 .bar-btn .caret {
   opacity: 0.65;
+}
+
+/* 图片条目（logo）：未配宽高时按自然尺寸，且不超过所在栏 */
+.bar-image {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.bar-image-empty {
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+  border: 1px dashed var(--lf-border-strong);
+  border-radius: 4px;
+}
+
+/* 分割线：默认横向栏（宽度 = 厚度，通高）；纵向栏由 LfBarStrip 的非 scoped 规则翻转 */
+.bar-sep {
+  display: block;
+  flex: none;
+  align-self: stretch;
+  width: var(--sep-thickness, 1px);
+  margin: 0 var(--sep-margin, 4px);
+  background: var(--sep-color, var(--lf-border-strong));
 }
 </style>

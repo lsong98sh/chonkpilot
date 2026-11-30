@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,39 @@ type Options struct {
 	// **不自订阅**的 `instance.Manager`（由本包的回调驱动），行为与注入共享视图一致。
 	// 宿主装配期应注入与 server / mqpolicy 相同的实例视图，避免多份投影。
 	Instances *instance.Manager
+	// Projects 是工作区项目清单的持久化端口（usr 库 `projects` 表）。nil = 不持久化
+	// （测试 / CLI 等无 usr 库形态），运行期行为与旧版一致。
+	Projects ProjectStore
+	// SessionMeta 是会话归档/置顶写入端口（`workspace-action` 的 session 分支用）。
+	// nil = 未接线（该分支回明确错误）；装配期也可用 SetSessionMetaOps 晚绑定。
+	SessionMeta SessionMetaOps
+}
+
+// SessionMetaOps 是 workspace-action 的会话写入端口（由宿主用数据面实现；
+// workspace 包不依赖 data）。归档运行中的会话仍由调用方先 llm-cancel。
+type SessionMetaOps interface {
+	SetSessionMeta(instanceID, workDir, dataDir, sessionID, dialogID string, archived, pinned *bool) error
+}
+
+// ProjectMeta 是工作区树的一项持久化元数据（usr 库 `projects` 表；键 = 归一 work_dir）。
+//
+// 只承载「用户级清单 + 显示偏好」：work_dir/data_dir 是项目身份，Label 是显示别名
+// （不改磁盘目录），Sort 是项目分区内的顺序，Pinned/ShowArchived 是置顶与归档显示开关。
+type ProjectMeta struct {
+	WorkDir      string
+	DataDir      string
+	Label        string
+	Sort         float64
+	Pinned       bool
+	ShowArchived bool
+}
+
+// ProjectStore 是 `projects` 表的持久化端口（由宿主用 usr 库实现；workspace 包不依赖 data）。
+type ProjectStore interface {
+	List() ([]ProjectMeta, error)
+	Upsert(meta ProjectMeta) error
+	UpsertMany(metas []ProjectMeta) error
+	Delete(workDir string) error
 }
 
 // Space 是一个工作区快照（**不持有实例集合**：实例视图唯一来源 = instance.Manager）。
@@ -59,8 +93,12 @@ type Manager struct {
 	router *Router
 
 	mu     sync.Mutex
-	spaces map[string]*Space // key = normKey(work_dir)
-	ops    ProjectOps        // 窗口/会话动作端口（nil = 未接线；见 pm.go）
+	spaces map[string]*Space       // key = normKey(work_dir)
+	meta   map[string]*ProjectMeta // key = normKey(work_dir)；usr projects 表的内存投影
+	ops    ProjectOps              // 窗口/会话动作端口（nil = 未接线；见 pm.go）
+	store  ProjectStore            // nil = 不持久化
+	// sessionMeta 是 workspace-action 的会话写入端口（nil = 未接线）。
+	sessionMeta SessionMetaOps
 
 	subs []mq.Sub
 }
@@ -78,12 +116,15 @@ func New(bus mq.Bus, opts Options) *Manager {
 		owns = true
 	}
 	m := &Manager{
-		bus:      bus,
-		logf:     logf,
-		inst:     inst,
-		ownsInst: owns,
-		router:   NewRouter(),
-		spaces:   make(map[string]*Space),
+		bus:         bus,
+		logf:        logf,
+		inst:        inst,
+		ownsInst:    owns,
+		router:      NewRouter(),
+		spaces:      make(map[string]*Space),
+		meta:        make(map[string]*ProjectMeta),
+		store:       opts.Projects,
+		sessionMeta: opts.SessionMeta,
 	}
 	// 路由反查视图默认 = 本 PM 的实例视图（单源；宿主可经 SetInstanceWorkDir 覆盖为等价实现）。
 	m.router.SetInstanceWorkDir(func(instanceID string) (string, bool) {
@@ -111,6 +152,8 @@ func (m *Manager) Start(_ context.Context) error {
 		{msgkeys.TopicGuiProjectAdd, m.onProjectRegister},
 		{msgkeys.TopicGuiProjectRemove, m.onProjectUnregister},
 		{msgkeys.TopicGuiProjectList, m.onProjectList},
+		{msgkeys.TopicGuiProjectUpdate, m.onProjectUpdate},
+		{msgkeys.TopicWorkspaceAction, m.onWorkspaceAction},
 	} {
 		sub, err := m.bus.On(s.subject, instanceOrder, s.h)
 		if err != nil {
@@ -119,7 +162,32 @@ func (m *Manager) Start(_ context.Context) error {
 		}
 		m.subs = append(m.subs, sub)
 	}
+	// 载入持久化项目清单（usr projects 表）→ 仅 meta 投影，不注册为 space：
+	// 打开态仍由实例注册/显式 add 驱动，清单本身用于「全部显示」与显示名/顺序/置顶。
+	m.loadProjectMeta()
 	return nil
+}
+
+// loadProjectMeta 从持久化端口载入项目元数据（失败仅告警，不阻塞启动）。
+func (m *Manager) loadProjectMeta() {
+	if m.store == nil {
+		return
+	}
+	rows, err := m.store.List()
+	if err != nil {
+		m.logf("workspace: load projects failed: %v", err)
+		return
+	}
+	m.mu.Lock()
+	for _, r := range rows {
+		key := normKey(r.WorkDir)
+		if key == "" {
+			continue
+		}
+		cp := r
+		m.meta[key] = &cp
+	}
+	m.mu.Unlock()
 }
 
 // Stop 退订并清空内存态（不删任何磁盘内容）。
@@ -130,6 +198,7 @@ func (m *Manager) Stop() {
 	m.subs = nil
 	m.mu.Lock()
 	m.spaces = make(map[string]*Space)
+	m.meta = make(map[string]*ProjectMeta)
 	m.mu.Unlock()
 	if m.ownsInst && m.inst != nil {
 		m.inst.Stop()
@@ -218,30 +287,122 @@ func (m *Manager) RegisterProject(workDir, dataDir string) (Space, error) {
 	if created {
 		m.emit(msgkeys.TopicWorkdirOpened, lay.WorkDir, lay.DataDir, "")
 	}
+	m.ensureMeta(lay.WorkDir, lay.DataDir)
 	return snap, nil
 }
 
 // UnregisterProject 显式移除一个项目。仍有活动实例 → 拒绝（避免把正在运行的窗口工作区摘掉）。
+// 无活动实例时同时删除持久化清单行（含 meta-only 项目：从未在本进程打开过的持久化项目）。
 func (m *Manager) UnregisterProject(workDir string) bool {
 	key := normKey(workDir)
 	m.mu.Lock()
 	sp := m.spaces[key]
-	if sp == nil {
+	meta := m.meta[key]
+	if sp == nil && meta == nil {
 		m.mu.Unlock()
 		return false
 	}
-	if m.hasInstancesLocked(sp.WorkDir) {
+	if sp != nil && m.hasInstancesLocked(sp.WorkDir) {
 		m.mu.Unlock()
 		return false
 	}
-	delete(m.spaces, key)
-	snap := sp.snapshot()
+	wd := strings.TrimSpace(workDir)
+	if sp != nil {
+		wd = sp.WorkDir
+		delete(m.spaces, key)
+	} else if meta != nil {
+		wd = meta.WorkDir
+	}
+	delete(m.meta, key)
 	m.mu.Unlock()
-	m.emit(msgkeys.TopicWorkdirClosed, snap.WorkDir, snap.DataDir, "")
+	if sp != nil {
+		m.emit(msgkeys.TopicWorkdirClosed, sp.WorkDir, sp.DataDir, "")
+	}
+	if m.store != nil {
+		if err := m.store.Delete(wd); err != nil {
+			m.logf("workspace: delete project row %q failed: %v", wd, err)
+		}
+	}
+	m.emitProjectChanged()
 	return true
 }
 
-// RegisteredProjects 返回全部显式注册的项目（工作区树持久化用）。
+// ProjectView 是工作区树的一项（持久化清单 ∪ 当前打开态）。
+type ProjectView struct {
+	WorkDir      string
+	DataDir      string
+	PrjDir       string
+	PrjUsrDir    string
+	Label        string
+	Sort         float64
+	Pinned       bool
+	ShowArchived bool
+	Open         bool
+}
+
+// Projects 返回工作区清单（含从未在本进程打开过的持久化项目）：
+// 置顶区在前，区内按 Sort 升序（持久化顺序），同序按路径稳定排序。
+func (m *Manager) Projects() []ProjectView {
+	m.mu.Lock()
+	keys := make(map[string]bool, len(m.meta)+len(m.spaces))
+	for k := range m.meta {
+		keys[k] = true
+	}
+	for k := range m.spaces {
+		keys[k] = true
+	}
+	out := make([]ProjectView, 0, len(keys))
+	for key := range keys {
+		meta := m.meta[key]
+		sp := m.spaces[key]
+		var wd, dd string
+		var lay layout.Layout
+		open := sp != nil
+		if open {
+			lay = sp.Layout
+			wd, dd = sp.WorkDir, sp.DataDir
+		} else if meta != nil {
+			wd, dd = meta.WorkDir, meta.DataDir
+			lay = layout.Of(wd, dd)
+		}
+		if wd == "" {
+			continue
+		}
+		pv := ProjectView{
+			WorkDir:   lay.WorkDir,
+			DataDir:   lay.DataDir,
+			PrjDir:    lay.PrjDir,
+			PrjUsrDir: lay.PrjUsrDir,
+			Label:     filepath.Base(wd),
+			Open:      open,
+		}
+		if pv.WorkDir == "" {
+			pv.WorkDir = wd
+		}
+		if meta != nil {
+			if meta.Label != "" {
+				pv.Label = meta.Label
+			}
+			pv.Sort = meta.Sort
+			pv.Pinned = meta.Pinned
+			pv.ShowArchived = meta.ShowArchived
+		}
+		out = append(out, pv)
+	}
+	m.mu.Unlock()
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Pinned != out[j].Pinned {
+			return out[i].Pinned
+		}
+		if out[i].Sort != out[j].Sort {
+			return out[i].Sort < out[j].Sort
+		}
+		return strings.ToLower(out[i].WorkDir) < strings.ToLower(out[j].WorkDir)
+	})
+	return out
+}
+
+// RegisteredProjects 返回全部显式注册（pinned）的项目快照（兼容旧调用方）。
 func (m *Manager) RegisteredProjects() []Space {
 	m.mu.Lock()
 	out := make([]Space, 0, len(m.spaces))
@@ -252,6 +413,56 @@ func (m *Manager) RegisteredProjects() []Space {
 	}
 	m.mu.Unlock()
 	return out
+}
+
+// ensureMeta 确保项目的持久化元数据存在（新项目追加到清单尾部），变化时落库。
+func (m *Manager) ensureMeta(workDir, dataDir string) {
+	key := normKey(workDir)
+	if key == "" {
+		return
+	}
+	m.mu.Lock()
+	meta := m.meta[key]
+	created := false
+	changed := false
+	if meta == nil {
+		meta = &ProjectMeta{WorkDir: workDir, DataDir: dataDir, Sort: m.nextSortLocked()}
+		m.meta[key] = meta
+		created = true
+	} else {
+		if meta.WorkDir == "" && workDir != "" {
+			meta.WorkDir = workDir
+			changed = true
+		}
+		if meta.DataDir == "" && dataDir != "" {
+			meta.DataDir = dataDir
+			changed = true
+		}
+	}
+	cp := *meta
+	m.mu.Unlock()
+	if (created || changed) && m.store != nil {
+		if err := m.store.Upsert(cp); err != nil {
+			m.logf("workspace: upsert project row %q failed: %v", cp.WorkDir, err)
+		}
+	}
+	if created || changed {
+		m.emitProjectChanged()
+	}
+}
+
+// nextSortLocked 返回清单末尾的下一个排序值（1024 间隔，便于插入）。调用方须持 m.mu。
+func (m *Manager) nextSortLocked() float64 {
+	var max float64
+	for _, meta := range m.meta {
+		if meta.Sort > max {
+			max = meta.Sort
+		}
+	}
+	if len(m.meta) == 0 {
+		return 0
+	}
+	return max + 1024
 }
 
 // InstanceIDs 返回某工作区当前活动实例 id（无序；事件定向投递用）。
@@ -291,7 +502,7 @@ func (m *Manager) onProjectRegister(_ context.Context, _ string, v *mq.Value) er
 		v.Result = map[string]any{"ok": false, "error": err.Error()}
 		return nil
 	}
-	v.Result = map[string]any{"ok": true, "project": projectView(sp)}
+	v.Result = map[string]any{"ok": true, "project": m.projectViewByWorkDir(sp.WorkDir)}
 	return nil
 }
 
@@ -309,25 +520,159 @@ func (m *Manager) onProjectUnregister(_ context.Context, _ string, v *mq.Value) 
 }
 
 func (m *Manager) onProjectList(_ context.Context, _ string, v *mq.Value) error {
-	projects := make([]map[string]any, 0, len(m.RegisteredProjects()))
-	for _, sp := range m.RegisteredProjects() {
-		projects = append(projects, projectView(sp))
+	list := m.Projects()
+	projects := make([]map[string]any, 0, len(list))
+	for _, p := range list {
+		projects = append(projects, projectViewOf(p))
 	}
 	v.Result = map[string]any{"ok": true, "projects": projects}
 	return nil
 }
 
-func projectView(sp Space) map[string]any {
-	out := map[string]any{
-		"work_dir":   sp.WorkDir,
-		"data_dir":   sp.DataDir,
-		"prj_dir":    sp.PrjDir,
-		"prjusr_dir": sp.PrjUsrDir,
+// onProjectUpdate 处理项目元数据更新：label（显示名）/ order（全量顺序）/ pinned / show_archived。
+// 不改磁盘目录；order 是数组顺序的唯一权威（前端拖拽后整组提交）。
+func (m *Manager) onProjectUpdate(_ context.Context, _ string, v *mq.Value) error {
+	var req struct {
+		WorkDir      string   `json:"work_dir"`
+		Label        *string  `json:"label"`
+		Order        []string `json:"order"`
+		Pinned       *bool    `json:"pinned"`
+		ShowArchived *bool    `json:"show_archived"`
 	}
-	if sp.WorkDir != "" {
-		out["label"] = filepath.Base(sp.WorkDir)
+	if err := json.Unmarshal(v.Payload, &req); err != nil {
+		v.Result = map[string]any{"ok": false, "error": "bad request"}
+		return nil
 	}
-	return out
+	m.applyProjectUpdate(req.WorkDir, req.Label, req.Order, req.Pinned, req.ShowArchived)
+	v.Result = map[string]any{"ok": true}
+	return nil
+}
+
+// applyProjectUpdate 在锁内改 meta，锁外批量落库（避免持锁做 IO）。
+func (m *Manager) applyProjectUpdate(workDir string, label *string, order []string, pinned, showArchived *bool) {
+	changed := map[string]ProjectMeta{}
+	m.mu.Lock()
+	// 顺序：数组下标 × 1024（与 nextSortLocked 同量纲；置顶分区由 Pinned 单独决定）。
+	for i, wd := range order {
+		wd = strings.TrimSpace(wd)
+		key := normKey(wd)
+		if key == "" {
+			continue
+		}
+		meta := m.meta[key]
+		if meta == nil {
+			meta = &ProjectMeta{WorkDir: wd}
+			m.meta[key] = meta
+		}
+		meta.Sort = float64(i * 1024)
+		changed[key] = *meta
+	}
+	// 单项目字段（label / pinned / show_archived）。
+	key := normKey(workDir)
+	if key != "" {
+		meta := m.meta[key]
+		if meta == nil {
+			meta = &ProjectMeta{WorkDir: strings.TrimSpace(workDir), Sort: m.nextSortLocked()}
+			m.meta[key] = meta
+		}
+		if label != nil {
+			l := strings.TrimSpace(*label)
+			if l == "" {
+				l = filepath.Base(meta.WorkDir)
+			}
+			meta.Label = l
+		}
+		if pinned != nil {
+			meta.Pinned = *pinned
+		}
+		if showArchived != nil {
+			meta.ShowArchived = *showArchived
+		}
+		changed[key] = *meta
+	}
+	m.mu.Unlock()
+	if m.store == nil || len(changed) == 0 {
+		if len(changed) > 0 {
+			m.emitProjectChanged()
+		}
+		return
+	}
+	list := make([]ProjectMeta, 0, len(changed))
+	for _, meta := range changed {
+		list = append(list, meta)
+	}
+	if err := m.store.UpsertMany(list); err != nil {
+		m.logf("workspace: batch upsert project rows failed: %v", err)
+	}
+	m.emitProjectChanged()
+}
+
+// emitProjectChanged 广播项目清单快照（gui.project.changed）。
+//
+// **全局**：不带 instance_id / work_dir —— 工作区清单来自 usr 库、对所有窗口可见；
+// 若带 work_dir 会被路由收紧到同项目窗口，导致「窗口 A 绑定项目 X 时看不到项目 Y 的改名」。
+// 载荷 = 全量项目视图（含 label/pinned/show_archived/open）+ work_dir 顺序（meta Sort 升序，
+// 与前端 projectOrder 同口径），窗口据此整体收敛，无需重新拉 gui.project.list。
+func (m *Manager) emitProjectChanged() {
+	if m == nil || m.bus == nil {
+		return
+	}
+	list := m.Projects()
+	projects := make([]map[string]any, 0, len(list))
+	for _, p := range list {
+		projects = append(projects, projectViewOf(p))
+	}
+	m.mu.Lock()
+	metas := make([]ProjectMeta, 0, len(m.meta))
+	for _, meta := range m.meta {
+		metas = append(metas, *meta)
+	}
+	m.mu.Unlock()
+	sort.Slice(metas, func(i, j int) bool {
+		if metas[i].Sort != metas[j].Sort {
+			return metas[i].Sort < metas[j].Sort
+		}
+		return metas[i].WorkDir < metas[j].WorkDir
+	})
+	order := make([]string, 0, len(metas))
+	for _, meta := range metas {
+		order = append(order, meta.WorkDir)
+	}
+	raw, err := json.Marshal(map[string]any{"projects": projects, "order": order})
+	if err != nil {
+		m.logf("workspace: marshal project changed failed: %v", err)
+		return
+	}
+	_ = m.bus.Publish(msgkeys.TopicGuiProjectChanged, raw)
+}
+
+// projectViewByWorkDir 返回单个项目的工作区视图（未找到 → 最小视图）。
+func (m *Manager) projectViewByWorkDir(workDir string) map[string]any {
+	key := normKey(workDir)
+	for _, p := range m.Projects() {
+		if normKey(p.WorkDir) == key {
+			return projectViewOf(p)
+		}
+	}
+	return projectViewOf(ProjectView{WorkDir: workDir, Label: filepath.Base(workDir)})
+}
+
+// projectViewOf 是 gui.project.* 的项目行形状（列表与 add 结果共用）。
+func projectViewOf(p ProjectView) map[string]any {
+	label := p.Label
+	if label == "" && p.WorkDir != "" {
+		label = filepath.Base(p.WorkDir)
+	}
+	return map[string]any{
+		"work_dir":      p.WorkDir,
+		"data_dir":      p.DataDir,
+		"prj_dir":       p.PrjDir,
+		"prjusr_dir":    p.PrjUsrDir,
+		"label":         label,
+		"pinned":        p.Pinned,
+		"show_archived": p.ShowArchived,
+		"open":          p.Open,
+	}
 }
 
 // ─── 实例生命周期 ───────────────────────────────────────
@@ -356,9 +701,12 @@ func (m *Manager) onRegister(_ context.Context, _ string, v *mq.Value) error {
 		m.spaces[key] = &Space{Layout: lay, OpenedAt: time.Now()}
 		m.mu.Unlock()
 		m.emit(msgkeys.TopicWorkdirOpened, lay.WorkDir, lay.DataDir, req.InstanceID)
+		// 「打开过的项目」全部进入持久化清单（窗口打开即用户可见的工作区项目）。
+		m.ensureMeta(lay.WorkDir, lay.DataDir)
 		return nil
 	}
 	m.mu.Unlock()
+	m.ensureMeta(req.WorkDir, req.DataDir)
 	// 实例改绑工作区（少见）：旧工作区若无实例则摘除（**不发 closed**，与改前一致）。
 	m.reapSilently()
 	return nil

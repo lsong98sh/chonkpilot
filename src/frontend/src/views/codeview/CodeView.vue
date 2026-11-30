@@ -7,6 +7,8 @@
           :key="tab.key"
           v-show="tab.key === activeKey"
           class="tab-panel"
+          :data-path="tab.path || ''"
+          :data-kind="tab.kind || ''"
           :class="{ 'no-pad': tab.kind === 'file' && noPadTypes.includes(tab.renderType) }"
         >
           <!-- ── 功能页 tab（settings/scenario）── -->
@@ -29,7 +31,7 @@
                 :options="fileOptions"
                 @update:model-value="onTreeSelect"
               />
-              <span class="file-path" :title="tab.path">{{ tab.path }}</span>
+              <span class="file-name" :title="tab.path || tab.name">{{ fileLabel(tab) }}</span>
               <span class="file-type-tag">{{ tab.renderType }}</span>
               <!-- 截断提示：>512KB 文本经 filesys.content 截断 → 与 HexView「仅显示前 N 字节」同口径（E-35） -->
               <span v-if="showTruncated(tab)" class="truncated-badge">{{ $t('common.content_truncated') }}</span>
@@ -136,6 +138,8 @@
           :tabs="tabItems"
           position="bottom"
           :ctx-topics="previewTabCtxTopics"
+          :ctx-items="previewCtxItems"
+          @ctx-action="onTabCtxAction"
           @update:model-value="setActiveKey"
           @close="closeTab"
           @pin="pinTabByKey"
@@ -187,7 +191,7 @@ import { ref, reactive, computed, onMounted, onUnmounted, defineAsyncComponent }
 import { useI18n } from 'vue-i18n'
 const { t } = useI18n()
 import Icon from '@ckfw/components/icon/Icon.vue'
-import { Button, Tag, Select } from '@ckfw/components/ui/index.js'
+import { Button, Tag, Select, message } from '@ckfw/components/ui/index.js'
 import { FileViewer } from '@file-viewer/vue3'
 import '@file-viewer/vue3/dist/file-viewer3.css'
 import litePreset from '@file-viewer/preset-lite'
@@ -195,7 +199,7 @@ import officePreset from '@file-viewer/preset-office'
 import MarkdownRender from '@ashlesss/markstream-vue'
 import '@ashlesss/markstream-vue/index.css'
 import HexView from './HexView.vue'
-import { readFile, getFileTree, getFileTreeChildren, getFileUrl, loadInitData, saveOpenedFiles, setWorkDir } from '../../api/file'
+import { readFile, getFileTree, getFileTreeChildren, getFileUrl, loadInitData, saveOpenedFiles, setWorkDir, openWithDefault, openWithDialog, revealInExplorer } from '../../api/file'
 import TabBar from '@ckfw/components/tabs/TabBar.vue'
 import PrimitivePanel from '../knowledge/PrimitivePanel.vue'
 import { isPrimitiveFile } from '../../utils/primitive'
@@ -285,9 +289,39 @@ function setActiveKey(key) {
 const tabItems = computed(() => tabs.value.map(tab => ({
   key: tab.key,
   name: tab.name,
-  title: tab.fullTitle || tab.name,
+  // tooltip（E13）：文件页签用**完整路径**（顶部不再显示文件名/路径）；其它页签回落标题。
+  title: tab.path || tab.fullTitle || tab.name,
   temporary: !!tab.temporary,
+  path: tab.path || '',
+  kind: tab.kind || '',
+  renderType: tab.renderType || '',
 })))
+
+// 预览页签右键文件动作（E14，2026-11-29）：打开（默认程序）/ 打开方式 / 资源管理器 /
+// 在文件树中定位（复用 file-search：展开并选中该文件）。仅文件页签显示。
+const previewCtxItems = (tab) => {
+  if (!tab || tab.kind !== 'file' || !tab.path) return []
+  return [
+    { key: 'open', label: t('fileTree.open') },
+    { key: 'openWith', label: t('fileTree.open_with') },
+    { divider: true },
+    { key: 'reveal', label: t('fileTree.reveal_in_explorer') },
+    { key: 'locate', label: t('fileTree.locate_in_filetree') },
+  ]
+}
+
+async function onTabCtxAction(key, tab) {
+  const path = tab && tab.path
+  if (!path) return
+  try {
+    if (key === 'open') await openWithDefault(path)
+    else if (key === 'openWith') await openWithDialog(path)
+    else if (key === 'reveal') await revealInExplorer(path)
+    else if (key === 'locate') mq.emit(EventNames.fileSearch, path)
+  } catch (e) {
+    message.error((e && e.message) || String(e))
+  }
+}
 function tabByKey(key) { return tabs.value.find(x => x.key === key) || null }
 function pinTabByKey(key) { const tab = tabByKey(key); if (tab) pinTab(tab) }
 function closeTabsRightTo(key) {
@@ -325,6 +359,8 @@ const specialComponents = {
   // 长任务详情页（STB-1）：状态栏条目 → open-view{status-*} → 预览区功能页
   'status-memory': defineAsyncComponent(() => import('../status/MemoryStatusDetail.vue')),
   'status-compress': defineAsyncComponent(() => import('../status/CompressStatusDetail.vue')),
+  // 会话聊天记录（v10）：tasktree 会话信息页 → 预览区只读记录（按 session 去重）
+  'session-transcript': defineAsyncComponent(() => import('../tasks/SessionTranscriptView.vue')),
   // 注：索引进度详情页已归插件（PLUGIN-UI-2）→ `status-index` 不再存在；
   //     待办（Todo）已迁为插件（todo）→ `todo` 不再是内置功能页。
   // 插件管理页（PLUGIN-1）
@@ -355,6 +391,11 @@ function specialComponent(kind) {
   return specialComponents[kind] || null
 }
 
+/** 文件页签名（第一行文件标识；扩展预览同样走这里，第二行不再重复类型标签） */
+function fileLabel(tab) {
+  return tab.name || (tab.path ? String(tab.path).split(/[\/]/).pop() : '') || ''
+}
+
 // 功能页组件附加 props：项目配置页支持定位到具体页签（innerTab + innerTabNonce）；
 // 插件页传 pluginId/pageId（entry 由承载门解析，G-107）；其它功能页不注入额外属性。
 function specialProps(tab) {
@@ -364,6 +405,13 @@ function specialProps(tab) {
   if (tab.kind === 'settings-llm') {
     // 聚焦请求（可选）：SettingsLLMPage 加载后按 provider 名直接打开编辑框。
     return { focusLlm: tab.focusLlm || '', focusNonce: tab.focusNonce || 0 }
+  }
+  if (tab.kind === 'session-transcript') {
+    return {
+      sessionId: tab.sessionId || '',
+      dialogId: tab.dialogId || '',
+      topSessionId: tab.topSessionId || '',
+    }
   }
   const pg = pluginPageKeyOf(tab.kind)
   if (pg) {
@@ -390,8 +438,35 @@ function specialTitle(kind) {
     case 'memory-user-pref': return t('projectConfig.memory_user_pref')
     case 'status-memory': return t('statusBar.detail.memoryTitle')
     case 'status-compress': return t('statusBar.detail.compressTitle')
+    case 'session-transcript': return t('taskView.transcript_title')
     default: return kind
   }
+}
+
+/** 会话聊天记录页签：key = `session-transcript:<session_id>`（去重粒度 = 会话） */
+function openSessionTranscriptTab(event) {
+  const sid = String((event && event.session_id) || '')
+  if (!sid) return
+  const key = `session-transcript:${sid}`
+  const label = (event && event.title) || specialTitle('session-transcript')
+  const found = tabs.value.find((t) => t.key === key)
+  if (found) {
+    if (event.dialog_id) found.dialogId = event.dialog_id
+    if (event.top_session_id) found.topSessionId = event.top_session_id
+    setActiveKey(key)
+    return
+  }
+  const tab = reactive({
+    key,
+    kind: 'session-transcript',
+    sessionId: sid,
+    dialogId: (event && event.dialog_id) || '',
+    topSessionId: (event && event.top_session_id) || '',
+    name: label,
+    fullTitle: label,
+  })
+  tabs.value.push(tab)
+  setActiveKey(key)
 }
 
 function openSpecialTab(kind, title, innerTab, focusLlm) {
@@ -608,6 +683,11 @@ function handleTabOpen(event) {
   if (kind === 'plugin-page') {
     if (!event.plugin || !event.page) return
     openSpecialTab(`plugin-page:${event.plugin}:${event.page}`, event.title, null)
+    return
+  }
+  // 会话聊天记录：按 session_id 去重（同一会话复用同一页签；不同会话各自一个）
+  if (kind === 'session-transcript') {
+    openSessionTranscriptTab(event)
     return
   }
   // 旧内置功能页 kind → 插件页（framework 菜单只发中性 kind，翻译在主仓完成）。
@@ -1121,16 +1201,21 @@ onUnmounted(() => {
   gap: 8px;
 }
 
-.file-path {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 .tree-selector {
   width: 180px;
   margin-right: 12px;
   flex-shrink: 0;
+}
+
+.file-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .file-type-tag {

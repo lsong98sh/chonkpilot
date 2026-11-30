@@ -33,6 +33,12 @@ python run_e2e.py --port 2345                  # 固定测试端口（默认动�
 
 **前置**：被测产物须为 Debug 构建（`build-desktop.ps1 -Debug`，编入 `--test-port`）。
 
+**整机单例（2026-11-28）**：桌面 app 的实例锁是**整机级**（`%ProgramData%\chonkpilot\ipc`），
+e2e 启动前必须先退出正在运行的 ChonkPilot（否则被测进程会被判重并激活既有 app 后退出）。
+主测试实例持有整机锁；同一次测试内**并行**启动的隔离用例通过
+`CHONKPILOT_INSTANCE_DIR=<临时目录>`（`start_gui(isolated_instance=True)`）使用独立实例目录。
+主测试实例带 `--no-tray`，不会在通知区留图标（与单例无关，仅为测试不影响桌面）。
+
 **破坏性用例（stage=`destructive`）**：默认**不纳入全量**，行尾在 `--list` 标 `[破坏性]`；
 可在同一次流程末尾执行（`--with-destructive`），或由 `run_e2e_destructive.py`/`run_e2e_all.bat`
 独立跑（独立工作区 + 独立 HOME，不与常规点共享状态）。
@@ -198,9 +204,12 @@ def s_xxx_01(env):
   剥离 → `ask_user` 收不到；超时改由项目配置 **`ask_timeout_sec`** 生效。本套件 `S-ASK-02`
   按现行口径（配置 8s → 推荐值自动答复）断言；`run_llm.py` C14b 仍按旧口径期待
   `ask-user.expires_at`（本次实测为空），属既有用例漂移。
-* **同名移动/复制的覆盖确认框**：桥把后端错误对象压平成字符串（`errors:["target already exists"]`），
-  前端 `fileRequest` 取不到 `err.code` → 覆盖确认框不出现（旧 `test_filetree_dnd.py` D3 的
-  `.dialog-shell` 断言实为命中前序未清弹窗）。`S-FT-03` 按可保证行为断言（后端拒绝 + 源/目标不变），
-  前端确认缺失只记证据。
+* **同名移动/复制的覆盖确认框**：2026-11-28 已修 —— 错误信封新增可选 `error_codes`
+  （与 `errors` 同序），前端 `fileRequest` 取 `err.code='exists'` → 弹覆盖确认。
+  `S-FT-03` 断言弹框出现、取消后源/目标均不变（不再记 known gap）。
+* **单窗口 publish 通道**：入站消息由连接内工作池**异步**处理（2026-11-28，wschannel），
+  慢 handler（插件 RPC / 冷启动查询等）不再阻塞同连接后续消息。`S-FT-03` 仍保留
+  「通道稳定」前置（连续两次 <500ms 往返）作为启动期噪声兜底，不把偶发启动拥挤
+  误判为拖拽缺陷。
 * **ask 问答是异步的**：提问后本轮立即 `llm-complete`；回答以**后续用户消息**投递并触发续轮。
   套件断言「待办移除 + 后续轮 + 历史含答复」，不把「同一轮阻塞等答复」当判据。

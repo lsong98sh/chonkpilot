@@ -49,6 +49,21 @@
           <p class="tip">空 = 跟随主题。容器背景渲染在子区域之下。</p>
         </div>
         <div class="as-group">
+          <div class="group-title">内容来源</div>
+          <div class="lf-field">
+            <label>容器内容</label>
+            <select :value="node.layoutId ?? ''" @change="onLayoutRef($event.target.value)">
+              <option value="">自带的子区域（{{ node.children.length }} 个）</option>
+              <option v-for="l in layoutOptions" :key="l.id" :value="l.id">
+                {{ l.name }}（{{ l.id }}）
+              </option>
+            </select>
+          </div>
+          <p class="tip">
+            选择子布局后，容器自带的子区域不再渲染（引用覆盖）；同一子布局只能被引用一次。
+          </p>
+        </div>
+        <div class="as-group">
           <div class="group-title">容器</div>
           <div class="lf-field">
             <label>分割方向</label>
@@ -214,7 +229,7 @@
         <div class="as-group">
           <div class="group-title">尺寸约束（{{ sizeAxis === 'width' ? '宽度' : '高度' }}）</div>
           <p class="tip">
-            父容器{{
+            支持 px / em / rem / auto / fit-content。父容器{{
               parentDir === 'row'
                 ? '左右排布 → 约束『宽度』'
                 : parentDir === 'column'
@@ -225,11 +240,21 @@
           <div class="size-row">
             <div class="lf-field">
               <label>最小</label>
-              <input type="number" min="40" placeholder="不限制" :value="minPx" @change="setConstraint({ min: $event.target.value })" />
+              <input
+                type="text"
+                placeholder="如 120 / 8em / auto"
+                :value="minPx"
+                @change="setConstraint({ min: $event.target.value })"
+              />
             </div>
             <div class="lf-field">
               <label>最大</label>
-              <input type="number" min="40" placeholder="不限制" :value="maxPx" @change="setConstraint({ max: $event.target.value })" />
+              <input
+                type="text"
+                placeholder="如 480 / 40rem / auto"
+                :value="maxPx"
+                @change="setConstraint({ max: $event.target.value })"
+              />
             </div>
             <div class="lf-field">
               <label>当前</label>
@@ -248,13 +273,35 @@
             <input type="checkbox" :checked="Number(node.flex) > 0" @change="onFlex" />
             弹性：吃掉剩余空间（固定尺寸邻居不被拉伸）
           </label>
-          <p v-if="isFixed" class="warn">已锁定：该区域尺寸固定为 {{ minPx }} px，相邻分割条不可拖拽。</p>
+          <p v-if="isFixed" class="warn">已锁定：该区域尺寸固定为 {{ minPx }}，相邻分割条不可拖拽。</p>
         </div>
       </template>
 
       <!-- 内容 -->
       <template v-else-if="tab === 'content'">
-        <div v-if="kind === 'single'" class="as-group">
+        <div class="as-group">
+          <div class="group-title">内容来源</div>
+          <div class="lf-field">
+            <label>区域内容</label>
+            <select :value="node.layoutId ?? ''" @change="onLayoutRef($event.target.value)">
+              <option value="">区域自带内容（{{ kindText }}）</option>
+              <option v-for="l in layoutOptions" :key="l.id" :value="l.id">
+                {{ l.name }}（{{ l.id }}）
+              </option>
+            </select>
+          </div>
+          <p class="tip">
+            选择子布局后，下面「view / 标签页」配置被隐藏（引用覆盖）；同一子布局只能被引用一次。
+          </p>
+        </div>
+
+        <div v-if="node.layoutId" class="as-group">
+          <p class="tip">
+            当前区域 = 子布局「{{ layoutName }}」；在左侧布局区顶部的布局选择器里可以编辑它。
+          </p>
+        </div>
+
+        <div v-if="!node.layoutId && kind === 'single'" class="as-group">
           <div class="lf-field">
             <label>view</label>
             <select :value="node.view?.viewKey ?? ''" @change="onView">
@@ -288,7 +335,7 @@
           </p>
         </div>
 
-        <div v-else class="as-group">
+        <div v-else-if="!node.layoutId" class="as-group">
           <p class="tip">
             {{
               kind === 'fixed-tabs'
@@ -306,6 +353,32 @@
             "
             @change="onTabs"
           />
+        </div>
+
+        <div v-if="!node.layoutId && isTabs" class="as-group">
+          <div class="group-title">标签显示</div>
+          <div class="seg">
+            <button
+              v-for="m in TAB_LABEL_MODES"
+              :key="m.value"
+              class="seg-btn"
+              :class="{ active: (node.tabLabelMode ?? 'both') === m.value }"
+              @click="setAreaTabLabelMode(node.id, m.value)"
+            >
+              {{ m.label }}
+            </button>
+          </div>
+          <p class="tip">
+            标签栏可摆在上 / 下 / 左 / 右；放不下时溢出的标签进「…」菜单。
+          </p>
+          <label v-if="kind === 'fixed-tabs'" class="lock-row">
+            <input
+              type="checkbox"
+              :checked="node.lazyTabs === true"
+              @change="onLazyTabs($event.target.checked)"
+            />
+            首次激活时才挂载（懒加载；激活后保持保活）
+          </label>
         </div>
 
         <div class="as-group">
@@ -389,7 +462,7 @@ import { useConfigStore } from '../../stores/config'
 import { useEditStore } from '../../stores/edit'
 import { useKeysStore } from '../../stores/keys'
 import { getView } from '../../config/views'
-import { findNode, isSplit } from '../../utils/layout'
+import { findNodeInDoc, isSplit } from '../../utils/layout'
 import {
   REGION_KINDS,
   TAB_POSITIONS,
@@ -398,6 +471,8 @@ import {
   regionKind,
   regionKindMeta,
   tabPosition,
+  TAB_LABEL_MODES,
+  isTabsContainer,
 } from '../../utils/regions'
 import {
   selectNode,
@@ -418,6 +493,9 @@ import {
   setAreaHideLocked,
   setAreaToolbar,
   setNodeBackground,
+  setNodeLayoutRef,
+  setAreaTabLabelMode,
+  setAreaLazyTabs,
 } from '../../stores/actions'
 
 const config = useConfigStore()
@@ -436,11 +514,32 @@ function setTab(key) {
 }
 
 const selectedId = computed(() => edit.selectedNodeId)
-const node = computed(() => findNode(config.draft.layout, edit.selectedNodeId))
+const node = computed(() => findNodeInDoc(config.draft, edit.selectedNodeId))
 const leafCount = computed(() => config.leaves.length)
 
 const kind = computed(() => regionKind(node.value))
 const tabPos = computed(() => tabPosition(node.value))
+const isTabs = computed(() => isTabsContainer(node.value))
+
+/* ── 内容来源 = 子布局（layoutId，可递归引用）── */
+const layoutOptions = computed(() =>
+  Object.entries(config.draft.layouts ?? {}).map(([id, entry]) => ({ id, name: entry?.name || id })),
+)
+const layoutName = computed(() => {
+  const id = node.value?.layoutId
+  if (!id) return ''
+  const entry = config.draft.layouts?.[id]
+  return entry?.name || id
+})
+
+function onLazyTabs(checked) {
+  const id = node.value?.id
+  if (id) setAreaLazyTabs(id, checked)
+}
+
+function onLayoutRef(layoutId) {
+  if (node.value) setNodeLayoutRef(node.value.id, layoutId || '')
+}
 /** 区域显隐（WIN-025）：`visible === false` = 隐藏 */
 const visible = computed(() => node.value?.visible !== false)
 /** 「不允许隐藏」标记（UILAYOUT-2） */

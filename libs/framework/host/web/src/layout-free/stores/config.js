@@ -1,7 +1,9 @@
 import { defineStore } from 'pinia'
+import { tr } from '../deps.js'
 import { allViews, getView } from '../config/views'
 import { defaultConfig, createBar, createToolbar } from '../config/defaultConfig'
-import { cloneTree, collectLeaves, findLeaf, findNode, isLeaf, isSplit, walk } from '../utils/layout'
+import { cloneTree, collectDocLeaves, findLeafInDoc, findNodeInDoc, findParentInDoc, isLeaf, walk, reachableLayoutRoots, validateLayoutGraph, layoutRootOf, layoutUsageCount } from '../utils/layout'
+import { sizeToPx } from '../utils/cssSize'
 import { regionKind, regionViews, TOOLBAR_POSITIONS } from '../utils/regions'
 import {
   BAR_ZONES,
@@ -49,12 +51,12 @@ export const useConfigStore = defineStore('config', {
     }
   },
   getters: {
-    leaves: (state) => collectLeaves(state.draft.layout),
+    leaves: (state) => collectDocLeaves(state.draft),
     /** 自由 tab 容器区域 */
     freeTabsLeaves() {
       return this.leaves.filter((l) => regionKind(l) === 'free-tabs')
     },
-    liveFreeTabsLeaves: (state) => collectLeaves(state.live.layout).filter((l) => regionKind(l) === 'free-tabs'),
+    liveFreeTabsLeaves: (state) => collectDocLeaves(state.live).filter((l) => regionKind(l) === 'free-tabs'),
     drawers: (state) => state.draft.drawers,
     liveDrawers: (state) => state.live.drawers,
     drawerById: (state) => (id) => state.draft.drawers.find((d) => d.id === id) ?? null,
@@ -113,7 +115,13 @@ export const useConfigStore = defineStore('config', {
         }
         return ''
       }
-      return walkFind(state.draft.layout)
+      const main = walkFind(state.draft.layout)
+      if (main !== '') return main
+      for (const entry of Object.values(state.draft.layouts || {})) {
+        const hit = walkFind(entry?.root)
+        if (hit !== '') return hit
+      }
+      return ''
     },
 
     /**
@@ -129,6 +137,7 @@ export const useConfigStore = defineStore('config', {
         ;(n.children ?? []).forEach(index)
       }
       index(state.draft.layout)
+      for (const entry of Object.values(state.draft.layouts || {})) index(entry?.root)
 
       const applyBg = (n) => {
         const bg = bgById.get(n.id) ?? ''
@@ -139,6 +148,42 @@ export const useConfigStore = defineStore('config', {
         return copy
       }
       return applyBg(state.live.layout)
+    },
+
+    /** 主/子布局根（live 结构） */
+    liveLayoutRoot: (state) => (layoutId) => {
+      if (!layoutId || layoutId === state.live.mainLayoutId) return state.live.layout
+      return state.live.layouts?.[layoutId]?.root ?? null
+    },
+    draftLayoutRoot: (state) => (layoutId) => {
+      if (!layoutId || layoutId === state.draft.mainLayoutId) return state.draft.layout
+      return state.draft.layouts?.[layoutId]?.root ?? null
+    },
+
+    /** 渲染用布局根：结构取 live，背景色取 draft（主/子布局一致） */
+    renderLayoutRoot(state) {
+      const bgById = new Map()
+      const index = (n) => {
+        if (!n) return
+        bgById.set(n.id, n.background ?? '')
+        ;(n.children ?? []).forEach(index)
+      }
+      index(state.draft.layout)
+      for (const entry of Object.values(state.draft.layouts || {})) index(entry?.root)
+      const applyBg = (n) => {
+        if (!n) return n
+        const bg = bgById.get(n.id) ?? ''
+        const kids = (n.children ?? []).map(applyBg)
+        if (bg === (n.background ?? '') && !kids.some((k, i) => k !== (n.children || [])[i])) return n
+        const copy = { ...n, background: bg }
+        if (n.children) copy.children = kids
+        return copy
+      }
+      return (layoutId) => {
+        const id = layoutId || state.live.mainLayoutId
+        const root = id === state.live.mainLayoutId ? state.live.layout : state.live.layouts?.[id]?.root
+        return applyBg(root)
+      }
     },
 
     /**
@@ -159,7 +204,7 @@ export const useConfigStore = defineStore('config', {
         ;(tabs ?? []).forEach((t, i) => add(t.viewKey, slotOf(i), `${where} · 标签页 ${i + 1}`))
       }
 
-      collectLeaves(state.draft.layout).forEach((leaf) => {
+      collectDocLeaves(state.draft).forEach((leaf) => {
         const kind = regionKind(leaf)
         const where = `区域「${leaf.title || kind}」`
         if (kind === 'single') {
@@ -212,7 +257,7 @@ export const useConfigStore = defineStore('config', {
       if (ownerType === 'drawer') {
         return state.draft.drawers.find((d) => d.id === ownerId)?.tabs ?? []
       }
-      return findLeaf(state.draft.layout, ownerId)?.tabs ?? []
+      return findLeafInDoc(state.draft, ownerId)?.tabs ?? []
     },
 
     /** 可选 view 列表（单例被别处占用即禁用 + 提示） */
@@ -235,6 +280,9 @@ export const useConfigStore = defineStore('config', {
       if (!slotKey) return list
       return list.filter((w) => w.slot !== slotKey)
     },
+
+    /** 布局 id → 文档内引用次数（删除保护 / 编辑器提示） */
+    layoutUsage: (state) => layoutUsageCount(state.draft),
   },
   actions: {
     ...createLayoutActions(),
@@ -253,11 +301,11 @@ export const useConfigStore = defineStore('config', {
       const checkView = (ref, where) => {
         const def = getView(ref.viewKey)
         if (!def) {
-          errors.push(`${where} 引用了不存在的 view：${ref.viewKey}`)
+          errors.push(tr('hint.validateViewNotFound', { where, viewKey: ref.viewKey }))
           return null
         }
         if (def.mode === 'multi' && !ref.instanceKey) {
-          errors.push(`${where} 的 ${def.label} 是多实例 view，必须选择配套 key。`)
+          errors.push(tr('hint.validateMultiKey', { where, label: def.label }))
         }
         return def
       }
@@ -265,17 +313,23 @@ export const useConfigStore = defineStore('config', {
       /** 区域挂载的自定义工具栏必须存在；尺寸约束必须 min ≤ max */
       const checkToolbarRef = (ref, where) => {
         if (ref?.toolbarId && !toolbarIds.has(ref.toolbarId)) {
-          errors.push(`${where}挂载的自定义工具栏已被删除。`)
+          errors.push(tr('hint.validateToolbarDeleted', { where }))
         }
       }
 
-      // 容器（split）也允许挂自定义工具栏，也要校验悬空引用
-      walk(this.draft.layout, (node) => {
-        if (node.type !== 'split') return
-        checkToolbarRef(node.toolbar, `容器「${node.id}」`)
-      })
+      // v10：命名布局图（悬空/环/重复引用/重复节点 id）先做结构校验收敛
+      const graph = validateLayoutGraph(this.draft)
+      if (!graph.ok) errors.push(...graph.errors)
 
-      collectLeaves(this.draft.layout).forEach((leaf) => {
+      // 容器（split）也允许挂自定义工具栏，也要校验悬空引用（含子布局）
+      for (const root of reachableLayoutRoots(this.draft)) {
+        walk(root, (node) => {
+          if (node.type !== 'split') return
+          checkToolbarRef(node.toolbar, `容器「${node.id}」`)
+        })
+      }
+
+      collectDocLeaves(this.draft).forEach((leaf) => {
         const kind = regionKind(leaf)
         const where = `区域「${leaf.title || kind}」`
         checkToolbarRef(leaf.toolbar, where)
@@ -283,50 +337,74 @@ export const useConfigStore = defineStore('config', {
           ['minWidth', 'maxWidth', '宽度'],
           ['minHeight', 'maxHeight', '高度'],
         ]) {
-          const lo = Number(leaf[minKey])
-          const hi = Number(leaf[maxKey])
+          const lo = sizeToPx(leaf[minKey], NaN)
+          const hi = sizeToPx(leaf[maxKey], NaN)
           if (Number.isFinite(lo) && Number.isFinite(hi) && lo > hi) {
-            errors.push(`${where}的${axis}约束最小值大于最大值。`)
+            errors.push(tr('hint.validateMinGtMax', { where, axis }))
           }
+        }
+        // v10：区域内容直接引用子布局 → 不再校验 view
+        if (leaf.layoutId) {
+          if (!layoutRootOf(this.draft, leaf.layoutId)) {
+            errors.push(tr('hint.validateLayoutRefMissing', { where, layoutId: leaf.layoutId }))
+          }
+          return
         }
         if (kind === 'single') {
           if (leaf.view) checkView(leaf.view, where)
           return
         }
         if (kind === 'fixed-tabs' && !(leaf.tabs ?? []).length) {
-          errors.push(`${where} 是固定 tab 容器，至少需要一个标签页。`)
+          errors.push(tr('hint.validateFixedTabsEmpty', { where }))
         }
-        ;(leaf.tabs ?? []).forEach((t, i) => checkView(t, `${where} 第 ${i + 1} 个标签页`))
+        ;(leaf.tabs ?? []).forEach((t, i) => {
+          const tw = `${where} 第 ${i + 1} 个标签页`
+          if (t && t.layoutId) {
+            if (!layoutRootOf(this.draft, t.layoutId)) {
+              errors.push(tr('hint.validateLayoutRefMissing', { where: tw, layoutId: t.layoutId }))
+            }
+            return
+          }
+          checkView(t, tw)
+        })
       })
 
-      // 区域显隐（WIN-025 / UILAYOUT-2）：至少保留一个「有效可见」叶子
-      // （自身可见且所有祖先可见；容器隐藏时其子树不计入）
-      if (!hasVisibleLeaf(this.draft.layout)) {
-        errors.push('至少需要保留一个可见区域（全部隐藏时无法保存）。')
+      // 区域显隐（WIN-025 / UILAYOUT-2）：至少保留一个「有效可见」叶子（含子布局）
+      if (!reachableLayoutRoots(this.draft).some((root) => hasVisibleLeaf(root))) {
+        errors.push(tr('hint.validateNeedVisible'))
       }
 
       this.draft.drawers.forEach((d) => {
         const where = `抽屉「${d.label}」`
-        if (!['left', 'right', 'top', 'bottom'].includes(d.position)) errors.push(`${where} 的弹出位置不合法。`)
-        if (!d.tabs?.length) errors.push(`${where} 至少需要一个内容 view。`)
-        if (d.toolbarId && !toolbarIds.has(d.toolbarId)) errors.push(`${where}挂载的自定义工具栏已被删除。`)
-        ;(d.tabs ?? []).forEach((t, i) => checkView(t, `${where} 第 ${i + 1} 个内容`))
+        if (!['left', 'right', 'top', 'bottom'].includes(d.position)) errors.push(tr('hint.validateBadPopup', { where }))
+        if (d.layoutId) {
+          if (!layoutRootOf(this.draft, d.layoutId)) {
+            errors.push(tr('hint.validateLayoutRefMissing', { where, layoutId: d.layoutId }))
+          }
+        } else if (!d.tabs?.length) {
+          errors.push(tr('hint.validatePanelEmpty', { where }))
+        }
+        if (d.toolbarId && !toolbarIds.has(d.toolbarId)) errors.push(tr('hint.validateToolbarDeleted', { where }))
+        ;(d.tabs ?? []).forEach((t, i) => {
+          if (t && t.layoutId) return
+          checkView(t, `${where} 第 ${i + 1} 个内容`)
+        })
       })
 
       const validateCommand = (cmd, where) => {
         if (!cmd || !cmd.type) {
-          errors.push(`${where}未配置命令。`)
+          errors.push(tr('hint.validateCommandMissing', { where }))
           return
         }
         if (cmd.type === 'close-tabs-active') {
-          if (cmd.targetLeafId && !findLeaf(this.draft.layout, cmd.targetLeafId)) {
-            errors.push(`${where}命令指向的自由 tab 容器已不存在。`)
+          if (cmd.targetLeafId && !findLeafInDoc(this.draft, cmd.targetLeafId)) {
+            errors.push(tr('hint.validateFreeTabGone', { where }))
           }
           return
         }
         if (cmd.type === 'open-drawer' || cmd.type === 'toggle-drawer') {
-          if (!cmd.drawerId) errors.push(`${where}命令未选择抽屉。`)
-          else if (!drawerIds.has(cmd.drawerId)) errors.push(`${where}命令引用的抽屉已被删除。`)
+          if (!cmd.drawerId) errors.push(tr('hint.validateDrawerMissing', { where }))
+          else if (!drawerIds.has(cmd.drawerId)) errors.push(tr('hint.validateDrawerGone', { where }))
           if (cmd.type === 'open-drawer' && cmd.viewKey) {
             checkView({ viewKey: cmd.viewKey, instanceKey: cmd.instanceKey }, `${where}命令`)
           }
@@ -334,27 +412,45 @@ export const useConfigStore = defineStore('config', {
         }
         // 运行态显隐（WIN-025）：G-89 起为内部命令，直接指向一个区域（叶子或容器整块）
         if (cmd.type === 'toggle-area-visible') {
-          const target = cmd.nodeId ? findNode(this.draft.layout, cmd.nodeId) : null
-          if (!target) errors.push(`${where}命令未选择有效的区域。`)
+          const target = cmd.nodeId ? findNodeInDoc(this.draft, cmd.nodeId) : null
+          if (!target) errors.push(tr('hint.validateAreaInvalid', { where }))
           return
         }
         // 〔UILAYOUT-1 裁决 1〕发布 MQ 动作：只要求填写**既有主题**；载荷不限形
         // （机制层不认识宿主主题，无法在此校验存在性 —— 由适配层配置侧保证「只用既有主题」）。
         if (cmd.type === 'publish-mq') {
-          if (!cmd.topic) errors.push(`${where}的「发布 MQ 动作」未填写主题。`)
+          if (!cmd.topic) errors.push(tr('hint.validateTopicMissing', { where }))
+          return
+        }
+        // 打开子布局（open-tabs + layoutId）：内容不是 view，跳过 view 存在性检查
+        if (cmd.layoutId) {
+          if (!layoutRootOf(this.draft, cmd.layoutId)) {
+            errors.push(tr('hint.validateLayoutRefMissing', { where: `${where}命令`, layoutId: cmd.layoutId }))
+            return
+          }
+          if (cmd.type !== 'open-tabs') return
+          if (cmd.targetLeafId) {
+            const target = findLeafInDoc(this.draft, cmd.targetLeafId)
+            if (!target) errors.push(tr('hint.validateAreaGone', { where }))
+            else if (regionKind(target) !== 'free-tabs') {
+              errors.push(tr('hint.validateOpenToFreeOnly', { where }))
+            }
+          } else if (!this.freeTabsLeaves.length) {
+            errors.push(tr('hint.validateNeedFreeTab', { where }))
+          }
           return
         }
         const def = checkView(cmd, `${where}命令`)
         if (!def) return
         if (cmd.type === 'open-tabs') {
           if (cmd.targetLeafId) {
-            const target = findLeaf(this.draft.layout, cmd.targetLeafId)
-            if (!target) errors.push(`${where}命令的目标区域已不存在。`)
+            const target = findLeafInDoc(this.draft, cmd.targetLeafId)
+            if (!target) errors.push(tr('hint.validateAreaGone', { where }))
             else if (regionKind(target) !== 'free-tabs') {
-              errors.push(`${where}命令只能把 view 打开到「自由 tab 容器」。`)
+              errors.push(tr('hint.validateOpenToFreeOnly', { where }))
             }
           } else if (!this.freeTabsLeaves.length) {
-            errors.push(`${where}要使用「打开到自由 tab 容器」，布局中至少需要一个自由 tab 容器区域。`)
+            errors.push(tr('hint.validateNeedFreeTab', { where }))
           }
         }
       }
@@ -366,11 +462,19 @@ export const useConfigStore = defineStore('config', {
             validateCommand(item.command, where)
             return
           }
+          // 图片（logo）：必须有 src；可点击时才校验命令
+          if (item.kind === 'image') {
+            if (!item.src) errors.push(tr('hint.validateImageSrcMissing', { where }))
+            if (item.command) validateCommand(item.command, where)
+            return
+          }
+          // 分割线：无命令 / 无 children
+          if (item.kind === 'separator') return
           // 「视图」条目内嵌一个 view：也要走 checkView（否则删掉被引用的 view、
           // 或给多实例 view 不填 key 都能保存成功 —— 和单容器区域的行为不一致）
           if (item.kind === 'view') {
             if (!item.viewKey) {
-              errors.push(`${where}未选择 view。`)
+              errors.push(tr('hint.validateViewMissing', { where }))
               return
             }
             checkView({ viewKey: item.viewKey, instanceKey: item.instanceKey }, where)
@@ -447,8 +551,12 @@ export const useConfigStore = defineStore('config', {
 
     /** 区域摘要（树 / 设置区显示） */
     leafSummary(nodeId) {
-      const leaf = findLeaf(this.draft.layout, nodeId)
+      const leaf = findLeafInDoc(this.draft, nodeId)
       if (!leaf) return '—'
+      if (leaf.layoutId) {
+        const entry = this.draft.layouts?.[leaf.layoutId]
+        return `内置布局 · ${entry?.name || leaf.layoutId}`
+      }
       const kind = regionKind(leaf)
       if (kind === 'single') {
         if (!leaf.view) return '空白区域'
@@ -462,23 +570,14 @@ export const useConfigStore = defineStore('config', {
     },
 
     nodeKind(nodeId) {
-      const node = findNode(this.draft.layout, nodeId)
+      const node = findNodeInDoc(this.draft, nodeId)
       if (!node) return 'none'
       return isLeaf(node) ? 'area' : 'container'
     },
 
     /** 父容器（用于同级交换 / 约束方向判断） */
     parentOf(nodeId) {
-      const walkFind = (node) => {
-        if (!isSplit(node)) return null
-        if (node.children.some((c) => c.id === nodeId)) return node
-        for (const child of node.children) {
-          const found = walkFind(child)
-          if (found) return found
-        }
-        return null
-      }
-      return walkFind(this.draft.layout)
+      return findParentInDoc(this.draft, nodeId)
     },
 
     /** 区域所在父容器的排布方向（'row' | 'column' | null） */
@@ -530,14 +629,14 @@ export const useConfigStore = defineStore('config', {
 
     /** 区域挂载 / 卸载自定义工具栏（toolbarId 为空 = 不挂载） */
     setAreaToolbar(nodeId, patch) {
-      const leaf = findLeaf(this.draft.layout, nodeId)
-      if (!leaf) return
-      const current = leaf.toolbar ?? { toolbarId: null, position: 'top' }
+      const node = findNodeInDoc(this.draft, nodeId)
+      if (!node) return
+      const current = node.toolbar ?? { toolbarId: null, position: 'top' }
       const next = { ...current, ...patch }
-      if (!next.toolbarId) leaf.toolbar = null
+      if (!next.toolbarId) node.toolbar = null
       else {
         if (!TOOLBAR_POSITIONS.some((p) => p.value === next.position)) next.position = 'top'
-        leaf.toolbar = next
+        node.toolbar = next
       }
       this.markDirty()
     },

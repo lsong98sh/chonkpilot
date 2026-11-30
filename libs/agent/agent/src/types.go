@@ -345,21 +345,13 @@ type Target struct {
 }
 
 type ChatOptions struct {
-	Scope    Scope
-	Storage  StorageMode // 零值 = External（需要 Config.Store）
-	ChatOnly bool
-	Mode     ChatMode
-	Parent   string
-	Group    GroupOptions
+	Scope   Scope
+	Storage StorageMode // 零值 = External（需要 Config.Store）
+	Mode    ChatMode
 	// History 是创建 Chat 时注入的既有上下文（宿主把既有 DB 历史交给运行时继续）。
 	// 只写消息、不开轮、不发 message_committed；随快照持久化，参与后续每轮上下文。
 	// Resume（Store 已有快照）时忽略本字段（以快照为准）。
 	History []Message
-}
-
-type GroupOptions struct {
-	Policy          string // round_robin（默认）/ mention / first
-	MaxParticipants int
 }
 
 type StopMode string
@@ -541,23 +533,13 @@ const (
 	RiskIrreversible Risk = "irreversible"
 )
 
-// ToolMeta 是工具自身声明的能力；策略只能在其基础上收窄。
+// ToolMeta 是工具自身声明的能力：`read_only` + `risk`（声明只用于收窄）。
+// WaitInterruptible 是运行时事实（宿主/默认填充），不属于 .tool.md 声明面：
+// 未声明工具默认 true，保持既有“等待期可插话”语义。
 type ToolMeta struct {
 	ReadOnly          bool
-	SideEffect        bool
-	BodyInterruptible bool // 工具体执行期可安全抢占
-	WaitInterruptible bool // 等待期可安全放弃/恢复（task_status = true）
-	Detachable        bool
+	WaitInterruptible bool
 	Risk              Risk
-}
-
-type ToolPolicy struct {
-	Allow           []string
-	Deny            []string
-	RequireApproval []string
-	Async           map[string]string
-	Timeout         map[string]time.Duration
-	Sandbox         string
 }
 
 // ── 状态投影（只读快照） ─────────────────────────────────────────────
@@ -584,6 +566,21 @@ type StepState struct {
 	Index  int        `json:"index"`
 	Status StepStatus `json:"status"`
 	Model  string     `json:"model,omitempty"`
+	// Provider 是本步实际使用的 provider 名（来自本轮 Actor；空 = 未指定 / 系统默认）。
+	Provider string `json:"provider,omitempty"`
+	// Usage 是本步（非累计）的 token 用量；内核只透传，**不算钱**（计费归宿主策略）。
+	Usage StepUsage `json:"usage,omitempty"`
+}
+
+// StepUsage 是单 step 的 token 用量快照。
+//
+// 内核只承载事实（provider/model/用量 + 上游原始明细），不做价格计算；宿主按自己的
+// CostPolicy 决定是否计费、如何落库/广播（见 libs/agent/policies 的 UniformCost）。
+type StepUsage struct {
+	InputTokens  int            `json:"input_tokens,omitempty"`
+	OutputTokens int            `json:"output_tokens,omitempty"`
+	TotalTokens  int            `json:"total_tokens,omitempty"`
+	Raw          map[string]any `json:"raw,omitempty"`
 }
 
 type RetryState struct {
@@ -1052,6 +1049,8 @@ type TurnRequest struct {
 	Insert    bool
 	Input     <-chan TurnInput // 插话/停止等轮内输入；Runner 非阻塞消费
 	OnUpdate  func(TurnUpdate) // Runner 同步上报 step/tool 状态；Chat 入队后再返回
+	// Policies 是 Agent 级策略快照（RunnerFactory 据此装配执行器；零值 = 历史默认）。
+	Policies Policies
 	// OnDelta 可选：Runner 上报流式增量（token/思维链）。它是**瞬态观察通道**
 	// （不占 Event.Seq、不写 Store），可从任意 goroutine 调用；Chat 侧非阻塞扇出，
 	// 慢订阅者只丢增量。权威文本仍以轮末 assistant Message 为准。
@@ -1169,14 +1168,13 @@ type Config struct {
 	DefaultActor  Actor
 	Now           func() time.Time
 
-	// GroupPolicy 决定群聊下一轮发言者（P5.1）。Nil → DefaultGroupPolicy()。
-	// 实现必须是纯决策：只读传入的 GroupState，不读写 Chat、不发事件、不阻塞。
-	GroupPolicy GroupPolicy
-
 	// TaskPoller 可选；nil = 不主动轮询（仍可靠 task_done 唤醒）。
 	TaskPoller TaskPoller
 	// TaskPollInterval 是 poll_after 缺省时的轮询间隔；<=0 = 不轮询。
 	TaskPollInterval time.Duration
+
+	// Policies 是可替换策略集合；零值 = 全部走历史默认。
+	Policies Policies
 }
 
 // ── 任务轮询端口（§5.11.2 三源唤醒之一） ─────────────────────────────

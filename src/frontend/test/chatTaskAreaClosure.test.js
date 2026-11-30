@@ -130,3 +130,24 @@ test('④ 截图失败/上传失败 → message.error（成功不提示；debug 
     }
   }
 })
+
+// ═══════════════════════════════════════════════════════════════
+// ⑤ 忙碌暂存通知只在本会话终态收敛（2026-11-29，S-CHAT-TOP-01 抖动根因）
+// ═══════════════════════════════════════════════════════════════
+test('⑤ 忙碌暂存通知：仅本会话 llm-complete 收敛（异会话终态不得提前弹出）', () => {
+  const src = read('views/chat/ChatPanel.vue')
+// 队列项自带会话归属（{msg, sid}）：只有**同会话**终态才弹（异会话/无归属不弹）
+  assert.match(src, /pendingNotifications\.value\.push\(\{ msg, sid: String\(currentSessionId\.value \|\| ''\) \}\)/,
+    '暂存通知须记录入队会话')
+  const flush = src.match(/function flushPendingNotifications\(sid\)[\s\S]*?\n\}/)
+  assert.ok(flush, 'flushPendingNotifications 须按会话收敛')
+  assert.match(flush[0], /it\.sid/, '收敛按队列项 sid 过滤')
+  // 忙碌判定：本地 isLoading 或服务端运行快照
+  assert.match(src, /isBusyNow\(\)/, '忙碌判定须含服务端运行快照兜底')
+  // 收敛入口把事件会话传给 flush
+  assert.match(src, /flushPendingNotifications\(d && \(d\.session \|\| d\.session_id\)\)/,
+    'llm-complete 收敛须传事件会话')
+  // llm-complete 处理器须把载荷交给 clearTaskProgress（漏传 → flush 拿不到会话 = 永不弹出）
+  assert.match(src, /clearTaskProgress\(d\)\s*\n\s*onLlmCompleteHint\(d\)/,
+    'llm-complete 须调用 clearTaskProgress(d) 而非无参')
+})

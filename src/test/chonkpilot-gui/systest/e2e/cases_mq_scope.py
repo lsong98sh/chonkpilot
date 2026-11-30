@@ -254,6 +254,32 @@ def s_mq_scope_02(env):
         env.check("B 会话在 B 库可见", sid in lb, sorted(lb))
         env.check("B 会话不污染默认项目 A 的库", sid not in la, sorted(la))
 
+        # 项目元数据（2026-11-28）：显示名/置顶/显示归档 → gui.project.list 回读。
+        env.req("gui.project.update", {
+            "work_dir": bdir, "label": "E2E-B-Alias", "pinned": True, "show_archived": True,
+        })
+        projects = (env.req("gui.project.list", {}) or {}).get("projects") or []
+        prow = next((p for p in projects if norm(p.get("work_dir")) == norm(bdir)), {})
+        env.check("project.update：显示名/置顶/显示归档已持久化",
+                  prow.get("label") == "E2E-B-Alias" and prow.get("pinned") is True
+                  and prow.get("show_archived") is True, prow)
+
+        # 会话元数据：置顶 / 归档（默认列表过滤，include_archived 带出）。
+        env.req("data-session-meta-set", {"work_dir": bdir, "session_id": sid, "pinned": True})
+        rows = (env.req("data-session-list", {"work_dir": bdir, "include_archived": True}) or {}).get("list") or []
+        srow = next((r for r in rows if str(r.get("session_id") or r.get("id")) == sid), {})
+        env.check("data-session-meta-set：会话置顶已持久化", srow.get("pinned") is True, srow)
+
+        env.req("data-session-meta-set", {"work_dir": bdir, "session_id": sid, "archived": True})
+        ids_default = _ids(env.req("data-session-list", {"work_dir": bdir}))
+        env.check("归档会话默认不进列表", sid not in ids_default, sorted(ids_default))
+        rows = (env.req("data-session-list", {"work_dir": bdir, "include_archived": True}) or {}).get("list") or []
+        srow = next((r for r in rows if str(r.get("session_id") or r.get("id")) == sid), {})
+        env.check("include_archived=true 带出归档会话", srow.get("archived") is True, srow)
+        env.req("data-session-meta-set", {"work_dir": bdir, "session_id": sid, "archived": False})
+        env.check("恢复归档后回到默认列表",
+                  sid in _ids(env.req("data-session-list", {"work_dir": bdir})))
+
         rejected = False
         try:
             env.req("data-session-list", {"work_dir": other})

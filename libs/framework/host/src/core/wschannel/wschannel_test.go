@@ -22,11 +22,11 @@ func dial(t *testing.T, url string) *websocket.Conn {
 func TestPublishAndBroadcast(t *testing.T) {
 	ch := New(Options{
 		Token: "t0k",
-		OnPublish: func(topic, payload string) (any, []string) {
+		OnPublish: func(topic, payload string) (any, []string, []string) {
 			if topic == "bad" {
-				return nil, []string{"rejected"}
+				return nil, []string{"rejected"}, []string{"rejected_code"}
 			}
-			return map[string]any{"echo": payload}, nil
+			return map[string]any{"echo": payload}, nil, nil
 		},
 	})
 	if err := ch.Start(); err != nil {
@@ -65,9 +65,13 @@ func TestPublishAndBroadcast(t *testing.T) {
 	var bad struct {
 		OK     bool     `json:"ok"`
 		Errors []string `json:"errors"`
+		Codes  []string `json:"error_codes"`
 	}
 	if err := json.Unmarshal(data, &bad); err != nil || bad.OK || len(bad.Errors) == 0 {
 		t.Fatalf("bad reply=%s", data)
+	}
+	if len(bad.Codes) != 1 || bad.Codes[0] != "rejected_code" {
+		t.Fatalf("error_codes 应透传: %s", data)
 	}
 
 	// 出站广播
@@ -88,8 +92,63 @@ func TestPublishAndBroadcast(t *testing.T) {
 	}
 }
 
+// TestSlowHandlerDoesNotBlockOtherPublishes 验证读循环与 handler 解耦：
+// 一条慢发布在飞时，后续消息仍能立即被处理并回包（回包允许乱序、按 id 对应）。
+func TestSlowHandlerDoesNotBlockOtherPublishes(t *testing.T) {
+	release := make(chan struct{})
+	ch := New(Options{OnPublish: func(topic, payload string) (any, []string, []string) {
+		if topic == "slow" {
+			<-release
+		}
+		return map[string]any{"topic": topic}, nil, nil
+	}})
+	if err := ch.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer ch.Close()
+	ws := dial(t, ch.URL())
+	defer func() { _ = ws.Close() }()
+
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"id":1,"type":"slow"}`)); err != nil {
+		t.Fatalf("write slow: %v", err)
+	}
+	// 给慢 handler 一点时间进入在飞状态。
+	time.Sleep(50 * time.Millisecond)
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"id":2,"type":"fast"}`)); err != nil {
+		t.Fatalf("write fast: %v", err)
+	}
+
+	_ = ws.SetReadDeadline(time.Now().Add(1 * time.Second))
+	_, data, err := ws.ReadMessage()
+	if err != nil {
+		t.Fatalf("fast 回包应在 1s 内到达（读循环未被慢 handler 阻塞）: %v", err)
+	}
+	var fast struct {
+		ID     int64          `json:"id"`
+		OK     bool           `json:"ok"`
+		Result map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal(data, &fast); err != nil || fast.ID != 2 || !fast.OK || fast.Result["topic"] != "fast" {
+		t.Fatalf("fast reply=%s err=%v", data, err)
+	}
+
+	close(release)
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, data, err = ws.ReadMessage()
+	if err != nil {
+		t.Fatalf("slow 回包: %v", err)
+	}
+	var slow struct {
+		ID int64 `json:"id"`
+		OK bool  `json:"ok"`
+	}
+	if err := json.Unmarshal(data, &slow); err != nil || slow.ID != 1 || !slow.OK {
+		t.Fatalf("slow reply=%s err=%v", data, err)
+	}
+}
+
 func TestTokenAndNoClient(t *testing.T) {
-	ch := New(Options{Token: "right", OnPublish: func(string, string) (any, []string) { return nil, nil }})
+	ch := New(Options{Token: "right", OnPublish: func(string, string) (any, []string, []string) { return nil, nil, nil }})
 	if err := ch.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -111,7 +170,7 @@ func TestTokenAndNoClient(t *testing.T) {
 }
 
 func TestCloseIsIdempotent(t *testing.T) {
-	ch := New(Options{OnPublish: func(string, string) (any, []string) { return nil, nil }})
+	ch := New(Options{OnPublish: func(string, string) (any, []string, []string) { return nil, nil, nil }})
 	if err := ch.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}

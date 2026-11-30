@@ -62,12 +62,18 @@
         <button class="lf-btn" @click="addBarItem(bar, 'view', 'left')">
           <LfIcon name="layout-panel-left" :size="12" /> 视图
         </button>
+        <button class="lf-btn" @click="addBarItem(bar, 'image', 'left')">
+          <LfIcon name="image" :size="12" /> 图片
+        </button>
+        <button class="lf-btn" @click="addBarItem(bar, 'separator', 'left')">
+          <LfIcon name="separator-horizontal" :size="12" /> 分割线
+        </button>
       </div>
     </aside>
 
     <!-- 右：按条目类型只渲染对应的那一套编辑界面 -->
     <section class="be-right">
-      <!-- 栏级页签：条目 / 背景（整条栏 + 每个区） -->
+      <!-- 栏级页签：条目 / 栏（厚度 + 整条栏与每个区的背景） -->
       <div class="be-subtabs">
         <button
           v-for="t in subTabs"
@@ -80,8 +86,37 @@
         </button>
       </div>
 
-      <!-- 背景：整条栏 + 三个区 -->
-      <div v-if="subTab === 'bg'" class="be-bg">
+      <!-- 栏：厚度（按摆放方向取高/宽）+ 整条栏与三个区的背景 -->
+      <div v-if="subTab === 'bar'" class="be-bg">
+        <div class="bg-group">
+          <div class="group-title">栏厚度</div>
+          <div class="size-row">
+            <div class="lf-field">
+              <label>尺寸（上/下栏 = 高；左/右栏 = 宽）</label>
+              <div class="size-input">
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  :value="barSizeParts.num"
+                  :disabled="barSizeIsContent"
+                  placeholder="自动"
+                  @change="patchBarSizeNum($event.target.value)"
+                />
+                <select :value="barSizeParts.unit" @change="patchBarSizeUnit($event.target.value)">
+                  <option value="auto">auto</option>
+                  <option value="fit-content">fit-content</option>
+                  <option value="px">px</option>
+                  <option value="em">em</option>
+                  <option value="rem">rem</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <p class="tip">
+            auto = 跟随主题默认厚度；fit-content = 贴合内容（顶栏/状态栏按内容实测）。
+          </p>
+        </div>
         <div class="bg-group">
           <div class="group-title">整条栏背景</div>
           <LfColorField :model="barObject.background ?? ''" @color="patchBarBackground" />
@@ -324,7 +359,7 @@
       </template>
 
       <!-- ③ 视图：内嵌一个 view，必须定义宽 / 高 -->
-      <template v-else>
+      <template v-else-if="current.kind === 'view'">
         <div class="pane-head">
           <span class="ico"><LfIcon name="layout-panel-left" :size="13" /></span>
           <b>视图编辑</b>
@@ -377,13 +412,18 @@
                   min="0"
                   step="1"
                   :value="sizeParts(current.width).num"
+                  :disabled="isContentUnit(sizeParts(current.width).unit)"
                   @change="patchSize('width', $event.target.value, sizeParts(current.width).unit)"
                 />
                 <select
                   :value="sizeParts(current.width).unit"
                   @change="patchSize('width', sizeParts(current.width).num, $event.target.value)"
                 >
+                  <option value="auto">auto</option>
+                  <option value="fit-content">fit-content</option>
                   <option value="px">px</option>
+                  <option value="em">em</option>
+                  <option value="rem">rem</option>
                   <option value="%">%</option>
                 </select>
               </div>
@@ -396,19 +436,27 @@
                   min="0"
                   step="1"
                   :value="sizeParts(current.height).num"
+                  :disabled="isContentUnit(sizeParts(current.height).unit)"
                   @change="patchSize('height', $event.target.value, sizeParts(current.height).unit)"
                 />
                 <select
                   :value="sizeParts(current.height).unit"
                   @change="patchSize('height', sizeParts(current.height).num, $event.target.value)"
                 >
+                  <option value="auto">auto</option>
+                  <option value="fit-content">fit-content</option>
                   <option value="px">px</option>
+                  <option value="em">em</option>
+                  <option value="rem">rem</option>
                   <option value="%">%</option>
                 </select>
               </div>
             </div>
           </div>
-          <p class="tip">view 条目直接在栏里内嵌渲染（例如搜索框），不再是一个按钮。尺寸可选 px 或 %（百分比相对所在区）。</p>
+          <p class="tip">
+            view 条目直接在栏里内嵌渲染（例如搜索框），不再是一个按钮。
+            尺寸支持 px / em / rem / auto / fit-content / %（百分比相对所在区）。
+          </p>
 
           <div class="group-title">位置与外观</div>
           <div class="lf-field">
@@ -437,6 +485,195 @@
           </div>
         </div>
       </template>
+
+      <!-- ④ 图片（logo）：路径或 data URL -->
+      <template v-else-if="current.kind === 'image'">
+        <div class="pane-head">
+          <span class="ico"><LfIcon name="image" :size="13" /></span>
+          <b>图片编辑</b>
+          <span class="grow" />
+          <span class="kind-tag">{{ itemTitle(current) }}</span>
+        </div>
+        <div class="pane-body">
+          <div class="lf-field">
+            <label>图片地址（路径 / data URL）</label>
+            <input
+              type="text"
+              :value="current.src ?? ''"
+              placeholder="/chonkpilot.png 或 data:image/png;base64,..."
+              @input="patch({ src: $event.target.value })"
+            />
+          </div>
+          <div class="img-preview">
+            <img v-if="current.src" :src="current.src" :alt="current.alt || ''" />
+            <span v-else class="img-empty"><LfIcon name="image-off" :size="18" /></span>
+          </div>
+          <div class="lf-field">
+            <label>替代文字（alt）</label>
+            <input type="text" :value="current.alt ?? ''" @input="patch({ alt: $event.target.value })" />
+          </div>
+
+          <div class="group-title">尺寸</div>
+          <div class="size-row">
+            <div class="lf-field">
+              <label>宽度</label>
+              <div class="size-input">
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  :value="sizeParts(current.width).num"
+                  :disabled="isContentUnit(sizeParts(current.width).unit)"
+                  @change="patchSize('width', $event.target.value, sizeParts(current.width).unit)"
+                />
+                <select
+                  :value="sizeParts(current.width).unit"
+                  @change="patchSize('width', sizeParts(current.width).num, $event.target.value)"
+                >
+                  <option value="auto">auto</option>
+                  <option value="fit-content">fit-content</option>
+                  <option value="px">px</option>
+                  <option value="em">em</option>
+                  <option value="rem">rem</option>
+                  <option value="%">%</option>
+                </select>
+              </div>
+            </div>
+            <div class="lf-field">
+              <label>高度</label>
+              <div class="size-input">
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  :value="sizeParts(current.height).num"
+                  :disabled="isContentUnit(sizeParts(current.height).unit)"
+                  @change="patchSize('height', $event.target.value, sizeParts(current.height).unit)"
+                />
+                <select
+                  :value="sizeParts(current.height).unit"
+                  @change="patchSize('height', sizeParts(current.height).num, $event.target.value)"
+                >
+                  <option value="auto">auto</option>
+                  <option value="fit-content">fit-content</option>
+                  <option value="px">px</option>
+                  <option value="em">em</option>
+                  <option value="rem">rem</option>
+                  <option value="%">%</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div class="lf-field">
+            <label>填充方式</label>
+            <select :value="current.fit ?? 'contain'" @change="patch({ fit: $event.target.value })">
+              <option value="contain">contain（完整显示）</option>
+              <option value="cover">cover（裁切填满）</option>
+              <option value="fill">fill（拉伸）</option>
+              <option value="none">none（原始尺寸）</option>
+              <option value="scale-down">scale-down</option>
+            </select>
+          </div>
+
+          <div class="group-title">位置与外观</div>
+          <div class="lf-field">
+            <label>所在区</label>
+            <div class="seg">
+              <button
+                v-for="z in zones"
+                :key="z.value"
+                class="seg-btn"
+                :class="{ active: (current.zone ?? 'left') === z.value }"
+                @click="setBarItemZone(bar, current.id, z.value)"
+              >
+                {{ z.label }}
+              </button>
+            </div>
+          </div>
+          <div class="lf-field">
+            <label>提示文字（tooltip）</label>
+            <input type="text" :value="current.tooltip ?? ''" @input="patch({ tooltip: $event.target.value })" />
+          </div>
+          <div class="lf-field inline">
+            <label>
+              <input type="checkbox" :checked="current.visible !== false" @change="patch({ visible: $event.target.checked })" />
+              显示
+            </label>
+          </div>
+        </div>
+      </template>
+
+      <!-- ⑤ 分割线 -->
+      <template v-else-if="current.kind === 'separator'">
+        <div class="pane-head">
+          <span class="ico"><LfIcon name="separator-horizontal" :size="13" /></span>
+          <b>分割线编辑</b>
+          <span class="grow" />
+        </div>
+        <div class="pane-body">
+          <div class="size-row">
+            <div class="lf-field">
+              <label>厚度</label>
+              <div class="size-input">
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  :value="sizeParts(current.thickness).num"
+                  @change="patchThickness('thickness', $event.target.value, sizeParts(current.thickness).unit)"
+                />
+                <select
+                  :value="sizeParts(current.thickness).unit"
+                  @change="patchThickness('thickness', sizeParts(current.thickness).num, $event.target.value)"
+                >
+                  <option value="px">px</option>
+                  <option value="em">em</option>
+                  <option value="rem">rem</option>
+                </select>
+              </div>
+            </div>
+            <div class="lf-field">
+              <label>两端间距</label>
+              <div class="size-input">
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  :value="sizeParts(current.margin).num"
+                  @change="patchThickness('margin', $event.target.value, sizeParts(current.margin).unit)"
+                />
+                <select
+                  :value="sizeParts(current.margin).unit"
+                  @change="patchThickness('margin', sizeParts(current.margin).num, $event.target.value)"
+                >
+                  <option value="px">px</option>
+                  <option value="em">em</option>
+                  <option value="rem">rem</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div class="lf-field">
+            <label>颜色</label>
+            <LfColorField :model="current.color ?? ''" @color="(c) => patch({ color: c })" />
+          </div>
+          <div class="lf-field">
+            <label>所在区</label>
+            <div class="seg">
+              <button
+                v-for="z in zones"
+                :key="z.value"
+                class="seg-btn"
+                :class="{ active: (current.zone ?? 'left') === z.value }"
+                @click="setBarItemZone(bar, current.id, z.value)"
+              >
+                {{ z.label }}
+              </button>
+            </div>
+          </div>
+          <p class="tip">分割线沿栏方向自动取横向或纵向；厚度 = 横线的宽 / 竖线的高。</p>
+        </div>
+      </template>
       </template>
     </section>
   </div>
@@ -452,6 +689,7 @@ import { useConfigStore } from '../../stores/config'
 import { useEditStore } from '../../stores/edit'
 import { useKeysStore } from '../../stores/keys'
 import { getView } from '../../config/views'
+import { sizeParts as exprParts, sizeFromParts as exprFromParts } from '../../utils/cssSize'
 import {
   selectBarItem,
   setBarItemZone,
@@ -461,6 +699,7 @@ import {
   addMenuNode,
   setMenuNodeSub,
   setBarBackground,
+  setBarSize,
   setZoneBackground,
 } from '../../stores/actions'
 
@@ -524,7 +763,7 @@ function patchZoneBackground(zone, color) {
 /** 栏级页签：条目 / 背景 */
 const subTabs = [
   { key: 'items', label: '条目', icon: 'list' },
-  { key: 'bg', label: '背景', icon: 'palette' },
+  { key: 'bar', label: '栏', icon: 'palette' },
 ]
 const subTab = ref('items')
 
@@ -544,13 +783,19 @@ function itemsOf(zone) {
 }
 
 function kindLabel(kind) {
-  return kind === 'menu' ? '菜单' : kind === 'view' ? '视图' : '按钮'
+  if (kind === 'menu') return '菜单'
+  if (kind === 'view') return '视图'
+  if (kind === 'image') return '图片'
+  if (kind === 'separator') return '分割线'
+  return '按钮'
 }
 
 /** 类型图标（编辑器列表用图标表示类型，不再用文字徽标） */
 function typeIcon(kind) {
   if (kind === 'menu') return 'menu'
   if (kind === 'view') return 'layout-panel-left'
+  if (kind === 'image') return 'image'
+  if (kind === 'separator') return 'separator-horizontal'
   return 'mouse-pointer-click'
 }
 
@@ -560,6 +805,10 @@ function typeIcon(kind) {
  *  - 菜单显示**顶层名**（item.label）；按钮显示**按钮名**。
  */
 function itemTitle(item) {
+  if (item.kind === 'separator') return '分割线'
+  if (item.kind === 'image') {
+    return (item.alt ?? '').trim() || (item.label ?? '').trim() || '图片'
+  }
   if (item.kind === 'view') {
     if (item.label) return item.label
     const def = getView(item.viewKey)
@@ -569,20 +818,50 @@ function itemTitle(item) {
   return name || (item.kind === 'menu' ? '未命名菜单' : '未命名按钮')
 }
 
-/** 尺寸值 → { num, unit }：数字 = px；`数字%` = 百分比 */
+/** 尺寸值 → { num, unit }（px / em / rem / % / auto / fit-content） */
 function sizeParts(v) {
-  if (typeof v === 'string' && /^\d+(\.\d+)?%$/.test(v.trim())) {
-    return { num: parseFloat(v), unit: '%' }
-  }
-  const n = Number(v)
-  return { num: Number.isFinite(n) && n > 0 ? n : '', unit: 'px' }
+  return exprParts(v)
 }
 
-/** 写回尺寸：%` 存字符串，px 存数字（与 config-normalize 口径一致） */
+/** 是否「内容驱动」单位（无需数字） */
+function isContentUnit(unit) {
+  return unit === 'auto' || unit === 'fit-content'
+}
+
+/** 写回尺寸（存储口径 = cssSize#sizeFromParts） */
 function patchSize(key, num, unit) {
-  const n = Number(num)
-  if (!Number.isFinite(n) || n <= 0) return
-  patch({ [key]: unit === '%' ? `${Math.round(n)}%` : Math.round(n) })
+  const v = exprFromParts(num, unit)
+  if (v === null) return
+  patch({ [key]: v })
+}
+
+/**
+ * 分割线厚度 / 间距：只接受 px/em/rem，且必须 > 0
+ * （0 / auto / 百分比会让分割线不可见，编辑器不提供）。
+ */
+function patchThickness(key, num, unit) {
+  const v = exprFromParts(num, unit)
+  if (v === null) return
+  patch({ [key]: v })
+}
+
+/* ── 整条栏厚度（栏级，不是条目）── */
+const barSizeParts = computed(() => exprParts(barObject.value.size ?? 'auto'))
+const barSizeIsContent = computed(() => isContentUnit(barSizeParts.value.unit))
+
+function patchBarSizeNum(num) {
+  const v = exprFromParts(num, barSizeParts.value.unit)
+  if (v !== null) setBarSize(bar.value, v)
+}
+
+function patchBarSizeUnit(unit) {
+  if (isContentUnit(unit)) {
+    setBarSize(bar.value, unit)
+    return
+  }
+  const fallbackNum = barSizeParts.value.num || (unit === 'px' ? 30 : 1)
+  const v = exprFromParts(fallbackNum, unit)
+  if (v !== null) setBarSize(bar.value, v)
 }
 
 function nextZone(zone) {
@@ -633,6 +912,27 @@ function patchMenu(obj) {
   min-height: 0;
   height: 100%;
   width: 100%;
+}
+
+.img-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 56px;
+  padding: 8px;
+  border: 1px dashed var(--lf-border);
+  border-radius: 6px;
+  background: var(--lf-bg);
+}
+
+.img-preview img {
+  max-width: 100%;
+  max-height: 120px;
+  object-fit: contain;
+}
+
+.img-empty {
+  color: var(--lf-text-weak);
 }
 
 .be-left {

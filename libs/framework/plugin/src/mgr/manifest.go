@@ -53,6 +53,10 @@ type Manifest struct {
 		Category  string            `json:"category"`
 		Origin    string            `json:"origin"`
 		Tools     []json.RawMessage `json:"tools"`
+		// PreHookSubject/PreHookScope：server 级前置钩子（manifest 声明；plugin.mcp.register
+		// 的显式值优先）。Scope 缺省 self，global = 全工具面（history 打点）。
+		PreHookSubject string `json:"pre_hook_subject"`
+		PreHookScope   string `json:"pre_hook_scope"`
 	} `json:"mcp"`
 
 	Config struct {

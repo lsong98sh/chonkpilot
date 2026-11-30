@@ -92,7 +92,7 @@ def s_bridge_01(env):
                          home=_h.tmp_home(), ensure_spec=True,
                          extra_args=("-llm-base=http://127.0.0.1:%d/v1" % env.mock_port,
                                      "-llm-model=mock-model"),
-                         env_overrides={"CHONK_LLM_UDS": uds})
+                         env_overrides={"CHONK_LLM_UDS": uds}, isolated_instance=True)
         c = h.client
         c.wait_ready(120)
         entry = {"name": PROVIDER, "protocol": "openai", "apiKey": "", "model": "mock-model",

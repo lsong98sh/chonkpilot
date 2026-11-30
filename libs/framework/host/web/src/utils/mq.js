@@ -451,6 +451,8 @@ function connectWS() {
         ok: d.ok === true,
         result: d.result !== undefined ? d.result : null,
         errors: Array.isArray(d.errors) ? d.errors : [],
+        // 稳定错误码（与 errors 同序；可能缺省/空串）——fileRequest 取 err.code 用。
+        error_codes: Array.isArray(d.error_codes) ? d.error_codes : undefined,
       })
       return
     }

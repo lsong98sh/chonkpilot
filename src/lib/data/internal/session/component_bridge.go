@@ -18,29 +18,29 @@ import (
 	"github.com/chonkpilot/chonkpilot-data/internal/kernel"
 	"github.com/chonkpilot/chonkpilot-data/internal/sessionstore"
 	"github.com/chonkpilot/chonkpilot-data/internal/storeadapter"
-	"github.com/lsong98sh/chonkpilot-agent/session/component"
+	sessioncomponent "github.com/chonkpilot/chonkpilot-data/internal/sessioncomponent"
 )
 
 // componentBridge 打开会话组件（存储 = 本模块的 bbolt 适配器；同一 prjusr 路径 → 同源数据）。
-func componentBridge(prj *data.DB) (*component.Component, error) {
-	return component.New(component.Options{Store: storeadapter.New(prj.Path())})
+func componentBridge(prj *data.DB) (*sessioncomponent.Component, error) {
+	return sessioncomponent.New(sessioncomponent.Options{Store: storeadapter.New(prj.Path())})
 }
 
 // componentEnsureSession 是 `sessionEnsureInDialog` 的**组件版**（同一语义）：
-// 调 `component.EnsureSession`（已存在不覆盖、缺失写一行、不建库），
+// 调 `sessioncomponent.EnsureSession`（已存在不覆盖、缺失写一行、不建库），
 // **只有 `Created`（首次落库）才广播 `session-new`**（幂等二次调用不重复广播）。
 func (s *Service) componentEnsureSession(prj *data.DB, req facade.SessionEnsureRequest) (facade.SessionEnsureResponse, error) {
 	comp, err := componentBridge(prj)
 	if err != nil {
 		return facade.SessionEnsureResponse{}, err
 	}
-	res, err := comp.EnsureSession(component.EnsureSessionCmd{
+	res, err := comp.EnsureSession(sessioncomponent.EnsureSessionCmd{
 		DialogID:        req.DialogID,
 		SessionID:       req.SessionID,
 		ParentSessionID: req.ParentSessionID,
 		Title:           req.Title,
 		Kind:            req.Kind,
-		SessionAttrs: component.SessionAttrs{
+		SessionAttrs: sessioncomponent.SessionAttrs{
 			Lifecycle:   req.Lifecycle,
 			Agent:       req.Agent,
 			ScenarioID:  req.ScenarioID,
@@ -69,7 +69,7 @@ func (s *Service) componentSetTitle(prj *data.DB, req facade.SessionTitleRequest
 	if err != nil {
 		return facade.SessionTitleResponse{}, err
 	}
-	if err := comp.RenameSession(component.RenameSessionCmd{
+	if err := comp.RenameSession(sessioncomponent.RenameSessionCmd{
 		DialogID:  req.DialogID,
 		SessionID: req.SessionID,
 		Title:     req.Title,
@@ -88,7 +88,7 @@ func (s *Service) componentTurnHistory(prj *data.DB, req facade.TurnHistoryReque
 	if err != nil {
 		return facade.TurnHistoryResponse{}, err
 	}
-	res, err := comp.TurnHistory(component.TurnHistoryCmd{
+	res, err := comp.TurnHistory(sessioncomponent.TurnHistoryCmd{
 		DialogID:       req.DialogID,
 		SessionID:      req.SessionID,
 		BeforeTurnID:   req.BeforeTurnID,
@@ -120,7 +120,7 @@ func (s *Service) componentCleanupStale(prj *data.DB) int {
 		return 0
 	}
 	n := 0
-	if cnt, err := comp.CleanupStale(component.CleanupStaleCmd{}); err != nil {
+	if cnt, err := comp.CleanupStale(sessioncomponent.CleanupStaleCmd{}); err != nil {
 		if s.Warnf != nil {
 			s.Warnf("session: 目录库 stale 清理失败: %v", err)
 		}
@@ -139,7 +139,7 @@ func (s *Service) componentCleanupStale(prj *data.DB) int {
 		if !ok {
 			continue
 		}
-		cnt, err := comp.CleanupStale(component.CleanupStaleCmd{DialogID: dialogID})
+		cnt, err := comp.CleanupStale(sessioncomponent.CleanupStaleCmd{DialogID: dialogID})
 		if err != nil {
 			continue // 打不开的库跳过、不阻断其它对话（与既有 forEachDialogDB 同口径）
 		}

@@ -134,7 +134,8 @@ test('SessionChat：DSL 作业 → DslStepsPanel（步骤表格），否则任�
   assert.match(v, /<DslStepsPanel\s+v-if="dslJobId"\s+:key="dslJobId"\s+:job-id="dslJobId"\s*\/>/,
     'DSL 作业节点 → 右侧渲染步骤表格（:key 换作业即重挂载，无需 watch）')
   assert.match(v, /const dslJobId = computed\(\(\) => \(taskId\.value && isJobNode\(taskId\.value\) \? taskId\.value : ''\)\)/)
-  assert.match(v, /<MessageList[^>]*direction="bottom"/, '既有子会话只读分支保留')
+  // v10：工具下的会话节点 = 信息页（查看聊天记录 / 新窗口），不再直接嵌只读 MessageList
+  assert.match(v, /<SessionDetailView[^>]*:session-id="sessionId"[^>]*:node="sessionNode"/, '会话节点 → 信息页')
 })
 
 test('DslStepsPanel：列 No/状态/目的/耗时/时间 + 操作列（查看/新窗口/取消）+ preview 只读', () => {

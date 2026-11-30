@@ -1,6 +1,11 @@
 {
   "view": {
     "explorer": "文件",
+    "workspace": "工作区",
+    "filetree": "项目",
+    "sessions": "会话",
+    "memory": "记忆",
+    "extensions": "扩展",
     "preview": "预览",
     "chat": "对话",
     "sessionTree": "会话树",
@@ -20,7 +25,12 @@
     "langSwitcher": "语言切换",
     "ckStore": "CK Store",
     "layoutProfiles": "布局",
-    "dslStepsNoJob": "未指定作业（jobId），请在区域设置里配置参数"
+    "dslStepsNoJob": "未指定作业（jobId），请在区域设置里配置参数",
+    "extResource": "知识",
+    "extSkill": "技能",
+    "extTool": "工具",
+    "extPrompt": "命令",
+    "extAgent": "智能体"
   },
   "container": {
     "viewMissing": "该 view 暂未实现（{key}）",
@@ -50,7 +60,9 @@
     "unknownNode": "未知节点",
     "regionTitle": "区域：{name}",
     "nodeTitleRow": "容器（左右）：{id}",
-    "nodeTitleColumn": "容器（上下）：{id}"
+    "nodeTitleColumn": "容器（上下）：{id}",
+    "layoutRefMissing": "布局引用「{layoutId}」不存在或形成环，无法渲染",
+    "layoutRefKind": "子布局"
   },
   "contextMenu": {
     "splitRow": "分割：左右一分为二",
@@ -80,7 +92,9 @@
     "blockedTip": "修正后再次「保存并应用」即可关闭；也可以直接「放弃修改」。",
     "dismiss": "关闭提示",
     "jsonDraftTitle": "草稿 JSON（保存后自由布局容器按它渲染）",
-    "jsonImport": "从文本导入到草稿"
+    "jsonImport": "从文本导入到草稿",
+    "tabBars": "工具栏",
+    "tabDrawers": "抽屉"
   },
   "command": {
     "reject": {
@@ -161,7 +175,8 @@
     "scenario": "场景",
     "sessions": "会话",
     "taskDetail": "任务详情",
-    "taskDetailTip": "任务详情（显示 / 隐藏任务区）"
+    "taskDetailTip": "任务详情（显示 / 隐藏任务区）",
+    "imageSrcMissing": "图片条目缺少图片地址（src）"
   },
   "profiles": {
     "title": "布局：{name}",
@@ -182,5 +197,28 @@
     "close": "关闭",
     "empty": "当前窗口没有注册项",
     "emptyValue": "空"
+  },
+  "hint": {
+    "notPersisted": "未落库",
+    "validateViewNotFound": "{where} 引用了不存在的 view：{viewKey}",
+    "validateMultiKey": "{where} 的 {label} 是多实例 view，必须选择配套 key。",
+    "validateToolbarDeleted": "{where}挂载的自定义工具栏已被删除。",
+    "validateMinGtMax": "{where}的{axis}约束最小值大于最大值。",
+    "validateFixedTabsEmpty": "{where} 是固定 tab 容器，至少需要一个标签页。",
+    "validateNeedVisible": "至少需要保留一个可见区域（全部隐藏时无法保存）。",
+    "validateBadPopup": "{where} 的弹出位置不合法。",
+    "validatePanelEmpty": "{where} 至少需要一个内容 view。",
+    "validateCommandMissing": "{where}未配置命令。",
+    "validateFreeTabGone": "{where}命令指向的自由 tab 容器已不存在。",
+    "validateDrawerMissing": "{where}命令未选择抽屉。",
+    "validateDrawerGone": "{where}命令引用的抽屉已被删除。",
+    "validateAreaInvalid": "{where}命令未选择有效的区域。",
+    "validateTopicMissing": "{where}的「发布 MQ 动作」未填写主题。",
+    "validateAreaGone": "{where}命令的目标区域已不存在。",
+    "validateOpenToFreeOnly": "{where}命令只能把 view 打开到「自由 tab 容器」。",
+    "validateNeedFreeTab": "{where}要使用「打开到自由 tab 容器」，布局中至少需要一个自由 tab 容器区域。",
+    "validateViewMissing": "{where}未选择 view。",
+    "validateLayoutRefMissing": "{where} 引用了不存在的布局：{layoutId}",
+    "validateImageSrcMissing": "{where} 的图片条目缺少图片地址（src）"
   }
 }

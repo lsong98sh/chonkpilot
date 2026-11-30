@@ -3,13 +3,19 @@ import { useConfigStore } from './config'
 import { useRuntimeStore } from './runtime'
 import { useEditStore } from './edit'
 import { useKeysStore } from './keys'
+import { tr } from '../deps.js'
 import { getDialog, getEditorSaveHook, saveLayoutDoc } from '../deps.js'
 import LfDialogView from '../views/LfDialogView.vue'
 import { panel } from '../components/panel/index.js'
 import { getView, viewLabel } from '../config/views'
 import { hasViewTarget, retainViewKeys } from './viewPool'
-import { regionKind } from '../utils/regions'
-import { collectDocViewKeys, collectLeaves, findLeaf, findNode } from '../utils/layout'
+import { regionKind, tabKeyOf } from '../utils/regions'
+import {
+  collectDocLeaves,
+  collectDocViewKeys,
+  findLeafInDoc,
+  findNodeInDoc,
+} from '../utils/layout'
 
 /**
  * 布局域**内部动作**（G-89，2026-10-31）：
@@ -34,7 +40,7 @@ export function openDialog(d) {
   const dialog = getDialog()
   if (!dialog || typeof dialog.show !== 'function') {
     // 对话框服务由宿主注入（去重：复用既有 DialogManager）；未注入 → 明确提示，不静默失败
-    runtime.setHint('对话框服务未注入（createLayoutEngine({ dialog })）')
+    runtime.setHint(tr('hint.dialogNotReady'))
     return null
   }
   // 宿主既有 dialog.show(componentOrVNode, options)：内容 view 以 VNode 传入（携带 props）
@@ -66,7 +72,7 @@ export function openDialog(d) {
   handle?.onClose?.(() => {
     dialogHandles.delete(id)
   })
-  runtime.setHint(`对话框已打开：${title}`)
+  runtime.setHint(tr('hint.dialogOpened', { title }))
   return id
 }
 
@@ -158,7 +164,7 @@ export function openPanel(p) {
   handle.onClose(() => {
     if (panelHandles.get(key) === handle) panelHandles.delete(key)
   })
-  runtime.setHint(`面板已打开：${title}`)
+  runtime.setHint(tr('hint.panelOpened', { title }))
   return key
 }
 
@@ -232,8 +238,8 @@ export function closeAllPanels() {
 function resolveTabsTarget(targetLeafId) {
   const config = useConfigStore()
   const runtime = useRuntimeStore()
-  if (targetLeafId && findLeaf(config.live.layout, targetLeafId)) return targetLeafId
-  const leaves = collectLeaves(config.live.layout)
+  if (targetLeafId && findLeafInDoc(config.live, targetLeafId)) return targetLeafId
+  const leaves = collectDocLeaves(config.live)
   const active = runtime.activeLeafId
   const activeLeaf = leaves.find((l) => l.id === active)
   if (activeLeaf && regionKind(activeLeaf) === 'free-tabs') return activeLeaf.id
@@ -241,20 +247,24 @@ function resolveTabsTarget(targetLeafId) {
 }
 
 export function openTabs(d) {
-  if (!d?.viewKey) return false
+  if (!d?.viewKey && !d?.layoutId) return false
   const runtime = useRuntimeStore()
   // 单例 view 已在任何落点（区域 / 页签 / 抽屉 / 栏位）→ 拒绝重复打开（UILAYOUT-2 / D25）
-  const def = getView(d.viewKey)
+  const def = d.viewKey ? getView(d.viewKey) : null
   if (def?.mode === 'singleton' && hasViewTarget(d.viewKey)) {
-    runtime.setHint(`「${def.label}」已在布局中打开，不能重复打开`)
+    runtime.setHint(tr('hint.alreadyOpen', { label: def.label }))
     return false
   }
   const target = resolveTabsTarget(d.targetLeafId)
   if (!target) {
-    runtime.setHint('布局中没有自由 tab 容器区域')
+    runtime.setHint(tr('hint.noFreeTabContainer'))
     return false
   }
-  runtime.openTab(target, { viewKey: d.viewKey, instanceKey: d.instanceKey ?? null }, 'command')
+  // 页签内容：viewKey XOR layoutId（子布局页签由 layoutId 引用）
+  const ref = d.layoutId
+    ? { layoutId: d.layoutId, label: d.label ?? '' }
+    : { viewKey: d.viewKey, instanceKey: d.instanceKey ?? null }
+  runtime.openTab(target, ref, 'command')
   return true
 }
 
@@ -262,7 +272,7 @@ export function closeActiveTabs(d) {
   const runtime = useRuntimeStore()
   const target = resolveTabsTarget(d?.targetLeafId)
   if (!target) {
-    runtime.setHint('布局中没有自由 tab 容器区域')
+    runtime.setHint(tr('hint.noFreeTabContainer'))
     return false
   }
   runtime.closeActiveTab(target)
@@ -285,10 +295,10 @@ export function toggleDrawer(drawerId) {
 
 /* ── 标签页：激活 / 关闭 / 固定 / 右键菜单 ─────────────── */
 
-/** 固定容器的标签页 key = `${viewKey}|${instanceKey}`（稳定，不含下标） → 反解出下标 */
+/** 固定容器的标签页 key（view → `viewKey|instanceKey`；子布局 → `layout:<id>`，稳定、不含下标）→ 反解出下标 */
 function fixedTabIndex(nodeId, key) {
   const leaf = useConfigStore().leaves.find((l) => l.id === nodeId)
-  return (leaf?.tabs ?? []).findIndex((t) => `${t.viewKey}|${t.instanceKey ?? ''}` === key)
+  return (leaf?.tabs ?? []).findIndex((t) => tabKeyOf(t) === key)
 }
 
 export function activateTab(leafId, tabId) {
@@ -389,41 +399,41 @@ export async function saveEditor() {
   }
   const res = config.save()
   if (res.ok) {
-    runtime.pruneTabs(collectLeaves(config.live.layout).map((l) => l.id))
+    runtime.pruneTabs(collectDocLeaves(config.live).map((l) => l.id))
     // 保存 = 结构真正切换：新布局需要的 key 常驻，旧独有 view 待过渡期后销毁
     nextTick(() => retainViewKeys(collectDocViewKeys(config.live)))
     // 落库（§3.9 / P3③）：`gui.ui.save { layout: { free } }` → prj 配置 `layout.free`。
     // 落库失败 → **保持编辑器打开**并提示（§6「编辑器保存时后端失败」：live 已生效但没入库）。
     const wrote = await saveLayoutDoc(config.live)
     if (wrote && wrote.ok === false) {
-      runtime.setHint(`配置已应用，但未落库：${wrote.error || '未知原因'}`)
-      return { ok: false, errors: [String(wrote.error || '未落库')] }
+      runtime.setHint(tr('hint.configAppliedNotPersisted', { error: wrote.error || tr('hint.unknown') }))
+      return { ok: false, errors: [String(wrote.error || tr('hint.notPersisted'))] }
     }
-    runtime.setHint('配置已保存并应用')
+    runtime.setHint(tr('hint.configSaved'))
     edit.closeEditor()
   } else {
     // 校验拦下时**保持编辑器打开**，并把原因说清楚（否则用户只看到「点了没反应」）
     const n = res.errors.length
-    const first = res.errors[0] ?? '未知原因'
-    runtime.setHint(n > 1 ? `保存被拦截（${n} 项）：${first} 等` : `保存被拦截：${first}`)
+    const first = res.errors[0] ?? tr('hint.unknown')
+    runtime.setHint(n > 1 ? tr('hint.saveBlockedMany', { n, first }) : tr('hint.saveBlocked', { first }))
   }
   return res
 }
 
 export function revertConfig() {
   useConfigStore().revert()
-  useRuntimeStore().setHint('已放弃草稿，回到已生效配置')
+  useRuntimeStore().setHint(tr('hint.draftDiscarded'))
 }
 
 export function resetConfig() {
   useConfigStore().resetAll()
   useEditStore().select('')
-  useRuntimeStore().setHint('已恢复默认配置（尚未保存）')
+  useRuntimeStore().setHint(tr('hint.configRestored'))
 }
 
 export function importJsonToDraft(text) {
   const res = useConfigStore().importJson(text)
-  useRuntimeStore().setHint(res.ok ? '已从 JSON 导入到草稿，保存后生效' : `导入失败：${res.error}`)
+  useRuntimeStore().setHint(res.ok ? tr('hint.imported') : tr('hint.importFailed', { error: res.error }))
   return res
 }
 
@@ -495,7 +505,7 @@ export function setAreaVisible(nodeId, visible) {
   const config = useConfigStore()
   const ok = config.setLeafVisible(nodeId, visible !== false)
   if (!ok) {
-    useRuntimeStore().setHint('无法隐藏：该区域被标记为「不允许隐藏」，或至少需保留一个可见区域')
+    useRuntimeStore().setHint(tr('hint.cannotHide'))
   }
   return ok
 }
@@ -515,18 +525,38 @@ export function toggleAreaVisible({ nodeId, viewKey } = {}) {
   const config = useConfigStore()
   const runtime = useRuntimeStore()
   if (nodeId) {
-    const node = findNode(config.live.layout, nodeId)
+    const node = findNodeInDoc(config.live, nodeId)
     if (!node) return false
     const ok = config.setLiveLeafVisible(nodeId, node.visible === false)
-    if (!ok) runtime.setHint('至少保留一个可见区域')
+    if (!ok) runtime.setHint(tr('hint.keepOneVisible'))
     return ok
   }
   if (viewKey) {
     const ok = config.toggleLiveLeafByView(viewKey)
-    if (!ok) runtime.setHint('当前布局中没有该区域（或至少需保留一个可见区域）')
+    if (!ok) runtime.setHint(tr('hint.noSuchArea'))
     return ok
   }
   return false
+}
+
+/**
+ * 运行态显隐的**幂等设置**（layout v10 MQ `layout-area-visible` 用）：
+ * 与 toggle 不同，`visible` 是目标状态，重复消息不会来回翻转。
+ */
+export function setLiveAreaVisible({ nodeId, viewKey } = {}, visible) {
+  const config = useConfigStore()
+  const runtime = useRuntimeStore()
+  let id = nodeId
+  if (!id && viewKey) {
+    const leaf = collectDocLeaves(config.live).find(
+      (l) => l.view?.viewKey === viewKey || (l.tabs ?? []).some((t) => t.viewKey === viewKey),
+    )
+    id = leaf?.id
+  }
+  if (!id) return false
+  const ok = config.setLiveLeafVisible(id, visible !== false)
+  if (!ok) runtime.setHint(tr('hint.keepOneVisible'))
+  return ok
 }
 
 export function setAreaToolbar(nodeId, patch) {
@@ -573,6 +603,10 @@ export function selectBarItem(bar, id) {
   useEditStore().selectBarItem(bar, id)
 }
 
+export function setBarSize(bar, size) {
+  useConfigStore().setBarSize(bar, size)
+}
+
 export function setBarBackground(bar, color) {
   useConfigStore().setBarBackground(bar, color)
 }
@@ -583,6 +617,48 @@ export function setZoneBackground(bar, zone, color) {
 
 export function setNodeBackground(nodeId, color) {
   useConfigStore().setNodeBackground(nodeId, color)
+}
+
+/* ── 命名布局库（v10）：布局段 / 子布局引用 / 页签显示模式 ─────────── */
+
+export function addLayout(name, id) {
+  return useConfigStore().addLayout(name, id)
+}
+
+export function renameLayoutId(oldId, newId) {
+  return useConfigStore().renameLayoutId(oldId, newId)
+}
+
+export function setLayoutName(id, name) {
+  useConfigStore().setLayoutName(id, name)
+}
+
+export function deleteLayout(id) {
+  return useConfigStore().deleteLayout(id)
+}
+
+export function duplicateLayout(id, newId, name) {
+  return useConfigStore().duplicateLayout(id, newId, name)
+}
+
+export function setDrawerLayoutRef(drawerId, layoutId) {
+  useConfigStore().setDrawerLayoutRef(drawerId, layoutId)
+}
+
+export function setNodeLayoutRef(nodeId, layoutId) {
+  useConfigStore().setNodeLayoutRef(nodeId, layoutId)
+}
+
+export function setTabLayoutRef(nodeId, index, layoutId) {
+  useConfigStore().setTabLayoutRef(nodeId, index, layoutId)
+}
+
+export function setAreaLazyTabs(nodeId, lazy) {
+  useConfigStore().setLeafLazyTabs(nodeId, lazy)
+}
+
+export function setAreaTabLabelMode(nodeId, mode) {
+  useConfigStore().setAreaTabLabelMode(nodeId, mode)
 }
 
 export function addMenuNode(bar, itemId, parentId, sub) {
@@ -709,7 +785,7 @@ export function runContextMenuAction(action, nodeId) {
       break
     case 'toggle-visible': {
       // 设计态右键：改草稿（保存后生效）
-      const leaf = findLeaf(config.draft.layout, id)
+      const leaf = findLeafInDoc(config.draft, id)
       if (leaf) config.setLeafVisible(id, leaf.visible === false)
       break
     }

@@ -1,6 +1,5 @@
 /**
  * 区域（leaf 节点）的三种类型 —— tabs 属于「区域本身」，不属于 view：
- *
  *   kind: 'single'      单容器：区域里放一个 view
  *   kind: 'fixed-tabs'  固定 tab 容器：区域里是若干个固定的 view（标签页）
  *   kind: 'free-tabs'   自由 tab 容器：区域是具名容器，运行期由命令装入 view（可预置内容）
@@ -15,6 +14,8 @@
  *   }
  * 旧结构（view 里带 viewKey: 'fixed-tabs' | 'free-tabs'）由 upgradeLeaf 自动升级。
  */
+import { sizeToPx } from './cssSize.js'
+
 export const REGION_KINDS = [
   { value: 'single', label: '单容器', icon: 'square', hint: '一个区域放一个 view' },
   { value: 'fixed-tabs', label: '固定 tab 容器', icon: 'gallery-horizontal', hint: '区域内是若干固定的 view 标签页' },
@@ -31,6 +32,19 @@ export const TAB_POSITIONS = [
 
 /** 区域自定义工具栏的位置（与标签栏位置同一套取值） */
 export const TOOLBAR_POSITIONS = TAB_POSITIONS
+
+/** 标签显示模式：图标+文字 / 仅图标 / 仅文字（2026-11-30） */
+export const TAB_LABEL_MODES = [
+  { value: 'both', label: '图标 + 文字' },
+  { value: 'icon', label: '仅图标' },
+  { value: 'text', label: '仅文字' },
+]
+
+/** 标签显示模式（默认 both） */
+export function tabLabelMode(leaf) {
+  const m = leaf?.tabLabelMode
+  return TAB_LABEL_MODES.some((x) => x.value === m) ? m : 'both'
+}
 
 /** 尺寸约束默认值 */
 export const DEFAULT_MIN_SIZE = 120
@@ -85,10 +99,10 @@ export function regionViews(leaf) {
 
 /* ── 尺寸约束 ─────────────────────────────────────────── */
 
-/** 数值化（空值 / 非法值 → fallback） */
+/** 数值化（空值 / 非法值 → fallback）；支持 px/em/rem，auto/fit-content 走 fallback。 */
 function num(v, fallback) {
-  const n = Number(v)
-  return Number.isFinite(n) && n > 0 ? n : fallback
+  const n = sizeToPx(v, NaN)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
 }
 
 /**
@@ -147,6 +161,36 @@ export function sortPinnedFirst(tabs) {
   return [...pinned, ...list.filter((t) => t?.pinned !== true)]
 }
 
+/**
+ * 页签规范化：`layoutId` 决定**内容**，`viewKey` 可保留为**身份/图标/文案**来源。
+ *
+ * 为什么允许两者共存：左侧导航「扩展」页签的内容改由子布局承载，但页签本身仍是
+ * 扩展导航项（label / icon / 激活身份来自 `extensions` 视图）。若强制清掉 viewKey，
+ * 该页签会退化成匿名的「子布局」页签，导航身份与图标都丢失。
+ * 规则：有 layoutId → 渲染子布局，viewKey 只用于展示；instanceKey 无意义，清空。
+ */
+export function upgradeTab(tab) {
+  if (!tab || typeof tab !== 'object') return tab
+  if (!tab.viewKey && !tab.layoutId) return tab
+  if (tab.layoutId) {
+    tab.instanceKey = undefined
+    if (!tab.label) tab.label = ''
+  }
+  return tab
+}
+
+/**
+ * 页签的稳定标识（激活项 / 关闭 / 固定都按它传递，不含数组下标）。
+ *   有 `viewKey` → `viewKey|instanceKey`（**身份优先**：左侧导航「扩展」页签的内容虽是子布局，
+ *     但页签身份仍是 extensions，既有导航/命令按 viewKey 定位）；
+ *   纯子布局页签 → `layout:<layoutId>`（互不冲突：viewKey 用 `|`，布局用 `layout:` 前缀）。
+ */
+export function tabKeyOf(tab) {
+  if (tab?.viewKey) return `${tab.viewKey}|${tab.instanceKey ?? ''}`
+  if (tab?.layoutId) return `layout:${tab.layoutId}`
+  return '|'
+}
+
 export function upgradeLeaf(leaf) {
   if (!leaf || leaf.type !== 'leaf') return leaf
   if (!leaf.kind) {
@@ -168,8 +212,10 @@ export function upgradeLeaf(leaf) {
   } else {
     leaf.view = undefined
     if (!Array.isArray(leaf.tabs)) leaf.tabs = []
+    if (leaf.tabs) leaf.tabs.forEach(upgradeTab)
     if (!TAB_POSITIONS.some((x) => x.value === leaf.tabPosition)) leaf.tabPosition = 'top'
   }
+  if (!TAB_LABEL_MODES.some((x) => x.value === leaf.tabLabelMode)) leaf.tabLabelMode = 'both'
   return leaf
 }
 

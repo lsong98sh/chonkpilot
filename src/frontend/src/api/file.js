@@ -48,7 +48,10 @@ function fileRequest(action, body = {}, opts = {}) {
     const emsg = resolvePublishError(backend) || (backend.errors && backend.errors[0]) || (p && (p.message || p.error)) || ''
     if (!backend.ok || emsg || p.code) {
       const e = new Error(emsg || (p && p.message) || (topic + ' failed'))
-      if (p && p.code) e.code = p.code
+      // 稳定错误码：result.code 优先；否则取信封 error_codes（与 errors 同序，可含空串）。
+      const codes = Array.isArray(backend.error_codes) ? backend.error_codes : []
+      const code = (p && p.code) || codes.find((c) => typeof c === 'string' && c) || ''
+      if (code) e.code = code
       throw e
     }
     return p
@@ -186,16 +189,22 @@ export function revealInExplorer(path) {
   return guiReq('reveal', { path })
 }
 
-// 右键「打开」与「打开方式」：规格 32-FT-010-S01/S02 明确二者**同走 `gui.open-with`**
-// （61 消息一览 §1：`gui.open-with | 右键「打开/打开方式」`）—— 默认程序与 Windows「打开方式」
-// 均交由 OS 决定，前端不区分。故保留两个入口函数以对应 FileTree 的两项菜单（doOpen / doOpenWith），
-// 二者实现相同属规格如此，非缺陷。
+/** 在系统终端打开到 path 所在目录（shell = cmd | powershell）。 */
+export function openInConsole(path, shell = 'cmd') {
+  return guiReq('console.open', { path, shell })
+}
+
+// 右键「打开」与「打开方式」：同一主题 `gui.open-with`，由 payload `mode` 区分语义
+// （61 §1 2026-11-29 增补）：
+//   - mode=default → 系统默认程序打开（ShellExecute 语义，文件/目录均可）；
+//   - mode=dialog（缺省）→ Windows「打开方式」对话框。
+// 此前二者同义（都弹「打开方式」对话框）→「打开」行为错误，已按用户口径修正。
 export function openWithDefault(path) {
-  return guiReq('open-with', { path })
+  return guiReq('open-with', { path, mode: 'default' })
 }
 
 export function openWithDialog(path) {
-  return guiReq('open-with', { path })
+  return guiReq('open-with', { path, mode: 'dialog' })
 }
 
 // ─── 新增 API 绑定（GUI 本地面；61-消息一览 §1）─────────────────

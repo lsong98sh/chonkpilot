@@ -6,6 +6,7 @@
     :position="tabPosition"
     :empty-text="emptyText"
     show-close-active
+    :label-mode="tabLabelMode"
     ctx-scope="free"
     :ctx-owner-id="leafId"
     @activate="onActivate"
@@ -16,8 +17,25 @@
     @close-mode="onCloseMode"
   >
     <template v-if="tabs.length">
-      <div v-for="tab in tabs" v-show="tab.tabId === activeId" :key="tab.tabId" class="pane">
-        <LfViewHost :view-ref="toRef(tab)" :design="design" />
+      <div
+        v-for="tab in tabs"
+        :key="tab.tabId"
+        v-show="tab.tabId === activeId"
+        class="pane"
+        :data-tab-layout-id="tab.layoutId || undefined"
+      >
+        <!-- 页签内容 = 子布局（layoutId）：递归渲染子布局根 -->
+        <LfLayoutNodeRenderer
+          v-if="tab.layoutId && subRootOf(tab)"
+          :node="subRootOf(tab)"
+          :depth="1"
+          :design="design"
+          :layout-chain="chainOf(tab)"
+        />
+        <div v-else-if="tab.layoutId" class="pane-empty">
+          {{ tr('container.layoutRefMissing', { layoutId: tab.layoutId }) }}
+        </div>
+        <LfViewHost v-else :view-ref="toRef(tab)" :design="design" />
       </div>
     </template>
     <div v-else class="pane-empty">
@@ -34,9 +52,12 @@
 import { computed } from 'vue'
 import LfTabbedContainer from '../components/tabs/LfTabbedContainer.vue'
 import LfViewHost from './LfViewHost.vue'
+import LfLayoutNodeRenderer from '../components/layout/LfLayoutNodeRenderer.vue'
+import { useConfigStore } from '../stores/config'
 import { useRuntimeStore } from '../stores/runtime'
 import { viewIcon, viewLabel } from '../config/views'
 import { activateTab, closeActiveTabs, closeTab, closeTabsMode, moveTabFront, toggleTabPin } from '../stores/actions'
+import { useLayoutRefRoot } from '../composables/layout-ref'
 import { tr } from '../deps.js'
 
 const props = defineProps({
@@ -46,9 +67,43 @@ const props = defineProps({
   tabPosition: { type: String, default: 'top' },
   /** 设计态（只读渲染内部 view） */
   design: { type: Boolean, default: false },
+  /** 标签显示模式：both / icon / text（v10） */
+  tabLabelMode: { type: String, default: 'both' },
+  /** 已进入的 layoutId 链（子布局引用防环） */
+  layoutChain: { type: Array, default: () => [] },
 })
 
 const runtime = useRuntimeStore()
+const config = useConfigStore()
+const resolveRoot = useLayoutRefRoot(props.design)
+
+/* ── 子布局页签（layoutId）── */
+function subRootOf(tab) {
+  if (!tab?.layoutId) return null
+  if (props.layoutChain.includes(tab.layoutId)) return null
+  if (props.layoutChain.length >= 32) return null
+  return resolveRoot(tab.layoutId)
+}
+
+function chainOf(tab) {
+  return [...props.layoutChain, tab.layoutId]
+}
+
+/** 页签显示名：优先 tab.label → 视图名（身份）→ 子布局名 */
+function labelOf(tab) {
+  if (tab.label) return tab.label
+  if (tab.viewKey) return viewLabel(tab.viewKey)
+  if (tab.layoutId) {
+    const doc = props.design ? config.draft : config.live
+    return doc.layouts?.[tab.layoutId]?.name || tab.layoutId
+  }
+  return ''
+}
+
+function iconOf(tab) {
+  if (tab.viewKey) return viewIcon(tab.viewKey)
+  return tab.layoutId ? 'layout-template' : ''
+}
 
 const tabs = computed(() => runtime.tabsOf(props.leafId))
 const activeId = computed(
@@ -62,11 +117,13 @@ const emptyText = computed(() =>
 const tabModels = computed(() =>
   tabs.value.map((t) => ({
     key: t.tabId,
-    label: t.label || viewLabel(t.viewKey),
-    icon: viewIcon(t.viewKey),
+    label: labelOf(t),
+    icon: iconOf(t),
     instanceKey: t.instanceKey,
+    viewKey: t.viewKey,
+    layoutId: t.layoutId,
     pinned: t.pinned === true,
-    title: `${t.label || viewLabel(t.viewKey)}${t.instanceKey ? ` · ${t.instanceKey}` : ''}`,
+    title: `${labelOf(t)}${t.instanceKey ? ` · ${t.instanceKey}` : ''}`,
     closable: t.pinned !== true,
   })),
 )

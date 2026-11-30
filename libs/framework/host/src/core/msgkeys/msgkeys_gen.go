@@ -31,6 +31,10 @@ const (
 	TopicGuiProjectAdd                    = "gui.project.add"
 	TopicGuiProjectRemove                 = "gui.project.remove"
 	TopicGuiProjectList                   = "gui.project.list"
+	TopicGuiProjectUpdate                 = "gui.project.update"
+	TopicWorkspaceAction                  = "workspace-action"
+	TopicGuiProjectChanged                = "gui.project.changed"
+	TopicWorkspaceActionFailed            = "workspace-action-failed"
 	TopicGuiScopeSubscribe                = "gui.scope.subscribe"
 	TopicGuiScopeUnsubscribe              = "gui.scope.unsubscribe"
 	TopicGuiRecentList                    = "gui.recent.list"
@@ -113,6 +117,8 @@ const (
 	TopicDataMemoryExtractDelete          = "data-memory-extract-delete"
 	TopicConfigRefresh                    = "config-refresh"
 	TopicDataSessionList                  = "data-session-list"
+	TopicDataSessionMetaSet               = "data-session-meta-set"
+	TopicDataSessionMetaChanged           = "data-session-meta-changed"
 	TopicDataSessionGet                   = "data-session-get"
 	TopicDataSessionHistory               = "data-session-history"
 	TopicDataSessionContent               = "data-session-content"
@@ -194,6 +200,7 @@ const (
 	TopicSessionRetry                     = "session-retry"
 	TopicSessionInterrupted               = "session-interrupted"
 	TopicSessionAsk                       = "session-ask"
+	TopicSessionCost                      = "session-cost"
 	TopicSessionTurnStart                 = "session-turn-start"
 	TopicSessionInboxChanged              = "session-inbox-changed"
 	TopicSessionNew                       = "session-new"
@@ -252,6 +259,14 @@ const (
 	TopicVftsSessionReindex               = "vfts.session.reindex"
 	TopicProjectConfigOpen                = "project-config-open"
 	TopicPreviewTabOpen                   = "preview-tab-open"
+	TopicLayoutTabActivate                = "layout-tab-activate"
+	TopicLayoutTabOpen                    = "layout-tab-open"
+	TopicLayoutTabClose                   = "layout-tab-close"
+	TopicLayoutAreaVisible                = "layout-area-visible"
+	TopicLayoutDrawer                     = "layout-drawer"
+	TopicLayoutMenuOpen                   = "layout-menu-open"
+	TopicLayoutCommand                    = "layout-command"
+	TopicLayoutState                      = "layout-state"
 )
 
 // ── 客户端 topic 常量（schema clientTopic；前端 type ↔ 总线相对主题 的键；JS 侧 = MsgClientTopics）──
@@ -417,6 +432,41 @@ const (
 	GuiProjectListResultOk       = "ok"
 	GuiProjectListResultProjects = "projects"
 
+	// gui.project.update · payload
+	GuiProjectUpdatePayloadLabel        = "label"
+	GuiProjectUpdatePayloadOrder        = "order"
+	GuiProjectUpdatePayloadPinned       = "pinned"
+	GuiProjectUpdatePayloadShowArchived = "show_archived"
+	GuiProjectUpdatePayloadWorkDir      = "work_dir"
+
+	// gui.project.update · result
+	GuiProjectUpdateResultOk = "ok"
+
+	// workspace-action · payload
+	WorkspaceActionPayloadArchived     = "archived"
+	WorkspaceActionPayloadDialogId     = "dialog_id"
+	WorkspaceActionPayloadInstanceId   = "instance_id"
+	WorkspaceActionPayloadKind         = "kind"
+	WorkspaceActionPayloadLabel        = "label"
+	WorkspaceActionPayloadOrder        = "order"
+	WorkspaceActionPayloadPinned       = "pinned"
+	WorkspaceActionPayloadRemove       = "remove"
+	WorkspaceActionPayloadSessionId    = "session_id"
+	WorkspaceActionPayloadShowArchived = "show_archived"
+	WorkspaceActionPayloadWorkDir      = "work_dir"
+
+	// workspace-action · result
+	WorkspaceActionResultOk = "ok"
+
+	// gui.project.changed · event
+	GuiProjectChangedEventOrder    = "order"
+	GuiProjectChangedEventProjects = "projects"
+
+	// workspace-action-failed · event
+	WorkspaceActionFailedEventCode       = "code"
+	WorkspaceActionFailedEventInstanceId = "instance_id"
+	WorkspaceActionFailedEventMessage    = "message"
+
 	// gui.scope.subscribe · payload
 	GuiScopeSubscribePayloadDialogId   = "dialog_id"
 	GuiScopeSubscribePayloadSessionId  = "session_id"
@@ -450,7 +500,8 @@ const (
 	GuiRecentRemoveResultOk = "ok"
 
 	// gui.console.open · payload
-	GuiConsoleOpenPayloadPath = "path"
+	GuiConsoleOpenPayloadPath  = "path"
+	GuiConsoleOpenPayloadShell = "shell"
 
 	// gui.console.open · result
 	GuiConsoleOpenResultOk = "ok"
@@ -470,6 +521,7 @@ const (
 	GuiRevealResultOk = "ok"
 
 	// gui.open-with · payload
+	GuiOpenWithPayloadMode = "mode"
 	GuiOpenWithPayloadPath = "path"
 
 	// gui.open-with · result
@@ -967,10 +1019,26 @@ const (
 	ConfigRefreshEventOp         = "op"
 
 	// data-session-list · payload
-	DataSessionListPayloadFilter = "filter"
+	DataSessionListPayloadFilter          = "filter"
+	DataSessionListPayloadIncludeArchived = "include_archived"
 
 	// data-session-list · result
 	DataSessionListResultList = "list"
+
+	// data-session-meta-set · payload
+	DataSessionMetaSetPayloadArchived  = "archived"
+	DataSessionMetaSetPayloadDialogId  = "dialog_id"
+	DataSessionMetaSetPayloadPinned    = "pinned"
+	DataSessionMetaSetPayloadSessionId = "session_id"
+
+	// data-session-meta-set · result
+	DataSessionMetaSetResultOk = "ok"
+
+	// data-session-meta-changed · event
+	DataSessionMetaChangedEventArchived  = "archived"
+	DataSessionMetaChangedEventDialogId  = "dialog_id"
+	DataSessionMetaChangedEventPinned    = "pinned"
+	DataSessionMetaChangedEventSessionId = "session_id"
 
 	// data-session-get · payload
 	DataSessionGetPayloadDialogId = "dialog_id"
@@ -1705,6 +1773,18 @@ const (
 	SessionAskEventSessionTitle  = "session_title"
 	SessionAskEventTurn          = "turn"
 
+	// session-cost · event
+	SessionCostEventCost       = "cost"
+	SessionCostEventInstanceId = "instance_id"
+	SessionCostEventModel      = "model"
+	SessionCostEventParents    = "parents"
+	SessionCostEventProvider   = "provider"
+	SessionCostEventSession    = "session"
+	SessionCostEventStep       = "step"
+	SessionCostEventTs         = "ts"
+	SessionCostEventTurn       = "turn"
+	SessionCostEventUsage      = "usage"
+
 	// session-turn-start · event
 	SessionTurnStartEventInstanceId = "instance_id"
 	SessionTurnStartEventParents    = "parents"
@@ -2133,10 +2213,90 @@ const (
 	ProjectConfigOpenPayloadTab = "tab"
 
 	// preview-tab-open · payload
-	PreviewTabOpenPayloadKind  = "kind"
-	PreviewTabOpenPayloadLlm   = "llm"
-	PreviewTabOpenPayloadTab   = "tab"
-	PreviewTabOpenPayloadTitle = "title"
+	PreviewTabOpenPayloadDialogId     = "dialog_id"
+	PreviewTabOpenPayloadKind         = "kind"
+	PreviewTabOpenPayloadLlm          = "llm"
+	PreviewTabOpenPayloadSessionId    = "session_id"
+	PreviewTabOpenPayloadTab          = "tab"
+	PreviewTabOpenPayloadTitle        = "title"
+	PreviewTabOpenPayloadTopSessionId = "top_session_id"
+
+	// layout-tab-activate · payload
+	LayoutTabActivatePayloadIndex       = "index"
+	LayoutTabActivatePayloadInstanceKey = "instance_key"
+	LayoutTabActivatePayloadLayoutId    = "layout_id"
+	LayoutTabActivatePayloadLeafId      = "leaf_id"
+	LayoutTabActivatePayloadTabKey      = "tab_key"
+	LayoutTabActivatePayloadViewKey     = "view_key"
+
+	// layout-tab-activate · result
+	LayoutTabActivateResultOk = "ok"
+
+	// layout-tab-open · payload
+	LayoutTabOpenPayloadInstanceKey  = "instance_key"
+	LayoutTabOpenPayloadLabel        = "label"
+	LayoutTabOpenPayloadLayoutId     = "layout_id"
+	LayoutTabOpenPayloadTargetLeafId = "target_leaf_id"
+	LayoutTabOpenPayloadViewKey      = "view_key"
+
+	// layout-tab-open · result
+	LayoutTabOpenResultOk = "ok"
+
+	// layout-tab-close · payload
+	LayoutTabClosePayloadLeafId = "leaf_id"
+	LayoutTabClosePayloadMode   = "mode"
+	LayoutTabClosePayloadTabKey = "tab_key"
+
+	// layout-tab-close · result
+	LayoutTabCloseResultOk = "ok"
+
+	// layout-area-visible · payload
+	LayoutAreaVisiblePayloadNodeId  = "node_id"
+	LayoutAreaVisiblePayloadViewKey = "view_key"
+	LayoutAreaVisiblePayloadVisible = "visible"
+
+	// layout-area-visible · result
+	LayoutAreaVisibleResultOk = "ok"
+
+	// layout-drawer · payload
+	LayoutDrawerPayloadAction   = "action"
+	LayoutDrawerPayloadDrawerId = "drawer_id"
+
+	// layout-drawer · result
+	LayoutDrawerResultOk = "ok"
+
+	// layout-menu-open · payload
+	LayoutMenuOpenPayloadBarKey = "bar_key"
+	LayoutMenuOpenPayloadItemId = "item_id"
+
+	// layout-menu-open · result
+	LayoutMenuOpenResultOk = "ok"
+
+	// layout-command · payload
+	LayoutCommandPayloadDrawerId     = "drawer_id"
+	LayoutCommandPayloadInstanceKey  = "instance_key"
+	LayoutCommandPayloadLayoutId     = "layout_id"
+	LayoutCommandPayloadNodeId       = "node_id"
+	LayoutCommandPayloadPayload      = "payload"
+	LayoutCommandPayloadTargetLeafId = "target_leaf_id"
+	LayoutCommandPayloadTopic        = "topic"
+	LayoutCommandPayloadType         = "type"
+	LayoutCommandPayloadViewKey      = "view_key"
+
+	// layout-command · result
+	LayoutCommandResultOk = "ok"
+
+	// layout-state · payload
+	LayoutStatePayloadDrawerId    = "drawer_id"
+	LayoutStatePayloadInstanceKey = "instance_key"
+	LayoutStatePayloadKind        = "kind"
+	LayoutStatePayloadLayoutId    = "layout_id"
+	LayoutStatePayloadLeafId      = "leaf_id"
+	LayoutStatePayloadNodeId      = "node_id"
+	LayoutStatePayloadOpen        = "open"
+	LayoutStatePayloadTabKey      = "tab_key"
+	LayoutStatePayloadViewKey     = "view_key"
+	LayoutStatePayloadVisible     = "visible"
 )
 
 // ── 通用字段常量（全部字段名并集，跨主题共用；镜像 JS FieldKeys）──
@@ -2149,6 +2309,7 @@ const (
 	FieldAnswer              = "answer"
 	FieldAnswered            = "answered"
 	FieldApiKey              = "apiKey"
+	FieldArchived            = "archived"
 	FieldArgs                = "args"
 	FieldArgsDigest          = "args_digest"
 	FieldArguments           = "arguments"
@@ -2162,6 +2323,7 @@ const (
 	FieldAt                  = "at"
 	FieldAutoContinueDelayMs = "auto_continue_delay_ms"
 	FieldB64                 = "b64"
+	FieldBarKey              = "bar_key"
 	FieldBaseDicts           = "base_dicts"
 	FieldBaseUrl             = "baseUrl"
 	FieldBeforeTurnId        = "before_turn_id"
@@ -2188,6 +2350,7 @@ const (
 	FieldContext             = "context"
 	FieldContinue            = "continue"
 	FieldConvergence         = "convergence"
+	FieldCost                = "cost"
 	FieldCount               = "count"
 	FieldCreatedAt           = "created_at"
 	FieldCurrent             = "current"
@@ -2208,6 +2371,7 @@ const (
 	FieldDirs                = "dirs"
 	FieldDoc                 = "doc"
 	FieldDoneAt              = "done_at"
+	FieldDrawerId            = "drawer_id"
 	FieldEffort              = "effort"
 	FieldEnabled             = "enabled"
 	FieldError               = "error"
@@ -2239,19 +2403,26 @@ const (
 	FieldIdempotencyKey      = "idempotency_key"
 	FieldIds                 = "ids"
 	FieldInboxId             = "inbox_id"
+	FieldIncludeArchived     = "include_archived"
 	FieldIncludeClosed       = "include_closed"
 	FieldIncludeSnapshot     = "include_snapshot"
+	FieldIndex               = "index"
 	FieldInitGit             = "init_git"
 	FieldInsert              = "insert"
 	FieldInstanceId          = "instance_id"
+	FieldInstanceKey         = "instance_key"
 	FieldIsDir               = "is_dir"
 	FieldIsError             = "isError"
+	FieldItemId              = "item_id"
 	FieldItems               = "items"
 	FieldKey                 = "key"
 	FieldKeys                = "keys"
 	FieldKind                = "kind"
+	FieldLabel               = "label"
 	FieldLatencyMs           = "latency_ms"
 	FieldLayout              = "layout"
+	FieldLayoutId            = "layout_id"
+	FieldLeafId              = "leaf_id"
 	FieldLevel               = "level"
 	FieldLifecycle           = "lifecycle"
 	FieldLimit               = "limit"
@@ -2293,10 +2464,12 @@ const (
 	FieldOnlyInAuthoritative = "only_in_authoritative"
 	FieldOnlyInLayer         = "only_in_layer"
 	FieldOp                  = "op"
+	FieldOpen                = "open"
 	FieldOpenedFile          = "openedFile"
 	FieldOpenedFiles         = "opened_files"
 	FieldOperation           = "operation"
 	FieldOptions             = "options"
+	FieldOrder               = "order"
 	FieldOrigin              = "origin"
 	FieldOverwrite           = "overwrite"
 	FieldOwner               = "owner"
@@ -2314,6 +2487,7 @@ const (
 	FieldPayload             = "payload"
 	FieldPendingOnly         = "pending_only"
 	FieldPhase               = "phase"
+	FieldPinned              = "pinned"
 	FieldPlaybook            = "playbook"
 	FieldPlugin              = "plugin"
 	FieldPlugins             = "plugins"
@@ -2327,6 +2501,7 @@ const (
 	FieldPromptTokens        = "prompt_tokens"
 	FieldPrompts             = "prompts"
 	FieldProtocol            = "protocol"
+	FieldProvider            = "provider"
 	FieldPurpose             = "purpose"
 	FieldQuery               = "query"
 	FieldQuestion            = "question"
@@ -2339,6 +2514,7 @@ const (
 	FieldRefreshed           = "refreshed"
 	FieldRegistered          = "registered"
 	FieldReloaded            = "reloaded"
+	FieldRemove              = "remove"
 	FieldRemoved             = "removed"
 	FieldRemovedTools        = "removed_tools"
 	FieldResource            = "resource"
@@ -2369,6 +2545,8 @@ const (
 	FieldSessionId           = "session_id"
 	FieldSessionTitle        = "session_title"
 	FieldShadow              = "shadow"
+	FieldShell               = "shell"
+	FieldShowArchived        = "show_archived"
 	FieldSnapshot            = "snapshot"
 	FieldSource              = "source"
 	FieldSpecPath            = "spec_path"
@@ -2383,7 +2561,9 @@ const (
 	FieldSvn                 = "svn"
 	FieldSystem              = "system"
 	FieldTab                 = "tab"
+	FieldTabKey              = "tab_key"
 	FieldTargetBytes         = "target_bytes"
+	FieldTargetLeafId        = "target_leaf_id"
 	FieldTargetMessages      = "target_messages"
 	FieldTaskId              = "task_id"
 	FieldTeam                = "team"
@@ -2397,6 +2577,7 @@ const (
 	FieldToolCallStatus      = "tool_call_status"
 	FieldTools               = "tools"
 	FieldTopSession          = "top_session"
+	FieldTopSessionId        = "top_session_id"
 	FieldTopic               = "topic"
 	FieldTotal               = "total"
 	FieldTotalTokens         = "total_tokens"
@@ -2414,11 +2595,14 @@ const (
 	FieldUnregistered        = "unregistered"
 	FieldUri                 = "uri"
 	FieldUrl                 = "url"
+	FieldUsage               = "usage"
 	FieldUseCase             = "useCase"
 	FieldUser                = "user"
 	FieldUserDict            = "user_dict"
 	FieldUserDictPath        = "user_dict_path"
 	FieldValues              = "values"
+	FieldViewKey             = "view_key"
+	FieldVisible             = "visible"
 	FieldWidgetId            = "widget_id"
 	FieldWindow              = "window"
 	FieldWindowId            = "window_id"

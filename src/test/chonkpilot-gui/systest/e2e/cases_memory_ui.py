@@ -31,17 +31,27 @@ def _prj_delete(env, k):
         pass
 
 
-def _segs(env):
-    return env.jsj("JSON.stringify([...document.querySelectorAll('.explorer-seg-btn')]"
-                   ".map(n=>({t:n.textContent.trim(),a:n.classList.contains('active')})))") or []
+def _tabs(env):
+    return env.jsj(
+        "JSON.stringify([...document.querySelectorAll("
+        "'.layout-leaf[data-leaf-id=\"leaf_file\"] > .leaf-main > .leaf-content > .tabbed > .tabbar .tab[data-tab-key]')]"
+        ".map(n=>({k:n.dataset.tabKey||'',t:(n.querySelector('.tab-txt')?.textContent||'').trim()"
+        "||n.title||'',a:n.classList.contains('active')})))"
+    ) or []
+
+
+def _active_view(env):
+    for t in _tabs(env):
+        if t.get("a"):
+            return str(t.get("k") or "").split("|")[0]
+    return ""
 
 
 def _switch(env, mode):
+    view = {"memory": "memory", "project": "filetree", "workspaces": "workspace"}.get(mode, mode)
     env.js("window.mq.emit('filetree-mode-select', %s); 'ok'" % json.dumps({"mode": mode}))
-    want = {"memory": ("记忆", "Memory"), "project": ("项目", "Project")}[mode]
-    return env.wait(lambda: True if any(
-        s.get("a") and any(x in (s.get("t") or "") for x in want) for s in _segs(env))
-        else None, "切到 %s 模式" % mode, timeout=15)
+    return env.wait(lambda: True if _active_view(env) == view else None,
+                    "切到 %s 模式" % mode, timeout=15)
 
 
 def _rows(env):
@@ -82,15 +92,10 @@ def s_mem_tree_01(env):
         _prj_save(env, "memory.category." + GATED, "true")
         time.sleep(0.8)
 
-        # 确保资源面板与记忆模式
-        if int(env.js("document.querySelectorAll('.explorer-seg-btn').length") or 0) == 0:
-            env.js("""(()=>{const b=[...document.querySelectorAll('button.b-btn')]
-              .find(n=>/文件树|File Tree/.test((n.getAttribute('title')||'')
-                +(n.textContent||'')));if(b)b.click();return 'ok';})()""")
-            time.sleep(0.8)
-        env.check("资源面板分段按钮存在",
-                  int(env.js("document.querySelectorAll('.explorer-seg-btn').length") or 0) >= 3)
-        env.check("切「记忆」模式", _switch(env, "memory") is True)
+        # 确保左侧固定页签存在
+        env.wait(lambda: _tabs(env) if len(_tabs(env)) >= 5 else None, "左侧固定页签", timeout=20)
+        env.check("左侧 5 个固定页签存在", len(_tabs(env)) == 5)
+        env.check("切「记忆」页签", _switch(env, "memory") is True)
 
         rows = env.wait(lambda: _rows(env) if len(_rows(env)) >= 9 else None,
                         "记忆类别清单（≥9）", timeout=20)

@@ -66,6 +66,20 @@ func TestFrontMethodSubchatWiring(t *testing.T) {
 	}
 }
 
+// TestFrontMethodWorkspaceActionWiring 上行工作区动作白名单（2026-11-29 回归修复）：
+// `workspace-action` 是无点分单段主题（会话置顶/归档、项目置顶/排序），必须同名映射到
+// `frontMethodSubjects`；漏登记时桥按「未知名」静默丢弃 → 右键菜单/拖拽点了没反应，
+// 且无任何错误事件（本次全量 e2e 的 S-WS-MENU-01 / S-WS-DRAG-01 即此症状）。
+func TestFrontMethodWorkspaceActionWiring(t *testing.T) {
+	subj, ok := frontMethodSubjects[msgkeys.TopicWorkspaceAction]
+	if !ok {
+		t.Fatalf("frontMethodSubjects 缺少 %s：工作区菜单/拖拽将被静默丢弃", msgkeys.TopicWorkspaceAction)
+	}
+	if subj != msgkeys.TopicWorkspaceAction {
+		t.Fatalf("%s 应同名映射，实际 %q", msgkeys.TopicWorkspaceAction, subj)
+	}
+}
+
 // TestRegisterCarriesParentInstance 写侧父子链（61 §4.1 ④ · 单聊 §12.4 B4）：
 // SetParentInstance 后 Start 上报的 instance-register 带直接父实例；顶层实例**不带该键**。
 func TestRegisterCarriesParentInstance(t *testing.T) {

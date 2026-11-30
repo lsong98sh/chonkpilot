@@ -239,7 +239,7 @@ def s_docs_01(env):
         h = _h.start_gui(port=_h.free_port(), work_dir=ws, home=_h.tmp_home(),
                          ensure_spec=True,
                          extra_args=("-llm-base=http://127.0.0.1:%d/v1" % env.mock_port,
-                                     "-llm-model=mock-model"))
+                                     "-llm-model=mock-model"), isolated_instance=True)
         c = h.client
         c.wait_ready(120)
         d = _Docs(c, ws)

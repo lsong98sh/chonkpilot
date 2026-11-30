@@ -25,6 +25,15 @@ type BuildOptions struct {
 	GatewayServers []mcpgateway.ServerEntry
 	// LogWriter 额外日志 sink（nil = 仅 stdout）。
 	LogWriter io.Writer
+	// ProjectStore 工作区项目清单持久化端口（usr 库 projects 表）；nil = 不持久化
+	// （appwire 单测 / 无 usr 库形态）。生产由 gui 宿主注入。
+	ProjectStore workspace.ProjectStore
+	// ApprovalStore 审批缓存持久后端（可选；nil = server 进程内 map）。生产由宿主注入
+	// `data/runtimecache.ApprovalCache`（usr 库；重启/跨进程复用）。
+	ApprovalStore server.ApprovalStore
+	// CostStore 计费明细持久后端（可选；nil = server 进程内环形缓存）。生产由宿主注入
+	// `data/runtimecache.CostStore`（批量落库 + 有界保留；Stop 前 flush）。
+	CostStore server.CostStore
 }
 
 // App 是共用脊柱的装配产物（构造完成、**尚未启动**任何资源）。
@@ -43,6 +52,27 @@ type App struct {
 	Kernel *lifecycle.Kernel
 	// Scope 保留 = Kernel 根 Scope（宿主可继续登记进程级 goroutine / disposer）。
 	Scope *lifecycle.Scope
+}
+
+// sessionMetaAdapter 把 workspace.SessionMetaOps 接到 persist 数据面。
+//
+// 晚绑定：PM 必须先于 persist 构造（workspace → persist 拓扑），而 workspace-action
+// 的 session 分支要到 Start 之后才会被调用 → Build 末尾回填 svc 即可。
+type sessionMetaAdapter struct{ svc *persist.Service }
+
+func (a *sessionMetaAdapter) SetSessionMeta(instanceID, workDir, dataDir, sessionID, dialogID string, archived, pinned *bool) error {
+	if a == nil || a.svc == nil {
+		return fmt.Errorf("persist 尚未就绪")
+	}
+	_, err := a.svc.SessionMetaSet(facade.SessionMetaSetRequest{
+		InstanceID: instanceID,
+		Scope:      facade.Scope{WorkDir: workDir, DataDir: dataDir},
+		SessionID:  sessionID,
+		DialogID:   dialogID,
+		Archived:   archived,
+		Pinned:     pinned,
+	})
+	return err
 }
 
 // Build 装配共用脊柱（**只构造，不启动**）。失败时经 Kernel.Stop 逆序清理已构造资源
@@ -69,7 +99,12 @@ func Build(cfg BootConfig, opts BuildOptions) (*App, error) {
 	// 翻译为 workdir-opened/closed（61 §2.5），filesys 的监听范围由它驱动。
 	// P5 步骤 1（C15）：实例视图**单源** —— 先建，再同时注入 workspace 与 server，二者只读同一份。
 	im := instance.New(bus)
-	ws := workspace.New(bus, workspace.Options{Instances: im})
+	metaOps := &sessionMetaAdapter{}
+	ws := workspace.New(bus, workspace.Options{
+		Instances:   im,
+		Projects:    opts.ProjectStore,
+		SessionMeta: metaOps,
+	})
 	app.Workspace = ws
 
 	// persist 数据服务（真节点）：由 Kernel persist 插件编排 Start/Stop；同一份实例同时作为
@@ -79,6 +114,7 @@ func Build(cfg BootConfig, opts BuildOptions) (*App, error) {
 			fmt.Fprintf(opts.LogWriter, "[persist] "+format+"\n", args...)
 		}
 	}})
+	metaOps.svc = persistSvc
 
 	var fsys *filesys.Filesys
 	if cfg.Filesys {
@@ -95,6 +131,8 @@ func Build(cfg BootConfig, opts BuildOptions) (*App, error) {
 			Form:            cfg.Form,
 			Plugins:         DefaultPlugins(),
 			InstanceManager: im,
+			ApprovalStore:   opts.ApprovalStore,
+			CostStore:       opts.CostStore,
 			// persist 归 Kernel persist 节点所有（agent 借用不持有）：
 			// Start/Stop 由 Kernel 编排（拓扑序 persist 早于 agent、晚于 workspace）。
 			Data: persistSvc,

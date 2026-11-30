@@ -221,7 +221,7 @@ def s_hist_01(env):
     try:
         h = _h.start_gui(port=_h.free_port(), work_dir=ws, home=home, ensure_spec=True,
                          extra_args=("-llm-base=http://127.0.0.1:%d/v1" % env.mock_port,
-                                     "-llm-model=mock-model"))
+                                     "-llm-model=mock-model"), isolated_instance=True)
         c = h.client
         c.wait_ready(120)
         c.req("data-user-config-save", {"data": {
@@ -373,7 +373,7 @@ def s_hist_01(env):
         h2 = _h.start_gui(port=_h.free_port(), work_dir=ws2, home=_h.tmp_home(),
                           ensure_spec=True,
                           extra_args=("-llm-base=http://127.0.0.1:%d/v1" % env.mock_port,
-                                      "-llm-model=mock-model"))
+                                      "-llm-model=mock-model"), isolated_instance=True)
         c2 = h2.client
         c2.wait_ready(120)
         _wait_plugins(c2, ("history", "file", "task"))

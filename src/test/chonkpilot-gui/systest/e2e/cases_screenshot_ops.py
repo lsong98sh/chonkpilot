@@ -13,8 +13,8 @@ import time
 
 from .framework import case
 
-LLM_TAG_JS = "document.querySelector('.input-actions-left .b-tag')?.textContent?.trim() || ''"
-SHOT_BTN_JS = """(()=>{const bs=Array.from(document.querySelectorAll('.input-actions-left .icon-btn'));
+LLM_TAG_JS = "document.querySelector('.ws-pane[data-active=true] .input-actions-left .b-tag, .ws-body > .panel-inner .input-actions-left .b-tag')?.textContent?.trim() || ''"
+SHOT_BTN_JS = """(()=>{const bs=Array.from(document.querySelectorAll('.ws-pane[data-active=true] .input-actions-left .icon-btn, .ws-body > .panel-inner .input-actions-left .icon-btn'));
   const b=bs.find(x=>{
     const t=(x.getAttribute('title')||'').toLowerCase();
     return t.indexOf('screenshot')>=0||t.indexOf('截图')>=0;});
@@ -27,7 +27,7 @@ def _shot_btn(env):
 
 
 def _click_shot(env):
-    return env.js("""(()=>{const bs=Array.from(document.querySelectorAll('.input-actions-left .icon-btn'));
+    return env.js("""(()=>{const bs=Array.from(document.querySelectorAll('.ws-pane[data-active=true] .input-actions-left .icon-btn, .ws-body > .panel-inner .input-actions-left .icon-btn'));
       const b=bs.find(x=>{const t=(x.getAttribute('title')||'').toLowerCase();
         return t.indexOf('screenshot')>=0||t.indexOf('截图')>=0;});
       if(!b)return 'no-btn';b.click();return 'ok';})()""")
@@ -66,7 +66,7 @@ def s_shot_01(env):
         time.sleep(1.2)
         env.check("未声明 vision → 按钮禁用 + 点击无 overlay",
                   bool(b0.get("disabled")) is True
-                  and env.js("!!document.querySelector('.screenshot-overlay')") is not True,
+                  and env.js("!!document.querySelector('.ws-pane[data-active=true] .screenshot-overlay, .ws-body > .panel-inner .screenshot-overlay')") is not True,
                   b0)
 
         _seed_llm(env, "shot-vision", ["vision"])
@@ -77,16 +77,16 @@ def s_shot_01(env):
         before = _uploads(env, "screenshot")
         env.check("点击截图", _click_shot(env) == "ok")
         ov = env.wait(lambda: True if env.js(
-            "!!document.querySelector('.screenshot-overlay')") is True else None,
+            "!!document.querySelector('.ws-pane[data-active=true] .screenshot-overlay, .ws-body > .panel-inner .screenshot-overlay')") is True else None,
             "截图预览 overlay", timeout=25)
         env.check("截图预览 overlay 出现", ov is True)
 
         env.wait(lambda: True if env.js(
-            "(()=>{const i=document.querySelector('.screenshot-img');"
+            "(()=>{const i=document.querySelector('.ws-pane[data-active=true] .screenshot-img, .ws-body > .panel-inner .screenshot-img');"
             "return !!i&&i.complete&&i.naturalWidth>0&&i.getBoundingClientRect().width>0})()")
             is True else None, "截图 img 解码完成", timeout=20)
-        env.js("""(()=>{const ov=document.querySelector('.screenshot-overlay');
-          const img=document.querySelector('.screenshot-img');
+        env.js("""(()=>{const ov=document.querySelector('.ws-pane[data-active=true] .screenshot-overlay, .ws-body > .panel-inner .screenshot-overlay');
+          const img=document.querySelector('.ws-pane[data-active=true] .screenshot-img, .ws-body > .panel-inner .screenshot-img');
           if(!ov||!img)return 'no-overlay';
           const r=img.getBoundingClientRect();
           const mk=(t,x,y)=>new MouseEvent(t,{clientX:x,clientY:y,button:0,
@@ -96,39 +96,39 @@ def s_shot_01(env):
           ov.dispatchEvent(mk('mouseup',r.left+260,r.top+180));
           return 'ok';})()""")
         chip = env.wait(lambda: True if int(env.js(
-            "document.querySelectorAll('.attach-chip.attach-image:not(.pending)').length")
+            "document.querySelectorAll('.ws-pane[data-active=true] .attach-chip.attach-image:not(.pending), .ws-body > .panel-inner .attach-chip.attach-image:not(.pending)').length")
             or 0) >= 1 else None, "截图附件 chip（回执已到）", timeout=25)
         env.check("拖选裁剪 → 图片附件", chip is True)
-        name = str(env.js("document.querySelector('.attach-chip.attach-image .attach-name')"
+        name = str(env.js("document.querySelector('.ws-pane[data-active=true] .attach-chip.attach-image .attach-name, .ws-body > .panel-inner .attach-chip.attach-image .attach-name')"
                           "?.textContent?.trim() || ''") or "")
         title = str(_shot_btn(env).get("title") or "")
         env.check("附件展示名 = 截图按钮文案", bool(name) and name == title, {"name": name, "btn": title})
-        env.check("overlay 关闭", env.js("!document.querySelector('.screenshot-overlay')") is True)
+        env.check("overlay 关闭", env.js("!document.querySelector('.ws-pane[data-active=true] .screenshot-overlay, .ws-body > .panel-inner .screenshot-overlay')") is True)
         new_png = [f for f in (_uploads(env, "screenshot") - before) if f.endswith(".png")]
         env.check("截图落盘 <data_root>/screenshot 新增 png", bool(new_png), new_png[:3])
 
         env.wait(lambda: True if int(env.js(
-            "document.querySelectorAll('.attach-chip.attach-image .attach-remove').length")
+            "document.querySelectorAll('.ws-pane[data-active=true] .attach-chip.attach-image .attach-remove, .ws-body > .panel-inner .attach-chip.attach-image .attach-remove').length")
             or 0) >= 1 else None, "附件删除入口", timeout=15)
-        env.js("document.querySelector('.attach-chip.attach-image .attach-remove')?.click(); 'ok'")
+        env.js("document.querySelector('.ws-pane[data-active=true] .attach-chip.attach-image .attach-remove, .ws-body > .panel-inner .attach-chip.attach-image .attach-remove')?.click(); 'ok'")
         env.wait(lambda: True if int(env.js(
-            "document.querySelectorAll('.attach-chip').length") or 0) == 0 else None,
+            "document.querySelectorAll('.ws-pane[data-active=true] .attach-chip, .ws-body > .panel-inner .attach-chip').length") or 0) == 0 else None,
             "附件已删除", timeout=15)
         env.check("截图附件可删除", int(env.js(
-            "document.querySelectorAll('.attach-chip').length") or 0) == 0)
+            "document.querySelectorAll('.ws-pane[data-active=true] .attach-chip, .ws-body > .panel-inner .attach-chip').length") or 0) == 0)
 
         env.check("再次点击截图", _click_shot(env) == "ok")
         env.wait(lambda: True if env.js(
-            "!!document.querySelector('.screenshot-overlay')") is True else None,
+            "!!document.querySelector('.ws-pane[data-active=true] .screenshot-overlay, .ws-body > .panel-inner .screenshot-overlay')") is True else None,
             "再次出现 overlay", timeout=25)
-        env.js("document.querySelector('.screenshot-overlay')"
+        env.js("document.querySelector('.ws-pane[data-active=true] .screenshot-overlay, .ws-body > .panel-inner .screenshot-overlay')"
                "?.dispatchEvent(new MouseEvent('dblclick',{bubbles:true})); 'ok'")
         gone = env.wait(lambda: True if env.js(
-            "!document.querySelector('.screenshot-overlay')") is True else None,
+            "!document.querySelector('.ws-pane[data-active=true] .screenshot-overlay, .ws-body > .panel-inner .screenshot-overlay')") is True else None,
             "双击取消 overlay", timeout=15)
         env.check("双击取消 → overlay 关闭且无附件",
                   gone is True and int(env.js(
-                      "document.querySelectorAll('.attach-chip').length") or 0) == 0)
+                      "document.querySelectorAll('.ws-pane[data-active=true] .attach-chip, .ws-body > .panel-inner .attach-chip').length") or 0) == 0)
     finally:
         if orig_llms is not None:
             restore = {"llms": orig_llms}

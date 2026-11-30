@@ -28,6 +28,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -48,6 +49,10 @@ func main() {
 		Timeout:  120 * time.Second,
 		Manifest: embeddedManifest,
 		Features: map[string]any{"mq": true, "mcp": "http"},
+		// 工具面动态暴露（2026-11-29）：history_* 默认**不登记**；仅当有实例
+		// `history.enabled=true` 且其 workdir 是 git 仓库时才登记 MCP（4 工具热注册），
+		// 条件不再满足即注销 → 工具从工具面消失（契约「默认关闭/开启后热注册/非 git 摘除」）。
+		MCPDeferred: true,
 	})
 	if err != nil {
 		slog.Error("history: 连接插件桥失败", "err", err)
@@ -76,7 +81,59 @@ func main() {
 	logf := func(format string, args ...any) { p.Logger().Info(fmt.Sprintf(format, args...)) }
 
 	plug := history.New()
-	// git 不存在 → Start 返回 nil（功能禁用；工具仍注册，调用时返回明确错误），与改造前一致。
+	// 工具面可见性 → MCP 登记/注销：插件在实例/门控变化时回调（值变化才触发），
+	// 工具面可见性 → MCP 登记/注销：回调只**记录期望值**（不阻塞总线分发），
+	// 单一 worker 串行收敛到最新值（避免多次快速切换时 Start/Stop 乱序：独立 goroutine 无法保证
+	// 到达顺序，false 的 Stop 可能先于 true 的 Start 执行 → 最终错误地暴露工具面）。
+	var (
+		visMu             sync.Mutex
+		visWanted         bool
+		visWake           = make(chan struct{}, 1)
+		visCtx, visCancel = context.WithCancel(context.Background())
+	)
+	defer visCancel()
+	wake := func() {
+		select {
+		case visWake <- struct{}{}:
+		default: // 已有待处理唤醒（worker 会重读最新期望值）
+		}
+	}
+	plug.SetToolsVisibilityHook(func(visible bool) {
+		visMu.Lock()
+		visWanted = visible
+		visMu.Unlock()
+		wake()
+	})
+	go func() {
+		for {
+			select {
+			case <-visCtx.Done():
+				return
+			case <-visWake:
+			}
+			for {
+				visMu.Lock()
+				want := visWanted
+				visMu.Unlock()
+				ctx, cancel := context.WithTimeout(visCtx, 30*time.Second)
+				if want {
+					if err := p.StartMCP(ctx); err != nil {
+						logf("history: 工具面开启失败（mcp.register）：%v", err)
+					}
+				} else {
+					p.StopMCP(ctx)
+				}
+				cancel()
+				visMu.Lock()
+				changed := visWanted != want
+				visMu.Unlock()
+				if !changed {
+					break
+				}
+			}
+		}
+	}()
+	// git 不存在 → Start 返回 nil（功能禁用；工具面按可见性不登记）。
 	if err := plug.Start(plugin.Deps{Bus: bus, Logf: logf, LogfWD: p.Logf}); err != nil {
 		slog.Error("history: 启动失败", "err", err)
 		os.Exit(1)

@@ -48,10 +48,28 @@
       </div>
 
       <div class="ed-body">
-        <LfLayoutEditor v-if="edit.tab === 'layout'" />
-        <LfBarEditor v-else-if="edit.tab === 'topToolbar' || edit.tab === 'toolbar'" bar-key="topToolbar" />
-        <LfBarEditor v-else-if="edit.tab === 'statusbar'" bar-key="statusbar" />
-        <LfToolbarEditor v-else-if="edit.tab === 'toolbars'" />
+        <!-- 三区：布局（主/子）· 工具栏 · 抽屉；每个区内部再细分 -->
+        <LfLayoutEditor v-if="section === 'layout'" />
+
+        <div v-else-if="section === 'bars'" class="ed-bars">
+          <div class="ed-subtabs">
+            <button
+              v-for="b in barPanes"
+              :key="b.key"
+              class="ed-subtab"
+              :class="{ active: barPane === b.key }"
+              @click="barPane = b.key"
+            >
+              <LfIcon :name="b.icon" :size="13" />{{ b.label }}
+            </button>
+          </div>
+          <div class="ed-bars-body">
+            <LfBarEditor v-if="barPane === 'topToolbar'" bar-key="topToolbar" />
+            <LfBarEditor v-else-if="barPane === 'statusbar'" bar-key="statusbar" />
+            <LfToolbarEditor v-else />
+          </div>
+        </div>
+
         <LfDrawerEditor v-else />
       </div>
 
@@ -99,11 +117,26 @@ const config = useConfigStore()
 /** 页签标题走 i18n（语言切换即时跟随；`tabs` 为模块级常量 → 改 computed，§3.12） */
 const tabs = computed(() => [
   { key: 'layout', label: tr('editor.tabLayout'), icon: 'layout-dashboard' },
+  { key: 'bars', label: tr('editor.tabBars'), icon: 'wrench' },
+  { key: 'drawers', label: tr('editor.tabDrawers'), icon: 'panel-right' },
+])
+
+/** 旧值（topToolbar / statusbar / toolbars / drawer）→ 新三区；打开旧入口不丢上下文 */
+const section = computed(() => {
+  const t = edit.tab
+  if (t === 'topToolbar' || t === 'toolbar' || t === 'statusbar' || t === 'toolbars') return 'bars'
+  if (t === 'drawer') return 'drawers'
+  return t
+})
+
+/** 工具栏区内部页签（首次打开沿用旧 tab；之后由用户点选） */
+const barPanes = computed(() => [
   { key: 'topToolbar', label: tr('editor.tabTopToolbar'), icon: 'wrench' },
   { key: 'statusbar', label: tr('editor.tabStatusbar'), icon: 'activity' },
   { key: 'toolbars', label: tr('editor.tabToolbars'), icon: 'sliders-horizontal' },
-  { key: 'drawer', label: tr('editor.tabDrawer'), icon: 'panel-right' },
 ])
+const initialBarPane = edit.tab === 'statusbar' || edit.tab === 'toolbars' ? edit.tab : 'topToolbar'
+const barPane = ref(initialBarPane)
 
 const jsonText = ref(config.savedJson)
 const importError = ref('')
@@ -151,6 +184,48 @@ function clearMessages() {
 </script>
 
 <style scoped>
+/* 工具栏区：内部三段（顶部工具栏 / 状态栏 / 自定义工具栏） */
+.ed-bars {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ed-subtabs {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  padding: 6px;
+  border-bottom: 1px solid var(--lf-border);
+  background: var(--lf-bar);
+}
+
+.ed-subtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lf-text-weak);
+  font-size: 12px;
+}
+
+.ed-subtab.active {
+  background: var(--lf-panel);
+  border-color: var(--lf-border);
+  color: var(--lf-text);
+  font-weight: 600;
+}
+
+.ed-bars-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
 .editor-mask {
   position: fixed;
   inset: 0;

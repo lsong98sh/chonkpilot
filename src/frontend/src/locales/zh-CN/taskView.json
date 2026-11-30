@@ -51,5 +51,18 @@
   "dsl_preview_empty": "选择一行查看该轮对话",
   "dsl_no_session": "该步骤无关联会话",
   "dsl_return_label": "$RETURN 结果",
-  "dsl_return_file": "文件：{name}（{size}）"
+  "dsl_return_file": "文件：{name}（{size}）",
+  "session_info_title": "标题",
+  "session_info_id": "会话 ID",
+  "session_info_kind": "类型",
+  "session_info_status": "状态",
+  "session_info_parent": "父会话",
+  "session_info_top": "主会话",
+  "session_info_agent": "智能体",
+  "session_info_hint": "该会话是任务树里的工具会话。聊天记录只读打开在预览区；也可在新窗口查看（可继续对话）。",
+  "session_view_transcript": "查看聊天记录",
+  "session_open_window": "在新窗口查看",
+  "session_open_window_failed": "打开对话窗口失败",
+  "transcript_title": "聊天记录",
+  "transcript_no_session": "未指定会话"
 }

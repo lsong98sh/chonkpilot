@@ -344,7 +344,7 @@ func autoVisionCandidates(cfg map[string]any, base string) []string {
 func (s *Server) autoImageFallbacks(cfg map[string]any, base string, req StartReq) (fallbacks []ImageFallback, needsVision bool) {
 	baseDims, baseDeclared := capabilityDimsOfLLM(cfg, base)
 	needsVision = !baseDeclared || baseDims.Vision <= 0
-	names := autoVisionCandidates(cfg, base)
+	names := s.routingPolicy().VisionCandidates(cfg, base)
 	if len(names) == 0 {
 		return nil, needsVision
 	}

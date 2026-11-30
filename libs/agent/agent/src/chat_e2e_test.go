@@ -835,7 +835,7 @@ func TestLateTurnEventsAfterCompletionIgnored(t *testing.T) {
 	}
 }
 
-func TestGroupRoundRobinSelectsNextSpeaker(t *testing.T) {
+func TestGroupFirstTargetSelectsSpeaker(t *testing.T) {
 	runner := &gateOnceRunner{started: make(chan struct{}), release: make(chan struct{})}
 	a, err := Init(Config{Runner: runner}, nil)
 	if err != nil {
@@ -865,8 +865,9 @@ func TestGroupRoundRobinSelectsNextSpeaker(t *testing.T) {
 	close(runner.release)
 	waitFor(t, 2*time.Second, func() bool { return c.State().Turns == 2 && c.State().Idle })
 
+	// 内核不再做轮转：无 mention 时恒取首目标（p1）；发言顺序由宿主 groupdecide 决定。
 	turns := c.Snapshot().Turns
-	if turns[0].Participant != "p1" || turns[1].Participant != "p2" {
+	if turns[0].Participant != "p1" || turns[1].Participant != "p1" {
 		t.Fatalf("participants = %q, %q", turns[0].Participant, turns[1].Participant)
 	}
 	calls := runner.calls()

@@ -14,7 +14,7 @@ import time
 from .framework import case
 from .cases_chat_ops import _open_session, _select, _send
 
-PAIRS_JS = """JSON.stringify((()=>{const root=document.querySelector('.chat-panel .message-list');
+PAIRS_JS = """JSON.stringify((()=>{const root=document.querySelector('.ws-pane[data-active=true] .chat-panel .message-list, .ws-body > .panel-inner .chat-panel .message-list');
   if(!root)return [];
   return [...root.querySelectorAll('.message-item.tool_pair .toolpair-section')].map(el=>{
     const item=el.closest('.message-item');

@@ -58,6 +58,13 @@ type Options struct {
 	Timeout time.Duration
 	// Logger 缺省 stderr 文本日志。
 	Logger *slog.Logger
+	// MCPDeferred 为 true 时 `Run` **不**自动启动/登记 MCP server（Tool/OnMCPServer 声明的
+	// 工具仍保留），由插件在自身业务条件满足时调用 `StartMCP` / `StopMCP` 动态暴露。
+	//
+	// 适用形态（history，2026-11-29）：工具面必须随「项目启用开关 + git 仓库」动态出现
+	// （默认关闭时工具面不得出现 history_*，开启后热注册 4 个工具，且同一插件进程可能服务
+	// 多个 workdir）。缺省 false = 现有插件零行为变化。
+	MCPDeferred bool
 }
 
 // CallContext 是一次工具调用的上下文（来自 gateway 注入的 _meta.chonkpilot）。
@@ -136,6 +143,15 @@ type Plugin struct {
 	httpSrv  *http.Server
 	mcpURL   string
 	mcpToken string
+
+	// mcpMu 串行化 MCP 起停（MCPDeferred 形态下插件会在运行期反复调用 StartMCP/StopMCP；
+	// 与 `Run` 退出路径的 stopMCP 共用同一把锁，避免并发登记/注销竞争）。
+	mcpMu      sync.Mutex
+	mcpRunning bool
+	// ready 在 `Run` 完成 `plugin.register`（宿主回执）后关闭：动态 MCP 登记必须晚于此
+	// （宿主在 register 后才补发活动实例，登记时序与之对齐；提前登记会早于插件就绪）。
+	ready     chan struct{}
+	readyOnce sync.Once
 }
 
 type eventSub struct {
@@ -200,6 +216,7 @@ func New(opts Options) (*Plugin, error) {
 		requests:    map[string]RequestFunc{},
 		subjects:    map[string]SubjectHandler{},
 		ui:          map[string]any{},
+		ready:       make(chan struct{}),
 	}
 	if err := p.hello(dialCtx); err != nil {
 		_ = conn.Close()
@@ -477,8 +494,14 @@ func (p *Plugin) Run(ctx context.Context) error {
 	p.mu.Lock()
 	hasMCP := len(p.tools) > 0 || len(p.mcpCustom) > 0
 	p.mu.Unlock()
-	if hasMCP {
-		if err := p.startMCP(); err != nil {
+	// MCPDeferred：工具面由插件在运行期按业务条件动态暴露（见 StartMCP/StopMCP）。
+	// 非 deferred 保持旧时序：**先登记 MCP 再 plugin.register**（startMCPLocked 不等待 ready，
+	// 否则会与本函数的 register 互相等待）。
+	if hasMCP && !p.opts.MCPDeferred {
+		p.mcpMu.Lock()
+		err := p.startMCPLocked()
+		p.mcpMu.Unlock()
+		if err != nil {
 			return err
 		}
 	}
@@ -493,19 +516,22 @@ func (p *Plugin) Run(ctx context.Context) error {
 	if _, err := p.Call(ctx, "plugin.register", reg); err != nil {
 		return err
 	}
+	// 就绪点 = 宿主回执 register（其后宿主补发活动实例）。动态 MCP 起停（MCPDeferred 形态）
+	// 必须晚于此，见 StartMCP。
+	p.readyOnce.Do(func() { close(p.ready) })
 	_ = p.ReportStatus(ctx, "running", "")
 	p.log.Info("plugin ready", "id", p.id, "tools", len(p.tools), "subs", len(subs))
 
 	for {
 		select {
 		case <-ctx.Done():
-			p.stopMCP()
+			p.shutdownMCP()
 			return ctx.Err()
 		default:
 		}
 		f, err := p.conn.Recv()
 		if err != nil {
-			p.stopMCP()
+			p.shutdownMCP()
 			return err
 		}
 		switch f.Kind {
@@ -514,7 +540,7 @@ func (p *Plugin) Run(ctx context.Context) error {
 		case transport.KindCtl:
 			switch f.Name {
 			case "plugin.shutdown":
-				p.stopMCP()
+				p.shutdownMCP()
 				return nil
 			case "plugin.config.changed":
 				p.reloadConfig()
@@ -588,8 +614,54 @@ func (p *Plugin) handleRequest(f transport.Frame) {
 	_ = p.conn.Send(res)
 }
 
-// startMCP 启动 Streamable HTTP MCP server 并登记到 gateway。
-func (p *Plugin) startMCP() error {
+// StartMCP 启动并登记 MCP server（幂等）。
+//
+// 正常形态由 `Run` 自动调用（Options.MCPDeferred=false）；MCPDeferred=true 的插件在自身
+// 业务条件满足时显式调用。等待 `plugin.register`（Run 回执）后才会登记 —— 宿主在 register
+// 之后补发活动实例，工具面登记与之对齐；ctx 取消 → 放弃等待。
+func (p *Plugin) StartMCP(ctx context.Context) error {
+	select {
+	case <-p.ready:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	p.mcpMu.Lock()
+	defer p.mcpMu.Unlock()
+	if p.mcpRunning {
+		return nil
+	}
+	p.mu.Lock()
+	hasMCP := len(p.tools) > 0 || len(p.mcpCustom) > 0
+	p.mu.Unlock()
+	if !hasMCP {
+		return nil
+	}
+	return p.startMCPLocked()
+}
+
+// StopMCP 注销并关闭 MCP server（幂等；未运行 → 无操作）。
+//
+// 注销经 `plugin.mcp.unregister`（宿主按会话插件 id 注销 provider）→ gateway 移除该
+// provider 的全部工具路由；随后关闭本地 HTTP server。停用后工具从工具面消失（MCPDeferred
+// 插件的「关闭即摘除」语义），而非仅在调用时报错。
+func (p *Plugin) StopMCP(ctx context.Context) {
+	p.mcpMu.Lock()
+	defer p.mcpMu.Unlock()
+	if !p.mcpRunning {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := p.Call(ctx, "plugin.mcp.unregister", nil); err != nil {
+		p.log.Warn("mcp unregister", "err", err)
+	}
+	p.shutdownMCP()
+	p.mcpRunning = false
+}
+
+// startMCPLocked 启动 Streamable HTTP MCP server 并登记到 gateway（调用方持 mcpMu）。
+func (p *Plugin) startMCPLocked() error {
 	ms := mcp.NewServer(&mcp.Implementation{Name: p.name, Version: p.version}, nil)
 	p.mu.Lock()
 	tools := append([]*toolDef(nil), p.tools...)
@@ -658,15 +730,20 @@ func (p *Plugin) startMCP() error {
 	reg := map[string]any{"url": p.mcpURL, "token": token, "hot_tools": hot}
 	if p.mf != nil && strings.TrimSpace(p.mf.MCP.PreHookSubject) != "" {
 		reg["pre_hook_subject"] = strings.TrimSpace(p.mf.MCP.PreHookSubject)
+		if scope := strings.TrimSpace(p.mf.MCP.PreHookScope); scope != "" {
+			reg["pre_hook_scope"] = scope
+		}
 	}
 	if _, err := p.Call(context.Background(), "plugin.mcp.register", reg); err != nil {
-		p.stopMCP()
+		p.shutdownMCP()
 		return err
 	}
+	p.mcpRunning = true
 	return nil
 }
 
-func (p *Plugin) stopMCP() {
+// shutdownMCP 关闭本地 HTTP server（不注销；调用方持 mcpMu 或处于进程退出路径）。
+func (p *Plugin) shutdownMCP() {
 	if p.httpSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = p.httpSrv.Shutdown(ctx)
@@ -677,7 +754,9 @@ func (p *Plugin) stopMCP() {
 
 // Close 关闭连接（幂等）。
 func (p *Plugin) Close() error {
-	p.stopMCP()
+	p.mcpMu.Lock()
+	p.shutdownMCP()
+	p.mcpMu.Unlock()
 	if p.conn != nil {
 		return p.conn.Close()
 	}

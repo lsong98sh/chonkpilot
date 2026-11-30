@@ -32,7 +32,9 @@ type ToolInvoker interface {
 // ToolOutcome 是一次 Dispatch 的结果：Pending=true 表示稍后由宿主回填。
 type ToolOutcome struct {
 	Pending bool
-	Result  ToolResult // Pending=false 时有效
+	// Denied 表示策略在派发前拒绝（工具实现未执行）；与 Pending 互斥。
+	Denied bool
+	Result ToolResult // Pending=false 时有效
 }
 
 // ToolCatalog 是目录视图（服务列表 / 工具列表；gateway 类型由宿主转换）。

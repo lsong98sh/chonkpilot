@@ -19,6 +19,7 @@
           :depth="depth + 1"
           :design="design"
           :selected-id="selectedId"
+          :layout-chain="layoutChain"
         />
       </div>
       <!-- 分割条只出现在相邻两个可见子区之间 -->
@@ -67,6 +68,8 @@ const props = defineProps({
   design: { type: Boolean, default: false },
   /** 设计态下选中的节点 id */
   selectedId: { type: String, default: '' },
+  /** 已进入的 layoutId 链（子布局引用防环） */
+  layoutChain: { type: Array, default: () => [] },
 })
 
 const containerRef = ref(null)

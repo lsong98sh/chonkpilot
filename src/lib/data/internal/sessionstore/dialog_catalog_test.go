@@ -134,3 +134,83 @@ func TestDialogIDAndFileName(t *testing.T) {
 		t.Fatal("不同根会话的自举 id 不应相同")
 	}
 }
+
+// TestUpdateDialogKeepsConcurrentFields（2026-11-29 lost-update 回归）：目录行多写者
+// （append-notice 未读水位 vs 轮次终态 last_status）并发时，UpdateDialog 的单事务读-改-写
+// 只改目标列，不得用旧快照抹掉另一写者刚落的列。
+func TestUpdateDialogKeepsConcurrentFields(t *testing.T) {
+	cat := openCatalog(t)
+	id := "dlg-upd"
+	if err := PutDialog(cat, DialogRow{
+		DialogID: id, Title: "T", Kind: DialogKindMain, MainSessionID: "s1",
+		UpdatedAt: t0, LastStatus: "running",
+	}); err != nil {
+		t.Fatalf("PutDialog: %v", err)
+	}
+	// 写者 A：未读水位。
+	if ok, err := UpdateDialog(cat, id, func(r *DialogRow) { r.NotifyAt = t0 }); err != nil || !ok {
+		t.Fatalf("UpdateDialog(notify): ok=%v err=%v", ok, err)
+	}
+	// 写者 B：轮次终态（另一字段）。
+	if ok, err := UpdateDialog(cat, id, func(r *DialogRow) { r.LastStatus = "complete" }); err != nil || !ok {
+		t.Fatalf("UpdateDialog(status): ok=%v err=%v", ok, err)
+	}
+	got, ok, err := GetDialog(cat, id)
+	if err != nil || !ok {
+		t.Fatalf("GetDialog: ok=%v err=%v", ok, err)
+	}
+	if got.NotifyAt != t0 || got.LastStatus != "complete" || got.Title != "T" || got.MainSessionID != "s1" {
+		t.Fatalf("并发字段被覆盖: %+v", got)
+	}
+	// 行不存在 → 不建行。
+	if ok, err := UpdateDialog(cat, "dlg-missing", func(r *DialogRow) { r.NotifyAt = t0 }); err != nil || ok {
+		t.Fatalf("缺失行不应建行: ok=%v err=%v", ok, err)
+	}
+	if _, exists, _ := GetDialog(cat, "dlg-missing"); exists {
+		t.Fatal("UpdateDialog 缺失行不应创建目录行")
+	}
+}
+
+// TestReconcileKeepsRuntimeColumns（2026-11-29）：对账只回填库内元数据（title/kind/updated_at），
+// 运行期附加列（未读水位 / last_status / 归档置顶 / 活动时间）必须原样保留 —— 改前整行 Put
+// 会用旧快照清掉并发写入的 notify_at（crontab 通知未读点消失）。
+func TestReconcileKeepsRuntimeColumns(t *testing.T) {
+	cat := openCatalog(t)
+	d, _ := data.NewDialogID()
+	seedDialog(t, cat, d, "root-r", "R", "main")
+	if err := PutDialog(cat, DialogRow{
+		DialogID: d, File: DialogFileName(d), Title: "R", Kind: "main", MainSessionID: "root-r",
+		UpdatedAt: t0, NotifyAt: t0, NotifyReadAt: "", LastStatus: "complete",
+		ArchivedAt: t0, PinnedAt: t0, UserActivityAt: t0, IdleAt: t0,
+	}); err != nil {
+		t.Fatalf("PutDialog: %v", err)
+	}
+	// 库内改名 → 对账回填 title，但运行期列保持。
+	sdb, release, err := OpenDialog(cat, d)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := sdb.Table("sessions").UpdateIn("root-r", func(rec data.Record) data.Record {
+		rec["title"] = "R2"
+		rec["updated_at"] = "2026-10-24T12:00:00.000000001Z"
+		return rec
+	}); err != nil {
+		t.Fatalf("update title: %v", err)
+	}
+	release()
+	res, err := Reconcile(cat)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if res.Updated != 1 {
+		t.Fatalf("应回填 1 行: %+v", res)
+	}
+	row, _, _ := GetDialog(cat, d)
+	if row.Title != "R2" {
+		t.Fatalf("title 未回填: %+v", row)
+	}
+	if row.NotifyAt != t0 || row.LastStatus != "complete" || row.ArchivedAt != t0 ||
+		row.PinnedAt != t0 || row.UserActivityAt != t0 || row.IdleAt != t0 {
+		t.Fatalf("运行期列被对账清掉: %+v", row)
+	}
+}

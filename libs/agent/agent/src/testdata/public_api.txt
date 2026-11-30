@@ -180,7 +180,6 @@ const WaitTask
 func CanTransitionTool
 func CancelAbort
 func CancelCooperative
-func DefaultGroupPolicy
 func DeriveInterruptibility
 func Init
 func Insert
@@ -266,7 +265,6 @@ method Chat.WaitTurn
 method ChatState.Transition
 method ChatStatus.CanTransition
 method DeltaSubscription.Close
-method GroupPolicyFunc.Next
 method MemoryStore.AppendCommand
 method MemoryStore.ChatCount
 method MemoryStore.LoadChat
@@ -295,6 +293,7 @@ type AskState
 type AskStatus
 type CancelMode
 type CancelOption
+type CancelPolicy
 type Chat
 type ChatMode
 type ChatOptions
@@ -304,6 +303,9 @@ type CommandRecord
 type CommandRejected
 type CommandStore
 type Config
+type ContinueDecision
+type ContinueInput
+type ContinuePolicy
 type Delivery
 type DeltaSubscription
 type ErrorPayload
@@ -314,11 +316,6 @@ type EventType
 type ExecutionRequest
 type ForkOption
 type ForkPoint
-type GroupDecision
-type GroupOptions
-type GroupPolicy
-type GroupPolicyFunc
-type GroupState
 type InboxItem
 type InboxStatus
 type Interruptibility
@@ -337,6 +334,7 @@ type ParticipantPatch
 type ParticipantState
 type PendingKind
 type PendingWrite
+type Policies
 type ReassignPolicy
 type Receipt
 type RecordingRunner
@@ -358,6 +356,7 @@ type SnapshotMigration
 type StateChanged
 type StepState
 type StepStatus
+type StepUsage
 type StopMode
 type StopOption
 type StorageMode
@@ -376,7 +375,6 @@ type ToolCallState
 type ToolMeta
 type ToolOutcome
 type ToolPhase
-type ToolPolicy
 type ToolResult
 type ToolSelector
 type TranscriptPolicy

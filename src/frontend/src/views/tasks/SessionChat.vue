@@ -25,10 +25,8 @@
       <div v-else-if="!sessionId" class="empty-prompt">
         <p>{{ $t('chat.select_subsession') }}</p>
       </div>
-      <template v-else>
-        <!-- 子会话只读对话：turn 导航按 CHAT-013-S06 / TASK-011-S03 置于**下侧**（组件 direction='bottom'；主 chat = 右） -->
-        <MessageList :session-id="sessionId" :top-session-id="topSessionId" :viewer="true" direction="bottom" />
-      </template>
+      <!-- 工具下的会话（tasktree session 节点）：信息页 + 两个入口（查看聊天记录 / 新窗口查看） -->
+      <SessionDetailView v-else :session-id="sessionId" :node="sessionNode" />
     </div>
   </div>
 </template>
@@ -40,8 +38,8 @@ import mq from '@ckfw/utils/mq.js'
 import { EventNames } from '../../events/event-names'
 import Icon from '@ckfw/components/icon/Icon.vue'
 import { Button, Tag } from '@ckfw/components/ui/index.js'
-import MessageList from '../chat/MessageList.vue'
 import TaskDetailView from '../../components/task/TaskDetailView.vue'
+import SessionDetailView from './SessionDetailView.vue'
 import DslStepsPanel from '../dsl/DslStepsPanel.vue'
 import { useTaskView } from '../../composables/useTaskView'
 import { useDslView } from '../../composables/useDslView'
@@ -52,21 +50,21 @@ import { useSelectionStore } from '../../stores/selection'
 // 本组件只读（storeToRefs 派生）——原组件内 sessionId / taskId 两个 ref 已删（双源已消除）；
 // 写入 = 既有订阅者（stores/selectionSubscribers.js）。
 const selection = useSelectionStore()
-const { activeTask, activeSession } = storeToRefs(selection)
+const { activeTask } = storeToRefs(selection)
 const sessionId = computed(() => activeTask.value.sessionId || null)
 const taskId = computed(() => activeTask.value.taskId || null)
-
-// 一树一库：任务详情 viewer 读的是**当前主会话的对话库**（子会话行与主会话同库）。
-// `data-session-list` 只列主会话 → 子会话的 dialog_id 无从查得；这里只给主会话 id，
-// dialog_id 由 MessageList 在加载时经 `sessionDialogOf` 现取（备忘可能在渲染后才就绪）。
-const topSessionId = computed(() => activeSession.value.sessionId || '')
 
 // DSL 作业：任务是 DSL 作业根 → 右侧改渲染步骤表格（DslStepsPanel）
 const { isJobNode } = useDslView()
 const dslJobId = computed(() => (taskId.value && isJobNode(taskId.value) ? taskId.value : ''))
 
 // ── TaskView：会话树增量刷新（子会话切换时补全初始状态）──
-const { refresh: refreshTasks, activeTasks, confirmTurnCancel } = useTaskView()
+const { refresh: refreshTasks, activeTasks, confirmTurnCancel, nodeBySession } = useTaskView()
+
+/** 当前会话在任务树里的 session 节点（提供 status / top_session / parent_node_id）。
+ *  ⚠️ 复用 useTaskView 的共享 `sessionNodeIndex`（O(1)）：`nodes` 是 reactive Map 本身，
+ *  不是 ref —— 再包一层 `.value` 会得到 undefined（computed 内遍历直接抛 not iterable）。 */
+const sessionNode = computed(() => (sessionId.value ? nodeBySession(sessionId.value) : null))
 
 // TASK-008：当前子会话运行中的轮次。优先取带 turn_id 的任务（实时 tasks.* 事件携带）；
 // data-tasktree-tasks 快照行无 turn_id → 冷启动回落 llm 节点，由 server 按 session

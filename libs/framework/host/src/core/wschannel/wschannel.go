@@ -9,6 +9,9 @@
 // 载荷就是现有 `/publish` 与 `emitRemote` 的形状，便于前端在同一处切换传输。
 //
 // 语义（总线口径一致）：不重放、不保证顺序；无客户端 → Broadcast 返回 false（调用方回落 Eval）。
+//
+// 2026-11-28（单通道并发化）：读循环只解析/入队，入站 handler 由连接内工作池异步执行——
+// 慢 handler（插件 RPC / 冷启动查询等）不再阻塞同连接后续消息；回包按 id 对应，允许乱序。
 package wschannel
 
 import (
@@ -32,14 +35,22 @@ const (
 	readIdle      = 60 * time.Second
 	writeWait     = 10 * time.Second
 	maxFrameBytes = 8 << 20
+
+	// 单连接入站发布的工作池：读循环只解析/入队，handler 由工作协程异步执行。
+	// 目的：慢 handler（插件 RPC / 冷启动查询等可达数秒）不再**阻塞同连接后续消息**——
+	// 这正是「拖拽时文件操作要等状态探测/插件 badge」的根因。回包按 id 对应，允许乱序；
+	// 单连接内不保证处理顺序（与包注释「不保证顺序」一致），有依赖的调用由前端 await 串行。
+	publishWorkers = 4
+	publishQueue   = 64
 )
 
 // Options 是通道构造参数。
 type Options struct {
 	Addr  string // 监听地址（`127.0.0.1:0` = 系统分配端口）
 	Token string // 非空 = 握手校验（`Authorization: Bearer` 或 `?token=`）
-	// OnPublish 处理一条入站发布（与 POST /publish 同语义）；返回值 = 回包 result，errors 非空 = 失败。
-	OnPublish func(topic, payloadJSON string) (any, []string)
+	// OnPublish 处理一条入站发布（与 POST /publish 同语义）；返回值 = 回包 result，
+	// errors 非空 = 失败；codes = 稳定错误码（与 errors 同序，可空）。
+	OnPublish func(topic, payloadJSON string) (result any, errors []string, codes []string)
 	Logf      func(format string, args ...any)
 }
 
@@ -208,7 +219,10 @@ func (c *Channel) remove(wc *wsClient) {
 	c.mu.Unlock()
 }
 
-// serve 是单连接循环：读入站发布 → OnPublish → 回包；ping 保活。
+// serve 是单连接循环：读入站发布 → **入队** → 工作池异步 OnPublish → 回包；ping 保活。
+//
+// 读循环**不执行 handler**：慢 handler 只占工作协程，不阻塞后续入站消息。队列满时回
+// `publish_busy`（fail-closed，不无限堆积）。回包按 id 对应，允许与请求顺序不同。
 func (c *Channel) serve(wc *wsClient) {
 	ws := wc.ws
 	defer func() {
@@ -234,6 +248,18 @@ func (c *Channel) serve(wc *wsClient) {
 		}
 	}()
 
+	// 工作池：与读循环分离；连接关闭时 close(jobs) → worker 泄漏不会发生（在飞 handler 结束后退出）。
+	jobs := make(chan inFrame, publishQueue)
+	defer close(jobs)
+	for i := 0; i < publishWorkers; i++ {
+		go func() {
+			for j := range jobs {
+				res, errs, codes := c.opts.OnPublish(j.typ, j.payload)
+				c.reply(wc, j.id, res, errs, codes)
+			}
+		}()
+	}
+
 	for {
 		_, data, err := ws.ReadMessage()
 		if err != nil {
@@ -245,29 +271,42 @@ func (c *Channel) serve(wc *wsClient) {
 			Payload string `json:"payload"`
 		}
 		if err := json.Unmarshal(data, &in); err != nil {
-			c.reply(wc, 0, nil, []string{"bad_frame: " + err.Error()})
+			c.reply(wc, 0, nil, []string{"bad_frame: " + err.Error()}, nil)
 			continue
 		}
 		if in.Type == "" {
-			c.reply(wc, in.ID, nil, []string{"type required"})
+			c.reply(wc, in.ID, nil, []string{"type required"}, nil)
 			continue
 		}
 		if c.opts.OnPublish == nil {
-			c.reply(wc, in.ID, nil, []string{"publish_unavailable"})
+			c.reply(wc, in.ID, nil, []string{"publish_unavailable"}, nil)
 			continue
 		}
-		res, errs := c.opts.OnPublish(in.Type, in.Payload)
-		c.reply(wc, in.ID, res, errs)
+		select {
+		case jobs <- inFrame{id: in.ID, typ: in.Type, payload: in.Payload}:
+		default:
+			c.reply(wc, in.ID, nil, []string{"publish_busy"}, nil)
+		}
 	}
 }
 
-func (c *Channel) reply(wc *wsClient, id int64, result any, errs []string) {
+// inFrame 是一条待处理的入站发布（读循环 → 工作池）。
+type inFrame struct {
+	id      int64
+	typ     string
+	payload string
+}
+
+func (c *Channel) reply(wc *wsClient, id int64, result any, errs, codes []string) {
 	out := map[string]any{"id": id, "ok": len(errs) == 0}
 	if result != nil {
 		out["result"] = result
 	}
 	if len(errs) > 0 {
 		out["errors"] = errs
+	}
+	if len(codes) > 0 {
+		out["error_codes"] = codes
 	}
 	b, err := json.Marshal(out)
 	if err != nil {

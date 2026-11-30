@@ -82,10 +82,13 @@ replace github.com/lsong98sh/chonkpilot-agent/session => ../../../libs/agent/ses
 
 replace github.com/lsong98sh/chonkpilot-agent/types => ../../../libs/agent/types/src
 
+replace github.com/lsong98sh/chonkpilot-agent/policies => ../../../libs/agent/policies
+
 require (
 	github.com/lsong98sh/chonkpilot-agent/agent v0.0.0
 	github.com/lsong98sh/chonkpilot-agent/chat v0.0.0
 	github.com/lsong98sh/chonkpilot-agent/gateway v0.0.0-00010101000000-000000000000
+	github.com/lsong98sh/chonkpilot-agent/policies v0.0.0
 	github.com/lsong98sh/chonkpilot-agent/router v0.0.0-00010101000000-000000000000
 	github.com/lsong98sh/chonkpilot-agent/session v0.0.0-00010101000000-000000000000
 )

@@ -218,6 +218,23 @@ func (p *registeredProvider) toolFor(instance, tool string) (*registeredTool, bo
 	return rt, ok
 }
 
+// PreHookSubjectFor 返回某 (scope, 暴露名) 工具声明的**工具级**前置钩子主题（空 = 未声明）。
+//
+// doCall 用它把前置钩子收窄到「本次工具所属注册」：不再对任意工具执行全部注册方的钩子。
+func (p *registeredProvider) PreHookSubjectFor(scope, tool string) string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if scope != scopeGlobal {
+		if rt, ok := p.tools[routeKey(scope, tool)]; ok {
+			return rt.PreHookSubject
+		}
+	}
+	if rt, ok := p.tools[routeKey(scopeGlobal, tool)]; ok {
+		return rt.PreHookSubject
+	}
+	return ""
+}
+
 // RegisterTool 注册一个工具到注册提供方。
 // 注册后立即生效（tools.list 可见、tools/call 可调用）。同 (scope, name) 重复注册报错。
 func (p *registeredProvider) RegisterTool(rt *registeredTool) error {

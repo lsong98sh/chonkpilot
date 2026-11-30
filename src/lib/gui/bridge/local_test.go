@@ -222,12 +222,19 @@ func TestConsoleDir(t *testing.T) {
 // 目录作为子进程工作目录传入，cmd 不二次解析命令行 → 含 `&`/`^` 的目录名无从注入。
 func TestConsoleCmdNoInjection(t *testing.T) {
 	evil := `a&calc`
-	cmd := consoleCmd(evil)
+	cmd := consoleCmd(evil, "cmd")
 	if cmd.Dir != evil {
 		t.Fatalf("目录须作为子进程工作目录：got Dir=%q", cmd.Dir)
 	}
 	if len(cmd.Args) != 1 || cmd.Args[0] != "cmd" {
 		t.Fatalf("命令行不得携带目录（应仅 cmd）：%v", cmd.Args)
+	}
+	ps := consoleCmd(evil, "powershell")
+	if ps.Dir != evil || len(ps.Args) != 1 || ps.Args[0] != "powershell.exe" {
+		t.Fatalf("powershell 亦须仅传可执行名、目录走工作目录：Dir=%q Args=%v", ps.Dir, ps.Args)
+	}
+	if bad := consoleCmd(evil, "evil-shell"); len(bad.Args) != 1 || bad.Args[0] != "cmd" {
+		t.Fatalf("非法 shell 应回落 cmd：%v", bad.Args)
 	}
 	for _, a := range cmd.Args {
 		if strings.ContainsAny(a, "&^|<>%\"") {

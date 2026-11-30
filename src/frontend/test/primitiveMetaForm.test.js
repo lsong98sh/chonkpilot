@@ -117,7 +117,7 @@ test('metaForm：isSchemaKey = 表单已覆盖的键（含 name）→ 自定义�
 
 test('PrimitivePanel：基本信息 tab = 按类型表单（Select/Switch/number Input），name 只读', () => {
   const panel = read('views/knowledge/PrimitivePanel.vue')
-  assert.match(panel, /import \{ Input, Textarea, Button, Tag, Select, Switch, message, confirm \} from '(?:\.\.\/\.\.\/components\/ui|@ckfw\/components\/ui\/index\.js)'/,
+  assert.match(panel, /import \{ Input, Textarea, Button, Select, Switch, message, confirm \} from '(?:\.\.\/\.\.\/components\/ui|@ckfw\/components\/ui\/index\.js)'/,
     '表单控件来自共通 ui 组件库')
   assert.match(panel, /import \{ metaFieldsOf, isSchemaKey, fieldValueOf, fieldToMetaOf \} from '\.\.\/\.\.\/utils\/metaForm'/,
     '字段定义走 utils/metaForm 纯模块')

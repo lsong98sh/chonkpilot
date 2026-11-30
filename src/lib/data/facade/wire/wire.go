@@ -92,6 +92,18 @@ func SessionToWire(s facade.Session) map[string]any {
 	if s.NotifyUnread {
 		row["notify_unread"] = true
 	}
+	// 工作区会话行状态（列表派生自 dialogs 目录；仅非空/true 才写键 → 旧客户端无感）。
+	if s.Pinned {
+		row["pinned"] = true
+	}
+	if s.Archived {
+		row["archived"] = true
+	}
+	put(row, "last_status", s.LastStatus)
+	if s.IdleUnread {
+		row["idle_unread"] = true
+	}
+	put(row, "user_activity_at", s.UserActivityAt)
 	if s.Snapshot != nil {
 		kern := data.SnapshotFromFacade(*s.Snapshot)
 		b, err := json.Marshal(kern.History)

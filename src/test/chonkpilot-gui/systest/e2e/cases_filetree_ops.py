@@ -191,6 +191,43 @@ def _drag(env, src, dst):
     time.sleep(1.2)
 
 
+def _wait_mq_ready(env, timeout=25):
+    """等前端→后端 publish 通道进入稳定态（连续两次 <500ms 往返）。
+
+    背景：wschannel 已改为「读循环入队 + 工作池异步处理」，慢 handler 不再阻塞后续消息；
+    本前置保留为**启动期噪声兜底**（首屏初始化请求仍可能占满连接/IPC 资源），
+    避免把偶发启动拥挤误判成拖拽缺陷。
+    """
+    deadline = time.time() + timeout
+    t0 = time.time()
+    attempts = []
+    streak = 0
+    last = {}
+    while time.time() < deadline:
+        env.js("""(()=>{window.__mqWarm=null;const t0=Date.now();
+          window.mq.emit('gui.ask.list',{},{timeout:1500}).then(e=>{
+            window.__mqWarm={ms:Date.now()-t0,ok:!!(e&&e.backend)};})
+          .catch(()=>{window.__mqWarm={ms:Date.now()-t0,ok:false};});return 'ok';})()""")
+        time.sleep(0.45)
+        last = env.jsj("JSON.stringify(window.__mqWarm||{})") or {}
+        ms = last.get("ms")
+        if isinstance(ms, (int, float)):
+            attempts.append(int(ms))
+        if last.get("ok") and isinstance(ms, (int, float)) and ms < 500:
+            streak += 1
+            if streak >= 2:
+                waited = int((time.time() - t0) * 1000)
+                # 只在确有等待时记一条：用于观察「首屏通道拥挤」是否持续存在/已优化。
+                if waited > 800:
+                    env.note("启动期通道拥挤（已等待就绪）",
+                             {"waited_ms": waited, "rtt_ms": attempts})
+                return True
+        else:
+            streak = 0
+    env.note("消息通道稳定等待超时", last)
+    return False
+
+
 def _rm(env, *rels):
     for rel in rels:
         try:
@@ -296,6 +333,14 @@ def s_ft_02_ctxmenu(env):
            "拖文件入目录 → 磁盘移动成功且树刷新；同名冲突弹确认、取消后源不动；"
            "拖文件到 `[data-drop-target=chat-input]` → 输入区出现文件名。")
 def s_ft_03_dnd(env):
+    # 2026-11-28：文件树是左侧「项目」固定页签的内容；拖拽用例先激活该页签（真实用户前置）。
+    env.js("window.mq.emit('filetree-mode-select', {mode:'project'}); 'ok'")
+    time.sleep(0.4)
+    env.check("项目页签已激活（文件树可见）", env.js("""(()=>{const p=document.querySelector(
+      '.layout-leaf[data-leaf-id="leaf_file"] .pane[data-view-key="filetree"]');
+      const t=document.querySelector('.filetree-panel');
+      return !!p && getComputedStyle(p).display!=='none' && !!t
+        && t.getBoundingClientRect().width>0;})()""") is True)
     d = "e2e_ft_dnd_%s" % env.run_id
     f = "e2e_ft_move_%s.txt" % env.run_id
     g = "e2e_ft_conf_%s.txt" % env.run_id
@@ -327,6 +372,20 @@ def s_ft_03_dnd(env):
 
     # D1 拖拽移动
     _click(env, h)  # 收敛多选
+    # 前置：等前端→后端 publish 通道稳定。应用启动后的数秒内初始化/状态探测等请求会占满
+    # 单窗口串行通道，此时拖拽的 filesys.rename 也会排队（远慢于真实用户操作时机）。
+    env.js("""(()=>{window.__mqTrace=[];const orig=window.mq.emit.bind(window.mq);
+      window.mq.emit=function(t,p,c){const t0=Date.now();const r=orig(t,p,c);
+        const meta=String(t)==='plugin-call'?{id:p&&p.id,method:p&&p.method,
+          sub:p&&p.params&&p.params.method}:undefined;
+        Promise.resolve(r).then(()=>{window.__mqTrace.push({t:String(t),start:t0,ms:Date.now()-t0,p:meta});})
+          .catch(()=>{window.__mqTrace.push({t:String(t),start:t0,ms:Date.now()-t0,p:meta,err:1});});
+        return r;};return 'ok';})()""")
+    env.check("前端↔后端消息通道已稳定（无启动拥挤）", _wait_mq_ready(env))
+    env.note("启动期 publish 慢请求", env.js("""(()=>{const a=(window.__mqTrace||[])
+      .filter(x=>x.ms>300).sort((a,b)=>a.start-b.start).slice(-12);
+      const t0=a.length?a[0].start:0;
+      return JSON.stringify(a.map(x=>({t:x.t,start_ms:x.start-t0,ms:x.ms,p:x.p,err:x.err||0})));})()"""))
     _drag(env, f, d)
     moved = os.path.isfile(env.path(os.path.join(d, os.path.basename(f))))
     env.wait(lambda: True if moved and not os.path.exists(env.path(f)) else None,
@@ -338,25 +397,24 @@ def s_ft_03_dnd(env):
              "树节点出现在目标目录", timeout=20)
 
     # D3 同名冲突：后端拒绝 + 源/目标均不变
-    # 注：当前桥把错误对象压平成字符串（`errors:["target already exists"]`）→ 前端
-    # `fileRequest` 取不到 `err.code`，覆盖确认框不会出现（旧 test_filetree_dnd D3 的
-    # `.dialog-shell` 断言实为命中前序未清弹窗，属假绿）。此处按**可保证行为**断言，
-    # 前端确认缺失记入 known gap。
     raw = env.publish("filesys.rename", {
         "work_dir": env.workspace, "path": env.path(g),
         "new_name": env.posix(env.path(os.path.join(d, os.path.basename(g))))})
     errs = [str(x) for x in ((raw or {}).get("errors") or [])]
     env.check("后端拒绝同名移动（exists）",
               (raw or {}).get("ok") is False and any("already exists" in x for x in errs), raw)
+    env.check("后端回包带 error_codes（exists）",
+              "exists" in ((raw or {}).get("error_codes") or []), raw)
     _drag(env, g, d)
-    time.sleep(1.2)
+    # 2026-11-28：桥保留稳定错误码（error_codes）→ 前端 fileRequest 取到 err.code='exists'
+    # → 弹覆盖确认框；取消后源/目标均不变。
+    env.wait(lambda: True if _dialog(env) else None, "同名移动弹覆盖确认", timeout=10)
+    env.check("同名移动弹出覆盖确认框", _dialog(env))
+    _cancel_dialog(env)
+    time.sleep(0.5)
     env.check("同名冲突后源文件保留", os.path.isfile(env.path(g)))
     env.eq("同名冲突后目标内容未被覆盖",
            env.read_text(os.path.join(d, os.path.basename(g))), "TARGET-OLD")
-    env.note("同名冲突前端确认缺失（错误码压平）",
-             "dialogs=%d errors=%r" % (_dialog_n(env), errs))
-    if _dialog_n(env) > 0:
-        _cancel_dialog(env)
 
     # D4 拖到对话输入区 → 全路径/文件名插入
     r = env.js("""(()=>{const rows=[...document.querySelectorAll('.tree-row')];

@@ -228,10 +228,12 @@ def s_cfg_data_01(env):
         env.wait(lambda: True if env.js(
             "!!document.querySelector('.code-view .special-tab.settings-page')")
             is True else None, "LLM 配置页打开", timeout=25)
+        env.check("LLM 配置基线（诊断）", True,
+                  [(l or {}).get("name") for l in (env.usr().get("llms") or [])])
         body = env.wait(lambda: str(env.js("document.body.innerText") or "")
                         if "mock" in str(env.js("document.body.innerText") or "")
                         and "mock-model" in str(env.js("document.body.innerText") or "")
-                        else None, "LLM 列表显示 mock/mock-model", timeout=15)
+                        else None, "LLM 列表显示 mock/mock-model", timeout=25)
         env.check("LLM 列表显示 mock/mock-model",
                   "mock" in body and "mock-model" in body, body[:160])
 

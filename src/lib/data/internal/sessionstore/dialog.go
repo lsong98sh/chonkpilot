@@ -56,6 +56,17 @@ type DialogRow struct {
 	// 列表只在 NotifyAt > NotifyReadAt 时回 notify_unread=true。旧行缺键 = 无通知。
 	NotifyAt     string `json:"notify_at,omitempty"`
 	NotifyReadAt string `json:"notify_read_at,omitempty"`
+	// 会话列表附加语义（按需写入；旧行缺键 = 空/未读口径不变）：
+	//   - ArchivedAt / PinnedAt：归档 / 置顶时间（空 = 未归档/未置顶）；
+	//   - LastStatus：主会话最近一轮终态（complete/incomplete/error/interrupted/running）；
+	//   - IdleAt / IdleReadAt：空闲未读水位（IdleAt > IdleReadAt → 未读）；
+	//   - UserActivityAt：用户最近发消息时间（列表排序键）。
+	ArchivedAt     string `json:"archived_at,omitempty"`
+	PinnedAt       string `json:"pinned_at,omitempty"`
+	LastStatus     string `json:"last_status,omitempty"`
+	IdleAt         string `json:"idle_at,omitempty"`
+	IdleReadAt     string `json:"idle_read_at,omitempty"`
+	UserActivityAt string `json:"user_activity_at,omitempty"`
 }
 
 // Record 转 `dialogs` 行记录。
@@ -76,20 +87,44 @@ func (r DialogRow) Record() data.Record {
 	if r.NotifyReadAt != "" {
 		rec["notify_read_at"] = r.NotifyReadAt
 	}
+	if r.ArchivedAt != "" {
+		rec["archived_at"] = r.ArchivedAt
+	}
+	if r.PinnedAt != "" {
+		rec["pinned_at"] = r.PinnedAt
+	}
+	if r.LastStatus != "" {
+		rec["last_status"] = r.LastStatus
+	}
+	if r.IdleAt != "" {
+		rec["idle_at"] = r.IdleAt
+	}
+	if r.IdleReadAt != "" {
+		rec["idle_read_at"] = r.IdleReadAt
+	}
+	if r.UserActivityAt != "" {
+		rec["user_activity_at"] = r.UserActivityAt
+	}
 	return rec
 }
 
 // rowFromRecord 从 `dialogs` 行记录还原（缺失键 → 空串）。
 func rowFromRecord(dialogID string, rec data.Record) DialogRow {
 	return DialogRow{
-		DialogID:      firstNonEmpty(sval(rec["dialog_id"]), dialogID),
-		File:          sval(rec["file"]),
-		Title:         sval(rec["title"]),
-		Kind:          sval(rec["kind"]),
-		MainSessionID: sval(rec["main_session_id"]),
-		UpdatedAt:     sval(rec["updated_at"]),
-		NotifyAt:      sval(rec["notify_at"]),
-		NotifyReadAt:  sval(rec["notify_read_at"]),
+		DialogID:       firstNonEmpty(sval(rec["dialog_id"]), dialogID),
+		File:           sval(rec["file"]),
+		Title:          sval(rec["title"]),
+		Kind:           sval(rec["kind"]),
+		MainSessionID:  sval(rec["main_session_id"]),
+		UpdatedAt:      sval(rec["updated_at"]),
+		NotifyAt:       sval(rec["notify_at"]),
+		NotifyReadAt:   sval(rec["notify_read_at"]),
+		ArchivedAt:     sval(rec["archived_at"]),
+		PinnedAt:       sval(rec["pinned_at"]),
+		LastStatus:     sval(rec["last_status"]),
+		IdleAt:         sval(rec["idle_at"]),
+		IdleReadAt:     sval(rec["idle_read_at"]),
+		UserActivityAt: sval(rec["user_activity_at"]),
 	}
 }
 
@@ -129,6 +164,34 @@ func PutDialog(catalog *data.DB, row DialogRow) error {
 		row.UpdatedAt = nowNano()
 	}
 	return catalog.Table(DialogTable).Upsert(row.DialogID, row.Record())
+}
+
+// UpdateDialog 在**单事务**内读-改-写目录行（不存在 → 不建行，返回 false）。
+//
+// 目录行有多个并发写者（消息追加/轮次终态/归档置顶/未读水位），跨事务的 Get→改→PutDialog
+// 会 lost update（后写者用旧快照覆盖先写者的字段，例如 notify_at 被 last_status 写回抹掉）。
+// 本原语与 `Table.UpdateIn` 同口径：只改 fn 指定的列，其它列以**当前事务内**的行值为准。
+func UpdateDialog(catalog *data.DB, dialogID string, fn func(*DialogRow)) (bool, error) {
+	if catalog == nil || dialogID == "" {
+		return false, fmt.Errorf("sessionstore: dialog_id required")
+	}
+	var changed bool
+	err := catalog.Table(DialogTable).UpdateIn(dialogID, func(rec data.Record) data.Record {
+		if len(rec) == 0 {
+			return nil // 行不存在 → 不建行（附加语义不得凭空造对话）
+		}
+		row := rowFromRecord(dialogID, rec)
+		if fn != nil {
+			fn(&row)
+		}
+		changed = true
+		out := row.Record()
+		if row.UpdatedAt == "" {
+			out["updated_at"] = nowNano()
+		}
+		return out
+	})
+	return changed, err
 }
 
 // ListDialogs 列出目录行（updated_at 降序、dialog_id 升序稳定）。
@@ -279,21 +342,11 @@ func Reconcile(catalog *data.DB) (ReconcileResult, error) {
 		if !ok {
 			continue // 库内无主 session（半创建 / 损坏）→ 保留文件，交由 EnsureDialog 收敛
 		}
-		cur, exists, err := GetDialog(catalog, dialogID)
+		_, exists, err := GetDialog(catalog, dialogID)
 		if err != nil {
 			return res, err
 		}
 		want := DialogRow{DialogID: dialogID, File: name, Title: title, Kind: kind, MainSessionID: mainID, UpdatedAt: updated}
-		// C12（SANDBOX-WRITE-1 P4）：`kind = crontab` 是**保留类型** —— 库内主会话缺 kind
-		// （半创建 / 历史行）时不得把对账结果回落成 `main`，否则定时任务对话会出现在用户列表。
-		if exists && IsHiddenDialogKind(cur.Kind) && !IsHiddenDialogKind(want.Kind) {
-			want.Kind = cur.Kind
-		}
-		// 未读水位不是库内元数据，对账时**保留目录行现值**（否则每次标题/更新时间变化都会清零）。
-		if exists {
-			want.NotifyAt = cur.NotifyAt
-			want.NotifyReadAt = cur.NotifyReadAt
-		}
 		if !exists {
 			if err := PutDialog(catalog, want); err != nil {
 				return res, err
@@ -301,12 +354,31 @@ func Reconcile(catalog *data.DB) (ReconcileResult, error) {
 			res.Added++
 			continue
 		}
-		if cur.File == want.File && cur.Title == want.Title && cur.Kind == want.Kind &&
-			cur.MainSessionID == want.MainSessionID && cur.UpdatedAt == want.UpdatedAt {
-			continue
-		}
-		if err := PutDialog(catalog, want); err != nil {
+		// 对账只回填**库内元数据**列（file/title/kind/main_session_id/updated_at）：
+		// 未读水位 / last_status / 归档置顶 / 活动时间等是运行期附加语义，不是对话库内容 →
+		// 一律保留事务内现值（2026-11-29：改前用旧快照整行 Put，会清掉并发写入的 notify_at
+		// 与归档/置顶；且 Get→Put 跨事务本身可 lost update）。
+		changed := false
+		updatedRow, err := UpdateDialog(catalog, dialogID, func(row *DialogRow) {
+			// C12（SANDBOX-WRITE-1 P4）：`kind = crontab` 是**保留类型** —— 库内主会话缺 kind
+			// （半创建 / 历史行）时不得把对账结果回落成 `main`，否则定时任务对话会出现在用户列表。
+			k := want.Kind
+			if IsHiddenDialogKind(row.Kind) && !IsHiddenDialogKind(k) {
+				k = row.Kind
+			}
+			if row.File == want.File && row.Title == want.Title && row.Kind == k &&
+				row.MainSessionID == want.MainSessionID && row.UpdatedAt == want.UpdatedAt {
+				return
+			}
+			row.File, row.Title, row.Kind, row.MainSessionID, row.UpdatedAt =
+				want.File, want.Title, k, want.MainSessionID, want.UpdatedAt
+			changed = true
+		})
+		if err != nil {
 			return res, err
+		}
+		if !updatedRow || !changed {
+			continue
 		}
 		res.Updated++
 	}

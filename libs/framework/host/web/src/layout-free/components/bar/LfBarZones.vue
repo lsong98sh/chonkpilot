@@ -1,6 +1,7 @@
 <template>
-  <div ref="rootRef" class="bar-zones" :style="barStyle">
-    <LfSplitPanel direction="horizontal" :panes="panes" @size-changed="onSizeChanged">
+  <div ref="rootRef" class="bar-zones" :class="{ vertical }" :style="barStyle">
+    <!-- 横向栏（顶部 / 底部）：三个区左右排布，可拖拽调宽 -->
+    <LfSplitPanel v-if="!vertical" direction="horizontal" :panes="panes" @size-changed="onSizeChanged">
       <template #pane-0>
         <div ref="leftZoneRef" class="bar-zone zone-left" :style="zoneStyle('left')">
           <LfBarItem v-for="item in itemsOf('left')" :key="item.id" :item="item" align="left" />
@@ -20,6 +21,22 @@
         </div>
       </template>
     </LfSplitPanel>
+
+    <!-- 纵向栏（左 / 右）：三个区上下堆叠。
+         不能再套横向 SplitPanel —— 栏只有 30 多像素宽，三区并排会把内容全部裁掉。 -->
+    <template v-else>
+      <div ref="leftZoneRef" class="bar-zone zone-left" :style="zoneStyle('left')">
+        <LfBarItem v-for="item in itemsOf('left')" :key="item.id" :item="item" align="left" />
+        <span v-if="!itemsOf('left').length && emptyText" class="bar-empty">{{ emptyText }}</span>
+      </div>
+      <div class="bar-zone zone-center" :style="zoneStyle('center')">
+        <LfBarItem v-for="item in itemsOf('center')" :key="item.id" :item="item" align="left" />
+      </div>
+      <div ref="rightZoneRef" class="bar-zone zone-right" :style="zoneStyle('right')">
+        <LfBarItem v-for="item in itemsOf('right')" :key="item.id" :item="item" align="right" />
+        <slot name="right-extra" />
+      </div>
+    </template>
   </div>
 </template>
 
@@ -52,6 +69,8 @@ const props = defineProps({
   defaultLeftWidth: { type: Number, default: 0 },
   /** 靠右区默认宽度（缺省回落 defaultSideWidth） */
   defaultRightWidth: { type: Number, default: 0 },
+  /** 纵向栏（左 / 右）：三个区上下堆叠，不套横向 SplitPanel */
+  vertical: { type: Boolean, default: false },
   minSideWidth: { type: Number, default: 60 },
   maxSideWidth: { type: Number, default: 900 },
 })
@@ -216,6 +235,28 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   min-width: 0;
+}
+
+/* 纵向栏：三区上下堆叠，整条可纵向滚动（横向绝不滚动） */
+.bar-zones.vertical {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.bar-zones.vertical .bar-zone {
+  flex: none;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 0;
+  overflow-x: hidden;
+  overflow-y: visible;
 }
 
 .bar-zone {

@@ -11,18 +11,25 @@
 
     <div v-for="(tab, i) in model" :key="i" class="te-row">
       <span class="idx">{{ i + 1 }}</span>
-      <select :value="tab.viewKey" @change="onView(i, $event)">
-        <option
-          v-for="v in optionsFor(i)"
-          :key="v.key"
-          :value="v.key"
-          :disabled="v.disabled && v.key !== tab.viewKey"
-        >
-          {{ v.label }}{{ v.disabled && v.key !== tab.viewKey ? v.takenLabel : '' }}
-        </option>
+      <select :value="contentValue(tab)" @change="onView(i, $event)">
+        <optgroup label="视图">
+          <option
+            v-for="v in optionsFor(i)"
+            :key="v.key"
+            :value="v.key"
+            :disabled="v.disabled && v.key !== tab.viewKey"
+          >
+            {{ v.label }}{{ v.disabled && v.key !== tab.viewKey ? v.takenLabel : '' }}
+          </option>
+        </optgroup>
+        <optgroup v-if="layoutOptions.length" label="子布局">
+          <option v-for="l in layoutOptions" :key="l.id" :value="`layout:${l.id}`">
+            {{ l.name }}（{{ l.id }}）
+          </option>
+        </optgroup>
       </select>
       <select
-        v-if="isMulti(tab.viewKey)"
+        v-if="!tab.layoutId && isMulti(tab.viewKey)"
         :value="tab.instanceKey ?? ''"
         title="多实例 view 需要配套 key"
         @change="onKey(i, $event)"
@@ -32,7 +39,7 @@
           {{ k.label }}（{{ k.key }} = {{ k.value }}）
         </option>
       </select>
-      <span v-else class="single">单例</span>
+      <span v-else class="single">{{ tab.layoutId ? '子布局' : '单例' }}</span>
       <input type="text" :value="tab.label ?? ''" placeholder="标签文字（可选）" @input="onLabel(i, $event)" />
       <button class="mini" title="上移" :disabled="i === 0" @click="move(i, -1)">↑</button>
       <button
@@ -116,13 +123,36 @@ function add() {
   ])
 }
 
+/** 页签内容 = 子布局（layoutId 优先）或视图（viewKey）；viewKey 同时充当页签身份 */
+function contentValue(tab) {
+  return tab.layoutId ? `layout:${tab.layoutId}` : tab.viewKey
+}
+
+const layoutOptions = computed(() =>
+  Object.entries(config.draft.layouts ?? {}).map(([id, entry]) => ({ id, name: entry?.name || id })),
+)
+
 function onView(i, e) {
-  const viewKey = e.target.value
+  const raw = String(e.target.value || '')
+  if (raw.startsWith('layout:')) {
+    const layoutId = raw.slice(7)
+    if (!layoutId) return
+    emit(
+      'change',
+      props.model.map((t, idx) =>
+        idx === i ? { ...t, layoutId, instanceKey: undefined } : t,
+      ),
+    )
+    return
+  }
+  const viewKey = raw
   const def = getView(viewKey)
   emit(
     'change',
     props.model.map((t, idx) =>
-      idx === i ? { ...t, viewKey, instanceKey: def?.mode === 'multi' ? keyList.value[0]?.key ?? null : null } : t,
+      idx === i
+        ? { ...t, layoutId: undefined, viewKey, instanceKey: def?.mode === 'multi' ? keyList.value[0]?.key ?? null : null }
+        : t,
     ),
   )
 }

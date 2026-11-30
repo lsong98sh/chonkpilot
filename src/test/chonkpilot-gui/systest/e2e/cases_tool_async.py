@@ -41,7 +41,7 @@ def _start_call(c, tag):
     end = time.time() + 60
     while time.time() < end:
         tag = str(_h._plain(c.eval(
-            "(()=>{const t=document.querySelector('.chat-session-tag');"
+            "(()=>{const t=document.querySelector('.ws-pane[data-active=true] .chat-session-tag, .ws-body > .panel-inner .chat-session-tag');"
             "return t?(t.getAttribute('title')||t.textContent||''):''})()")) or "")
         if sid in tag:
             break
@@ -131,7 +131,7 @@ def s_tool_async_01(env):
         h = _h.start_gui(port=_h.free_port(), work_dir=_h.tmp_dir("ck-e2e-async-ws-"),
                          home=home, ensure_spec=True,
                          extra_args=("-llm-base=http://127.0.0.1:%d/v1" % env.mock_port,
-                                     "-llm-model=mock-model"))
+                                     "-llm-model=mock-model"), isolated_instance=True)
         c = h.client
         c.wait_ready(120)
         c.req("data-user-config-save", {"data": {
@@ -198,7 +198,7 @@ def s_tool_async_01(env):
                 "msgs": int(_h._plain(c.eval(
                     "document.querySelectorAll('.message-item').length")) or 0),
                 "tag": str(_h._plain(c.eval(
-                    "(()=>{const t=document.querySelector('.chat-session-tag');"
+                    "(()=>{const t=document.querySelector('.ws-pane[data-active=true] .chat-session-tag, .ws-body > .panel-inner .chat-session-tag');"
                     "return t?(t.getAttribute('title')||t.textContent||''):''})()")) or "")})
         # 「可转异步」= 纯图标按钮：须有 svg 且无文字（2026-11-22 文字徽标改图标）。
         env.check("E 工具行「转异步」为纯图标按钮（无文字）",

@@ -10,6 +10,9 @@
       >
         {{ tab.label }}
       </span>
+      <span class="b-tabs-spacer" />
+      <!-- 头部右侧扩展位（页签级元信息，如类型标签）：无内容时零占位 -->
+      <slot name="header-extra" />
     </div>
     <div class="b-tabs-body">
       <slot :name="currentValue" />
@@ -43,6 +46,10 @@ const currentValue = computed(() => props.modelValue || props.tabs?.[0]?.name ||
   border-bottom: 1px solid var(--border, #dee2e6);
   flex-shrink: 0;
   user-select: none;
+}
+
+.b-tabs-spacer {
+  flex: 1;
 }
 
 .b-tabs-item {

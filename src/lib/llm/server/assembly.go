@@ -20,6 +20,7 @@ import (
 	"fmt"
 
 	"github.com/chonkpilot/chonkpilot-data/facade"
+	"github.com/lsong98sh/chonkpilot-agent/policies"
 	"github.com/lsong98sh/chonkpilot-agent/session"
 	hook "github.com/lsong98sh/chonkpilot-plugin-framework/runtime/hook"
 )
@@ -38,7 +39,90 @@ type (
 //
 // 每次调用按当前 `tc.hist` + 本轮已落库消息重新组装；返回 error 时调用方必须走错误终态。
 // 恢复 / 重试轮（forceFull）保持全量拼接，不参与压缩（恢复轮没有可压缩的历史上下文）。
+// buildAssembly 委派压缩策略（默认 = policies.FourStep）；未注入策略时回退旧实现（测试）。
 func (tc *turnCtx) buildAssembly() (session.Result, error) {
+	if tc.compaction == nil {
+		return tc.buildAssemblyLegacy()
+	}
+	ctx := tc.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return tc.compaction.Build(policies.CompactionInput{
+		Context:      ctx,
+		Runtime:      tc,
+		ForceFull:    tc.forceFull,
+		IsSubsession: tc.isSubsession(),
+		MaxContext:   tc.llmMaxContextToken,
+	})
+}
+
+// ── CompactionRuntime（宿主端口实现） ─────────────────────────────
+
+func (tc *turnCtx) BuildFull(force bool) (session.Result, error) {
+	ctx := tc.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r := tc.composer().Build(ctx, session.Request{
+		CurrentTurnID: tc.req.Turn, ForceFull: force, Mode: session.ModeFull,
+	})
+	if r.Err != nil {
+		return session.Result{}, r.Err
+	}
+	return r, nil
+}
+
+func (tc *turnCtx) BuildSimplified() (session.Result, error) {
+	ctx := tc.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r := tc.composer().Build(ctx, session.Request{
+		CurrentTurnID: tc.req.Turn, Mode: session.ModeSimplified,
+	})
+	if r.Err != nil {
+		return session.Result{}, r.Err
+	}
+	return r, nil
+}
+
+func (tc *turnCtx) HistTurns(r session.Result) int { return r.HistTurns() }
+
+func (tc *turnCtx) FirstHistoryTurnID(n int) string { return tc.firstHistoryTurnID(n) }
+
+func (tc *turnCtx) OnSimplified(from string) {
+	if tc.simplified {
+		return
+	}
+	tc.simplified = true
+	tc.simplifiedFrom = from
+	logf("[chonkpilot-server] compress: 已简化历史轮（session=%s turn=%s from=%s）\n",
+		tc.req.Session, tc.req.Turn, from)
+}
+
+func (tc *turnCtx) Summarize(ctx context.Context, full session.Result) error {
+	summary, err := tc.compressHistory(ctx, full)
+	if err != nil {
+		return err
+	}
+	// 压缩结果 = `[system 摘要] + 当前轮`。
+	tc.hist = []ChatMsg{summary}
+	tc.turnTokens = nil
+	tc.simplified, tc.simplifiedFrom, tc.compressed = false, "", true
+	return nil
+}
+
+func (tc *turnCtx) OnCompacted() {}
+
+func (tc *turnCtx) CompactionError(tokens, trigger int) error {
+	return tc.compactionError(tokens, trigger)
+}
+
+func (tc *turnCtx) Logf(format string, args ...any) { logf(format+"\n", args...) }
+
+// buildAssemblyLegacy 是策略未注入时的回退实现（测试/旧构造路径）。
+func (tc *turnCtx) buildAssemblyLegacy() (session.Result, error) {
 	ctx := tc.ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -53,11 +137,15 @@ func (tc *turnCtx) buildAssembly() (session.Result, error) {
 	if full.Err != nil {
 		return session.Result{}, full.Err
 	}
+	// 压缩策略被宿主关闭 → 保留全量（不静默截断）。
+	if tc.compaction != nil && !tc.compaction.Enabled() {
+		return full, nil
+	}
 	if tc.forceFull || full.Usage.Total <= trigger {
 		return full, nil
 	}
 	// 子会话 + 项目未开「压缩子会话」→ 不做简化 / 压缩（既有口径：保留全量，允许厂商超窗兜底）。
-	if tc.isSubsession() && !tc.server.compressSubsessionOn(tc.req.InstanceID) {
+	if tc.isSubsession() && !tc.compactSubsessionsEnabled() {
 		logf("[chonkpilot-server] compress: 子会话未开启压缩 → 跳过四步压缩（session=%s turn=%s tokens=%d trigger=%d）\n",
 			tc.req.Session, tc.req.Turn, full.Usage.Total, trigger)
 		return full, nil
@@ -127,9 +215,31 @@ func (tc *turnCtx) assembly() Assembly {
 }
 
 // compressTriggerTokens 返回本轮实际生效的触发阈值：
-// 显式 `compress_trigger_tokens` > 0 优先；否则最大上下文的 70%（窗口缺省 128000 → 89600）。
+// 优先走注入的压缩策略（默认实现 = agent/policies）；未注入 → 历史内置公式。
 func (tc *turnCtx) compressTriggerTokens() int {
+	if tc.compaction != nil {
+		return tc.compaction.Trigger(tc.llmMaxContextToken)
+	}
 	return effectiveCompressTrigger(tc.compressTrigger, tc.llmMaxContextToken)
+}
+
+// compactSubsessionsEnabled 取「压缩子会话」开关（策略优先）。
+func (tc *turnCtx) compactSubsessionsEnabled() bool {
+	if tc.compaction != nil {
+		return tc.compaction.CompactSubsessions()
+	}
+	return tc.server.compressSubsessionOn(tc.req.InstanceID)
+}
+
+// compactionSettings 由宿主构建默认压缩策略（阈值/比例/话术/子会话），注入本轮。
+func (s *Server) compactionSettings(instanceID string, trigger int) *policies.FourStep {
+	return policies.NewFourStep(policies.CompactionConfig{
+		Enabled:            true,
+		TriggerTokens:      trigger,
+		TriggerRatio:       0.7,
+		Prompt:             s.summaryPrompt(instanceID),
+		CompactSubsessions: s.compressSubsessionOn(instanceID),
+	})
 }
 
 // compactionError 构造 2.4 的明确错误（含 token 实测值与阈值，便于诊断）。
@@ -165,7 +275,13 @@ func (tc *turnCtx) compressHistory(ctx context.Context, full session.Result) (Ch
 	if anchor == "" {
 		return ChatMsg{}, errors.New("context compaction failed: no history turn to compress")
 	}
-	requirement := s.summaryPrompt(tc.req.InstanceID)
+	requirement := ""
+	if tc.compaction != nil {
+		requirement = tc.compaction.Prompt()
+	}
+	if requirement == "" {
+		requirement = s.summaryPrompt(tc.req.InstanceID)
+	}
 	if requirement == "" {
 		return ChatMsg{}, errors.New("context compaction failed: summary prompt is empty (capability/system/summary.md)")
 	}

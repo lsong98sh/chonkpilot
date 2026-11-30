@@ -5,6 +5,7 @@
     class="node-split"
     :class="{ vertical: toolbarVertical }"
     :data-node-id="node.id"
+    :data-layout-id="node.layoutId || undefined"
     :style="node.background ? { background: node.background } : {}"
   >
     <LfBarStrip
@@ -15,6 +16,7 @@
       :background="toolbarDef?.background ?? ''"
       :zone-background="toolbarDef?.zoneBackground ?? {}"
       :default-side-width="120"
+        :size="toolbarDef?.size"
     />
     <LfBarStrip
       v-if="toolbarItems.length && toolbarPos === 'left'"
@@ -24,9 +26,29 @@
       :background="toolbarDef?.background ?? ''"
       :zone-background="toolbarDef?.zoneBackground ?? {}"
       :default-side-width="100"
+        :size="toolbarDef?.size"
     />
     <div class="node-split-body">
-      <LfLayoutSplit :node="node" :depth="depth" :design="design" :selected-id="selectedId" />
+      <!-- 容器内容 = 子布局：递归渲染子布局根（自带 children 被引用覆盖，不再渲染） -->
+      <LfLayoutNodeRenderer
+        v-if="node.layoutId && subRoot"
+        :node="subRoot"
+        :depth="depth + 1"
+        :design="design"
+        :selected-id="selectedId"
+        :layout-chain="subChain"
+      />
+      <div v-else-if="node.layoutId" class="node-ref-missing">
+        {{ refMissingText }}
+      </div>
+      <LfLayoutSplit
+        v-else
+        :node="node"
+        :depth="depth"
+        :design="design"
+        :selected-id="selectedId"
+        :layout-chain="layoutChain"
+      />
     </div>
     <LfBarStrip
       v-if="toolbarItems.length && toolbarPos === 'right'"
@@ -36,6 +58,7 @@
       :background="toolbarDef?.background ?? ''"
       :zone-background="toolbarDef?.zoneBackground ?? {}"
       :default-side-width="100"
+        :size="toolbarDef?.size"
     />
     <LfBarStrip
       v-if="toolbarItems.length && toolbarPos === 'bottom'"
@@ -45,10 +68,18 @@
       :background="toolbarDef?.background ?? ''"
       :zone-background="toolbarDef?.zoneBackground ?? {}"
       :default-side-width="120"
+        :size="toolbarDef?.size"
     />
   </div>
 
-  <LfLayoutLeaf v-else :node="node" :depth="depth" :design="design" :selected-id="selectedId" />
+  <LfLayoutLeaf
+    v-else
+    :node="node"
+    :depth="depth"
+    :design="design"
+    :selected-id="selectedId"
+    :layout-chain="layoutChain"
+  />
 </template>
 
 <script setup>
@@ -57,6 +88,8 @@ import LfLayoutSplit from './LfLayoutSplit.vue'
 import LfLayoutLeaf from './LfLayoutLeaf.vue'
 import LfBarStrip from '../../components/bar/LfBarStrip.vue'
 import { useConfigStore } from '../../stores/config'
+import { useLayoutRefRoot } from '../../composables/layout-ref'
+import { tr } from '../../deps.js'
 
 const props = defineProps({
   /** 布局节点：容器(split) 或 区域(leaf) */
@@ -66,9 +99,12 @@ const props = defineProps({
   design: { type: Boolean, default: false },
   /** 设计态下选中的节点 id */
   selectedId: { type: String, default: '' },
+  /** 已进入的 layoutId 链（防环；正常文档由校验保证无环） */
+  layoutChain: { type: Array, default: () => [] },
 })
 
 const config = useConfigStore()
+const resolveRoot = useLayoutRefRoot(props.design)
 
 /* ── 容器（父容器）也可以挂自定义工具栏 ── */
 const toolbarDef = computed(() => {
@@ -82,6 +118,19 @@ const toolbarPos = computed(() => {
 })
 const toolbarVertical = computed(
   () => toolbarItems.value.length > 0 && (toolbarPos.value === 'left' || toolbarPos.value === 'right'),
+)
+
+/* ── 容器内容 = 子布局（layoutId）── */
+const subChain = computed(() => [...props.layoutChain, props.node.layoutId])
+const subRoot = computed(() => {
+  if (!props.node.layoutId) return null
+  // 环 / 超深：不再进入（渲染占位提示，避免无限递归）
+  if (props.layoutChain.includes(props.node.layoutId)) return null
+  if (props.layoutChain.length >= 32) return null
+  return resolveRoot(props.node.layoutId)
+})
+const refMissingText = computed(() =>
+  tr('container.layoutRefMissing', { layoutId: props.node.layoutId }),
 )
 </script>
 
@@ -110,5 +159,16 @@ const toolbarVertical = computed(
   flex: 1;
   min-width: 0;
   min-height: 0;
+}
+
+.node-ref-missing {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  text-align: center;
+  color: var(--lf-text-weak);
+  font-size: 12px;
 }
 </style>

@@ -138,7 +138,7 @@ test('入口态：不传 count 时行为与改前一致（既有回归口径）'
 
 test('ChatOnlyView：按 kind 分派（群聊 → 展示板），ChatPanel 行保留且参数不变', () => {
   const v = SRC('views/chat/ChatOnlyView.vue')
-  assert.match(v, /<ChatPanel\s+:session-id="sessionId"\s+:chat-only="true"\s*\/>/,
+  assert.match(v, /<ChatPanel[^>]*:session-id="sessionId"[^>]*:chat-only="true"[^>]*:follow-selection="false"/,
     '普通会话 / 单聊仍走 ChatPanel（参数不变）')
   assert.match(v, /<GroupChatBoard\s+:session-id="sessionId"\s*\/>/, '群聊 → GroupChatBoard（绑定 URL 会话）')
   assert.match(v, /isGroupChatKind\(sessionKind\.value\)/, '分派依据 = 会话 kind（data-session-get）')

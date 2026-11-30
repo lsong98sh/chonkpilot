@@ -82,8 +82,24 @@
             </div>
           </div>
           <div class="lf-field">
-            <label>尺寸（{{ current.position === 'left' || current.position === 'right' ? '宽度' : '高度' }} px）</label>
-            <input type="number" min="160" max="1200" :value="current.size" @input="patch({ size: Number($event.target.value) || 360 })" />
+            <label>尺寸（{{ current.position === 'left' || current.position === 'right' ? '宽度' : '高度' }}）</label>
+            <div class="size-input">
+              <input
+                type="number"
+                min="0"
+                step="1"
+                :value="sizeParts(current.size).num"
+                @change="patchSize($event.target.value, sizeParts(current.size).unit)"
+              />
+              <select
+                :value="sizeParts(current.size).unit"
+                @change="patchSize(sizeParts(current.size).num, $event.target.value)"
+              >
+                <option value="px">px</option>
+                <option value="em">em</option>
+                <option value="rem">rem</option>
+              </select>
+            </div>
           </div>
           <div class="lf-field inline">
             <label>
@@ -124,16 +140,30 @@
             <p class="tip">左右两侧会以「仅图标」的紧凑竖直工具条呈现。</p>
           </div>
 
-          <div class="group-title">抽屉内容（view，可多个 → 抽屉内标签页）</div>
-          <LfTabsEditor
-            :model="current.tabs ?? []"
-            allowed-any
-            host-node-id="drawer"
-            :slot="{ prefix: `drawer:${current.id}`, label: `抽屉「${current.label}」` }"
-            title="抽屉内容"
-            empty-text="抽屉至少需要一个内容 view。"
-            @change="(tabs) => setTabs(tabs)"
-          />
+          <div class="group-title">内容来源</div>
+          <div class="lf-field">
+            <label>抽屉内容</label>
+            <select :value="current.layoutId ?? ''" @change="onLayoutRef($event.target.value)">
+              <option value="">内容 view（可多个 → 抽屉内标签页）</option>
+              <option v-for="l in layoutOptions" :key="l.id" :value="l.id">
+                {{ l.name }}（{{ l.id }}）
+              </option>
+            </select>
+            <p class="tip">选择子布局后，整个抽屉体渲染该布局根（不再有抽屉内页签）。</p>
+          </div>
+
+          <template v-if="!current.layoutId">
+            <div class="group-title">抽屉内容（view，可多个 → 抽屉内标签页）</div>
+            <LfTabsEditor
+              :model="current.tabs ?? []"
+              allowed-any
+              host-node-id="drawer"
+              :slot="{ prefix: `drawer:${current.id}`, label: `抽屉「${current.label}」` }"
+              title="抽屉内容"
+              empty-text="抽屉至少需要一个内容 view。"
+              @change="(tabs) => setTabs(tabs)"
+            />
+          </template>
         </template>
       </div>
     </section>
@@ -147,7 +177,8 @@ import LfIconPicker from '../../components/icon/LfIconPicker.vue'
 import { useConfigStore } from '../../stores/config'
 import { useEditStore } from '../../stores/edit'
 import { TOOLBAR_POSITIONS } from '../../utils/regions'
-import { addDrawer, selectDrawer, moveDrawer, removeDrawer } from '../../stores/actions'
+import { sizeParts as exprParts, sizeFromParts as exprFromParts } from '../../utils/cssSize'
+import { addDrawer, selectDrawer, moveDrawer, removeDrawer, setDrawerLayoutRef } from '../../stores/actions'
 
 const config = useConfigStore()
 const edit = useEditStore()
@@ -196,6 +227,27 @@ function selectPosition(value) {
 
 function setTabs(tabs) {
   patch({ tabs })
+}
+
+/** 尺寸表达式（px / em / rem） */
+function sizeParts(v) {
+  return exprParts(v)
+}
+
+function patchSize(num, unit) {
+  const v = exprFromParts(num, unit)
+  if (v === null) return
+  patch({ size: v })
+}
+
+/* ── 内容来源 = 子布局 ── */
+const layoutOptions = computed(() =>
+  Object.entries(config.draft.layouts ?? {}).map(([id, entry]) => ({ id, name: entry?.name || id })),
+)
+
+function onLayoutRef(layoutId) {
+  if (!current.value) return
+  setDrawerLayoutRef(current.value.id, layoutId || '')
 }
 </script>
 

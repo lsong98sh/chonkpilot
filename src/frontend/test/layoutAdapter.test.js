@@ -68,7 +68,19 @@ after(() => {
 /* ═══════════════ ① 区块注册表（§3.4 · P3①） ═══════════════ */
 
 /** 布局区块（区域 / 抽屉内容）*/
-const LAYOUT_VIEWS = ['explorer', 'preview', 'chat', 'session-tree', 'session-chat', 'task-detail', 'dsl-steps']
+const LAYOUT_VIEWS = [
+  'workspace', 'filetree', 'sessions', 'memory', 'extensions',
+  // 扩展区 5 个独立视图（v10，由 extension-layout 子布局承载）
+  'ext-resource', 'ext-skill', 'ext-tool', 'ext-prompt', 'ext-agent',
+  'preview', 'chat', 'session-tree', 'session-chat', 'task-detail', 'dsl-steps',
+]
+
+/** 叶子引用的 viewKey（单容器 1 个；fixed/free tabs 为全部页签）。 */
+function leafViewKeys(leaf) {
+  if (!leaf) return []
+  if (leaf.view?.viewKey) return [leaf.view.viewKey]
+  return (leaf.tabs || []).map((t) => t.viewKey).filter(Boolean)
+}
 /** 栏视图条目（UILAYOUT-1 §7 P4① / 裁决 2：实时 / 条件 / 动态项）
  *  注：`index-badge` 已随 PLUGIN-UI-2 归插件（codegraph 的 `ui.statusbar[].view=badge`），不再是内置 view。*/
 const BAR_VIEWS = [
@@ -212,22 +224,25 @@ test('③ 默认文档 = 现布局等价结构（row[column[row[explorer|preview
   const [left, right] = doc.layout.children
   assert.equal(left.direction, 'column')
   assert.deepEqual(
-    left.children.map((c) => c.children.map((l) => l.view.viewKey)),
+    left.children.map((c) => c.children.map((l) => leafViewKeys(l))),
     [
-      ['explorer', 'preview'],
-      ['session-tree', 'session-chat'],
+      [['workspace', 'filetree', 'sessions', 'memory', 'extensions'], ['preview']],
+      [['session-tree'], ['session-chat']],
     ],
   )
   assert.equal(right.view.viewKey, 'chat')
   // 所有引用都在注册表内（否则渲染占位 / 校验报错）
   const refs = []
   const walk = (n) => {
-    if (n.type === 'leaf') refs.push(n.view?.viewKey)
+    if (n.type === 'leaf') refs.push(...leafViewKeys(n))
     ;(n.children || []).forEach(walk)
   }
   walk(doc.layout)
-  // 布局区域只用 5 个区块（task-detail / dsl-steps 留给抽屉 / 自由页签；栏视图条目不在布局里）
-  assert.deepEqual(refs.filter(Boolean).sort(), ['chat', 'explorer', 'preview', 'session-chat', 'session-tree'].sort())
+  // 左侧导航 5 视图 + 主区（task-detail / dsl-steps 留给抽屉 / 自由页签；栏视图条目不在布局里）
+  assert.deepEqual(
+    refs.filter(Boolean).sort(),
+    ['workspace', 'filetree', 'sessions', 'memory', 'extensions', 'chat', 'preview', 'session-chat', 'session-tree'].sort(),
+  )
   assert.equal(EXPECTED_VIEWS.includes(refs.find((k) => k && !VIEW_DEFINITIONS.some((d) => d.key === k))), false)
   // 每个容器占比和 = 1；区域尺寸约束合法（min ≤ max）
   const check = (n) => {
@@ -279,7 +294,15 @@ test('③ 默认文档：五区结构 + 默认栏 / 抽屉（legacy 迁移已删
   const doc = defaultLayoutDoc()
   // row [ column [ row[explorer|preview], row[session-tree|session-chat] ] | chat ]
   const leftCol = doc.layout.children[0]
-  assert.equal(leftCol.children[0].children[0].view.viewKey, 'explorer')
+  const leftNav = leftCol.children[0].children[0]
+  assert.equal(leftNav.kind, 'fixed-tabs', '左侧导航 = 固定 tab 容器')
+  assert.deepEqual(
+    (leftNav.tabs || []).map((t) => t.viewKey),
+    ['workspace', 'filetree', 'sessions', 'memory', 'extensions'],
+  )
+  assert.equal(leftNav.tabsClosable, false)
+  assert.equal(leftNav.tabsMenu, false)
+  assert.equal(leftNav.compactLabels, true)
   assert.equal(leftCol.children[0].children[1].view.viewKey, 'preview')
   assert.equal(leftCol.children[1].children[0].view.viewKey, 'session-tree')
   assert.equal(leftCol.children[1].children[1].view.viewKey, 'session-chat')
@@ -320,6 +343,34 @@ test('③ v8 迁移：在「配置」后插入「待办」，保留用户自定�
   noSettings.topToolbar.items = noSettings.topToolbar.items.filter((it) => it.id !== 'tb_todo' && it.id !== 'tb_settings')
   const appended = migrateDoc(noSettings)
   assert.equal(appended.topToolbar.items.at(-1).id, 'tb_todo')
+})
+
+// v9（2026-11-28）：旧 explorer 单叶 → 左侧 5 页签 fixed-tabs（保留 id / 尺寸）。
+test('③ v9 迁移：explorer 单叶就地改成 5 页签固定容器（保留 id/min/max）', () => {
+  const doc = defaultLayoutDoc()
+  doc.version = 8
+  const leaf = doc.layout.children[0].children[0].children[0]
+  leaf.kind = 'single'
+  leaf.view = { viewKey: 'explorer', instanceKey: null }
+  delete leaf.tabs
+  delete leaf.tabsClosable
+  delete leaf.tabsMenu
+  delete leaf.compactLabels
+  leaf.minWidth = 210
+  leaf.maxWidth = 520
+
+  const out = migrateDoc(doc)
+  const got = out.layout.children[0].children[0].children[0]
+  assert.equal(got.id, leaf.id, '保留区域 id')
+  assert.equal(got.minWidth, 210)
+  assert.equal(got.maxWidth, 520)
+  assert.equal(got.kind, 'fixed-tabs')
+  assert.equal(got.view, undefined)
+  assert.deepEqual(got.tabs.map((t) => t.viewKey),
+    ['workspace', 'filetree', 'sessions', 'memory', 'extensions'])
+  assert.equal(got.tabsClosable, false)
+  assert.equal(got.tabsMenu, false)
+  assert.equal(got.compactLabels, true)
 })
 
 test('③ parseFreeDoc / extractFreeDoc：合法解析、非法回落 null（§6 不静默丢库）', () => {
@@ -420,8 +471,8 @@ test('⑤ main.js：theme.css 在宿主 global.css 之后；引擎装配在 pini
 test('⑤ MainLayout：唯一容器形态（legacy 分支已删除）', () => {
   const ml = SRC('views/layout/MainLayout.vue')
   assert.match(ml, /<ChonkLayout \/>/, '容器装配点')
-  assert.match(ml, /<ChonkTopBar \/>/, '顶栏外壳')
-  assert.match(ml, /<ChonkStatusBar \/>/, '状态栏外壳')
+  assert.match(ml, /<ChonkTopBar\s/, '顶栏外壳')
+  assert.match(ml, /<ChonkStatusBar\s/, '状态栏外壳')
   assert.match(ml, /<LfDrawerHost \/>/, '容器运行期外壳：具名抽屉')
   assert.match(ml, /<LfContentSettingsDialog \/>/, '容器运行期外壳：内容设置编辑器')
   assert.match(ml, /<LfViewPool \/>/, '运行时视图池（WIN-027）')
@@ -522,9 +573,9 @@ test('⑥ 集成：注册表 + 默认文档 → 引擎装配成功、渲染树�
   }
   walk(tree)
   assert.deepEqual(
-    leaves.map((l) => l.view.viewKey).sort(),
-    ['chat', 'explorer', 'preview', 'session-chat', 'session-tree'],
-    '默认文档的 5 个区块都能被注册表解析',
+    leaves.flatMap((l) => leafViewKeys(l)).sort(),
+    ['chat', 'extensions', 'filetree', 'memory', 'preview', 'session-chat', 'session-tree', 'sessions', 'workspace'],
+    '默认文档的 9 个 view 都能被注册表解析',
   )
   assert.deepEqual(engine.state.config.validate(), [], '默认文档必须通过保存前校验（引用/单例/尺寸）')
   assert.equal(engine.editing, false)

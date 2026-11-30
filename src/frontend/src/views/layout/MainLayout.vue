@@ -3,7 +3,7 @@
     <SplitPanel direction="vertical" :gap="0" :panes="outerConfig">
       <template #pane-0>
         <!-- 顶栏由 `layout.free` 的 topToolbar 条目渲染（含窗口控件固定右端） -->
-        <ChonkTopBar />
+        <ChonkTopBar @thickness="onTopThickness" />
       </template>
       <template #pane-1>
         <!-- 自由布局容器（唯一形态；legacy 硬编码布局已于 UILAYOUT-2-A 删除） -->
@@ -11,7 +11,7 @@
       </template>
       <template #pane-2>
         <!-- 状态栏由 `layout.free` 的 statusbar 条目渲染 -->
-        <ChonkStatusBar />
+        <ChonkStatusBar @thickness="onStatusThickness" />
       </template>
     </SplitPanel>
 
@@ -29,7 +29,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { SplitPanel } from '@ckfw/components/split/index.js'
 import WindowResizeHandles from '@ckfw/components/shell/WindowResizeHandles.vue'
 import { loadInitDataPrefetched } from '../../api/file'
@@ -52,16 +52,37 @@ import LfViewPool from '@ckfw/layout-free/components/layout/LfViewPool.vue'
 import { getLayoutEngine, getLayoutPersist } from '@ckfw/layout/index.js'
 import { useProfileStore } from '@ckfw/layout/profiles.js'
 import { extractFreeDoc, toFreeString } from '@ckfw/layout/persist.js'
+import { barThicknessPx } from '@ckfw/layout-free/utils/cssSize'
 import { localizeBarLabels } from '../../layout/barLabels.js'
+import { installLeftTabs } from '../../layout/leftTabs.js'
+import { installAreaToggles } from '../../layout/areaToggles.js'
+import { installWorkspaceFeedback } from '../../layout/workspaceFeedback.js'
+import { installLayoutMq } from '../../layout/layoutMq.js'
 
 // ── 外壳尺寸（顶栏 / 状态栏固定高）────────────────────────────
 const TOOLBAR_H = readRootPx('--toolbar-height', FALLBACK_TOOLBAR_HEIGHT)
 const STATUSBAR_H = readRootPx('--statusbar-height', FALLBACK_STATUSBAR_HEIGHT)
 
+/* 顶栏 / 状态栏厚度（v10）：配置里的 `size` 支持 px/em/rem/auto/fit-content。
+   auto = 主题默认；fit-content = 由栏实测后回抛（@thickness）。 */
+const engineBoot = getLayoutEngine()
+const topH = ref(engineBoot ? barThicknessPx(engineBoot.renderBar('topToolbar').size, TOOLBAR_H) : TOOLBAR_H)
+const statusH = ref(engineBoot ? barThicknessPx(engineBoot.renderBar('statusbar').size, STATUSBAR_H) : STATUSBAR_H)
+
+function onTopThickness(px) {
+  const h = Math.round(Number(px))
+  if (Number.isFinite(h) && h > 0 && h !== topH.value) topH.value = h
+}
+
+function onStatusThickness(px) {
+  const h = Math.round(Number(px))
+  if (Number.isFinite(h) && h > 0 && h !== statusH.value) statusH.value = h
+}
+
 const outerConfig = computed(() => [
-  { id: 'toolbar', size: TOOLBAR_H, resizable: false },
+  { id: 'toolbar', size: topH.value, resizable: false },
   { id: 'content', flex: true },
-  { id: 'statusbar', size: STATUSBAR_H, resizable: false },
+  { id: 'statusbar', size: statusH.value, resizable: false },
 ])
 
 // ── 启动恢复：`gui.init-data` 的 `layout.free` 文档 → 灌进布局域 store ──
@@ -133,9 +154,15 @@ onMounted(() => {
   _mqUnsubs.push(mq.on(EventNames.scenarioOpen, handleOpenScenario))
   // 向导自动弹出（project_spec.md 缺失）：由瘦插件发布 agent-wizard → 打开向导
   _mqUnsubs.push(mq.on(EventNames.agentWizard, handleAgentWizard))
-  // 会话入口（工具栏 Sessions 按钮）→ 切到左侧导航「工作区」页签（多 workdir 后会话挂在
-  // 项目工作区树下；原「会话」一级段已撤，见 ExplorerPane 头注）
-  _mqUnsubs.push(mq.on(EventNames.sessionsOpen, () => mq.emit(EventNames.filetreeModeSelect, { mode: 'workspaces' })))
+  // 左侧固定页签：既有 filetree-mode-select / sessions-open / filetree-mode-toggle
+  // → 激活对应 tab（workspace / filetree / sessions / memory / extensions）。
+  _mqUnsubs.push(installLeftTabs())
+  // 旧「区域显隐」主题（chat/filetree/tasks-toggle）→ 布局机制 toggleAreaVisible。
+  _mqUnsubs.push(installAreaToggles())
+  // workspace-action 失败提示（v-mq 触发不 await → 失败由定向事件回源窗口）。
+  _mqUnsubs.push(installWorkspaceFeedback())
+  // 布局控制面（layout v10）：MQ → 页签 / 显隐 / 抽屉 / 菜单 / 命令（作用域 instance）
+  _mqUnsubs.push(installLayoutMq())
 
   // 启动恢复：LoadInitData 返回 layout / ui；应用前已做窗口关系校验。
   // locale：localStorage（getInitialLocale 同步初始化）优先，缺失时用 DB

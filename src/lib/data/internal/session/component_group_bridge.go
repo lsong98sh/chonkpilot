@@ -6,7 +6,7 @@ package session
 import (
 	"github.com/chonkpilot/chonkpilot-data"
 	"github.com/chonkpilot/chonkpilot-data/facade"
-	"github.com/lsong98sh/chonkpilot-agent/session/component"
+	sessioncomponent "github.com/chonkpilot/chonkpilot-data/internal/sessioncomponent"
 )
 
 // componentGroupParticipantsLoad 是 `groupParticipantsLoad` 的组件版。
@@ -15,7 +15,7 @@ func (s *Service) componentGroupParticipantsLoad(prj *data.DB, sessionID string)
 	if err != nil {
 		return nil, err
 	}
-	list, err := comp.GroupParticipantsLoad(component.GroupParticipantsLoadCmd{SessionID: sessionID})
+	list, err := comp.GroupParticipantsLoad(sessioncomponent.GroupParticipantsLoadCmd{SessionID: sessionID})
 	if err != nil {
 		return nil, err
 	}
@@ -34,13 +34,13 @@ func (s *Service) componentGroupParticipantsSave(prj *data.DB, req facade.GroupP
 	if err != nil {
 		return err
 	}
-	list := make([]component.GroupParticipant, 0, len(req.List))
+	list := make([]sessioncomponent.GroupParticipant, 0, len(req.List))
 	for _, p := range req.List {
-		list = append(list, component.GroupParticipant{
+		list = append(list, sessioncomponent.GroupParticipant{
 			SessionID: req.SessionID, Agent: p.Agent, Role: p.Role, Seq: p.Seq,
 		})
 	}
-	return comp.GroupParticipantsSave(component.GroupParticipantsSaveCmd{SessionID: req.SessionID, List: list})
+	return comp.GroupParticipantsSave(sessioncomponent.GroupParticipantsSaveCmd{SessionID: req.SessionID, List: list})
 }
 
 // componentGroupRoundTargetsLoad 是 `groupRoundTargetsLoad` 的组件版。
@@ -49,7 +49,7 @@ func (s *Service) componentGroupRoundTargetsLoad(prj *data.DB, sessionID string,
 	if err != nil {
 		return nil, err
 	}
-	list, err := comp.GroupRoundTargetsLoad(component.GroupRoundTargetsLoadCmd{SessionID: sessionID, Round: round})
+	list, err := comp.GroupRoundTargetsLoad(sessioncomponent.GroupRoundTargetsLoadCmd{SessionID: sessionID, Round: round})
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +66,7 @@ func (s *Service) componentGroupRoundTargetsSave(prj *data.DB, req facade.GroupR
 	if err != nil {
 		return err
 	}
-	return comp.GroupRoundTargetsSave(component.GroupRoundTargetsSaveCmd{
+	return comp.GroupRoundTargetsSave(sessioncomponent.GroupRoundTargetsSaveCmd{
 		SessionID: req.SessionID, Round: req.Round, Agents: req.Agents,
 	})
 }

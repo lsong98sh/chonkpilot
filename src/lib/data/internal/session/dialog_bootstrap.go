@@ -98,13 +98,17 @@ func (s *Service) sessionEnsureProvisionDialog(prj *data.DB, req facade.SessionE
 // C12（SANDBOX-WRITE-1 P4）：缺省**排除 `kind = crontab`** 的对话 —— 定时任务的顶层对话只在
 // crontab 插件的任务详情页查看，不进用户会话列表。G-99：插件配置
 // `plugins.crontab.show-in-session-list` 为 true 时一并返回（由 SessionList 传入）。
-func (s *Service) sessionListDialogs(prj *data.DB, includeCrontab bool) ([]facade.Session, error) {
+// includeArchived=false（缺省）时过滤 `archived_at` 非空的对话（旧列表行为不变）。
+func (s *Service) sessionListDialogs(prj *data.DB, includeCrontab, includeArchived bool) ([]facade.Session, error) {
 	rows, err := sessionstore.ListVisibleDialogs(prj, includeCrontab)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]facade.Session, 0, len(rows))
 	for _, r := range rows {
+		if !includeArchived && r.ArchivedAt != "" {
+			continue
+		}
 		mainID := r.MainSessionID
 		if mainID == "" {
 			mainID = mainSessionIDOf(prj, r.DialogID) // 目录行缺主会话 id → 开库兜底
@@ -113,12 +117,17 @@ func (s *Service) sessionListDialogs(prj *data.DB, includeCrontab bool) ([]facad
 			}
 		}
 		out = append(out, facade.Session{
-			ID:           mainID,
-			DialogID:     r.DialogID,
-			Title:        r.Title,
-			Kind:         r.Kind,
-			UpdatedAt:    r.UpdatedAt,
-			NotifyUnread: r.NotifyAt != "" && r.NotifyAt > r.NotifyReadAt,
+			ID:             mainID,
+			DialogID:       r.DialogID,
+			Title:          r.Title,
+			Kind:           r.Kind,
+			UpdatedAt:      r.UpdatedAt,
+			NotifyUnread:   r.NotifyAt != "" && r.NotifyAt > r.NotifyReadAt,
+			Pinned:         r.PinnedAt != "",
+			Archived:       r.ArchivedAt != "",
+			LastStatus:     r.LastStatus,
+			IdleUnread:     r.IdleAt != "" && r.IdleAt > r.IdleReadAt,
+			UserActivityAt: r.UserActivityAt,
 		})
 	}
 	return out, nil
@@ -131,11 +140,18 @@ func (s *Service) latestDialogSession(prj *data.DB) (sessionID, dialogID string)
 	if err != nil || len(rows) == 0 {
 		return "", ""
 	}
-	mainID := rows[0].MainSessionID
-	if mainID == "" {
-		mainID = mainSessionIDOf(prj, rows[0].DialogID)
+	// 归档对话不参与「当前活动会话」缺省回落（归档 = 用户明确移出工作区）。
+	for _, r := range rows {
+		if r.ArchivedAt != "" {
+			continue
+		}
+		mainID := r.MainSessionID
+		if mainID == "" {
+			mainID = mainSessionIDOf(prj, r.DialogID)
+		}
+		return mainID, r.DialogID
 	}
-	return mainID, rows[0].DialogID
+	return "", ""
 }
 
 // mainSessionIDOf 读对话库内主会话 id（库缺失 / 无主会话 → 空）。

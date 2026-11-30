@@ -74,14 +74,33 @@ const (
 	staleSettle = 50 * time.Millisecond
 )
 
-// SocketDir 返回实例 socket 目录：`%LOCALAPPDATA%\chonkpilot\instance`
-// （无 LOCALAPPDATA → 系统临时目录下的同名子目录）。
+// SocketDir 返回**按用户**的实例目录（`%LOCALAPPDATA%\chonkpilot\instance`；
+// 无 LOCALAPPDATA → 系统临时目录）。需要**整机级**单例时用 [GlobalPath]。
 func SocketDir() string {
 	base := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
 	if base == "" {
 		base = os.TempDir()
 	}
 	return filepath.Join(base, "chonkpilot", dirName)
+}
+
+// GlobalPath 返回**整机级**单例 socket 路径：不随用户、HOME、数据根或 work-dir 变化。
+//
+//   - Windows：`%ProgramData%\chonkpilot\ipc\global.sock`（ProgramData 机器级共享；
+//     标准用户可在其下创建目录/文件）；
+//   - 其它平台：`<tmp>/chonkpilot/ipc/global.sock`（/tmp 为机器共享）。
+//
+// `CHONKPILOT_INSTANCE_DIR` 可显式覆盖目录（**仅测试隔离**：需要并行/多实例的用例
+// 各自指向临时目录；生产不得设置，否则绕过整机单例）。
+func GlobalPath() string {
+	if dir := strings.TrimSpace(os.Getenv("CHONKPILOT_INSTANCE_DIR")); dir != "" {
+		return filepath.Join(dir, "global.sock")
+	}
+	base := strings.TrimSpace(os.Getenv("ProgramData"))
+	if base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "chonkpilot", "ipc", "global.sock")
 }
 
 // Path 返回某数据根对应的实例 socket 路径（空数据根 → `global.sock`）。
@@ -189,7 +208,16 @@ func (i *Instance) Close() error {
 // 自动释放（Windows LockFileEx / Unix flock），因此「锁被占用」= 对方进程活着，
 // 即使其 socket 暂时不可 dial 也只能等待/判重，绝不能回收。
 func Acquire(dataRoot string) (*Instance, error) {
-	p := Path(dataRoot)
+	return acquirePath(Path(dataRoot))
+}
+
+// AcquireGlobal 取得**整机级**单例（不随用户 HOME/数据根/--work-dir 变化）。
+// 已有实例 → ErrAlreadyRunning；设施故障 → 其它 error（fail-closed）。
+func AcquireGlobal() (*Instance, error) {
+	return acquirePath(GlobalPath())
+}
+
+func acquirePath(p string) (*Instance, error) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, fmt.Errorf("singleinstance: 创建实例目录失败: %w", err)
 	}
@@ -289,7 +317,15 @@ func dialOK(p string) bool {
 // Send 把控制命令发给同一数据根的**既有实例**；连接不上（无实例 / socket 残留）→ error。
 // 调用方拿到 nil 即可退出（命令已交付）。
 func Send(dataRoot string, cmd Command) error {
-	p := Path(dataRoot)
+	return sendPath(Path(dataRoot), cmd)
+}
+
+// SendGlobal 向整机级单例发送命令（配合 [AcquireGlobal]）。
+func SendGlobal(cmd Command) error {
+	return sendPath(GlobalPath(), cmd)
+}
+
+func sendPath(p string, cmd Command) error {
 	c, err := net.DialTimeout("unix", p, dialTimeout)
 	if err != nil {
 		return fmt.Errorf("singleinstance: 连接既有实例失败: %w", err)

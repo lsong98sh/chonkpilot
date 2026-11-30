@@ -7,29 +7,59 @@
     :empty-text="tr('container.fixedTabsEmpty')"
     ctx-scope="fixed"
     :ctx-owner-id="nodeId"
+    :allow-close="tabsClosable"
+    :allow-menu="tabsMenu"
+    :adaptive-labels="compactLabels"
+    :label-mode="tabLabelMode"
     @activate="onActivate"
     @close="onClose"
     @move-front="onMoveFront"
     @toggle-pin="onTogglePin"
     @close-mode="onCloseMode"
   >
-    <!-- 保活（§3.11）：**全部标签页都渲染**，仅用 v-show 控制可见 —— 切标签不卸载，
+    <!-- 保活（§3.11）：**已激活过的标签页都保持挂载**，仅用 v-show 控制可见 —— 切标签不卸载，
          区块身份（会话 / 流式 / 页签集合）不因切换而丢失。
-         key 用 `viewKey|instanceKey` 稳定标识（不含下标）：增删标签只影响被删的那个。 -->
-    <div v-for="(t, i) in tabs" :key="tabKey(t)" v-show="i === activeIndex" class="pane">
-      <LfViewHost :view-ref="viewRefOf(t)" :design="design" />
-    </div>
+         lazyTabs（v10）：**首次激活前不挂载**（扩展区 5 棵知识树不必在启动时全部取数）；
+         激活后进入保活集合，之后切换不再卸载。
+         key 用 `tabKeyOf` 稳定标识（不含下标）：增删标签只影响被删的那个。 -->
+    <template v-for="(t, i) in tabs" :key="tabKey(t)">
+      <div
+        v-if="isActivated(t, i)"
+        v-show="i === activeIndex"
+        class="pane"
+        :data-tab-key="tabKey(t)"
+        :data-view-key="t.viewKey"
+        :data-tab-layout-id="t.layoutId || undefined"
+      >
+      <!-- 页签内容 = 子布局（layoutId）：递归渲染子布局根 -->
+      <LfLayoutNodeRenderer
+        v-if="t.layoutId && subRootOf(t)"
+        :node="subRootOf(t)"
+        :depth="1"
+        :design="design"
+        :layout-chain="chainOf(t)"
+      />
+      <div v-else-if="t.layoutId" class="pane pane-ref-missing">
+        {{ tr('container.layoutRefMissing', { layoutId: t.layoutId }) }}
+      </div>
+      <LfViewHost v-else :view-ref="viewRefOf(t)" :design="design" />
+      </div>
+    </template>
     <div v-if="!tabs.length" class="pane pane-empty">{{ tr('container.fixedTabsEmptyHint') }}</div>
   </LfTabbedContainer>
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, onMounted, onUpdated, ref } from 'vue'
 import LfTabbedContainer from '../components/tabs/LfTabbedContainer.vue'
 import LfViewHost from './LfViewHost.vue'
+import LfLayoutNodeRenderer from '../components/layout/LfLayoutNodeRenderer.vue'
 import { viewIcon, viewLabel } from '../config/views'
+import { useConfigStore } from '../stores/config'
 import { useRuntimeStore } from '../stores/runtime'
 import { closeTab, closeTabsMode, moveTabFront, setFixedTab, toggleTabPin } from '../stores/actions'
+import { tabKeyOf } from '../utils/regions'
+import { useLayoutRefRoot } from '../composables/layout-ref'
 import { tr } from '../deps.js'
 
 const props = defineProps({
@@ -41,21 +71,63 @@ const props = defineProps({
   tabPosition: { type: String, default: 'top' },
   /** 设计态（只读渲染内部 view） */
   design: { type: Boolean, default: false },
+  /** 容器级关闭开关（false = 固定导航页签）；缺省 true 保持既有行为 */
+  tabsClosable: { type: Boolean, default: true },
+  /** 容器级页签右键菜单开关；缺省 true 保持既有行为 */
+  tabsMenu: { type: Boolean, default: true },
+  /** 自适应标签文字（放不下文字→只显图标）；缺省 false 保持既有行为 */
+  compactLabels: { type: Boolean, default: false },
+  /** 懒挂载：首次激活前不挂载（激活后保活）；v10 */
+  lazyTabs: { type: Boolean, default: false },
+  /** 标签显示模式：both / icon / text（v10） */
+  tabLabelMode: { type: String, default: 'both' },
+  /** 已进入的 layoutId 链（子布局引用防环） */
+  layoutChain: { type: Array, default: () => [] },
 })
 
 const runtime = useRuntimeStore()
+const config = useConfigStore()
+const resolveRoot = useLayoutRefRoot(props.design)
+
+/* ── 懒挂载（lazyTabs）：首次激活前不挂载；激活后保持挂载（保活） ── */
+const activated = ref(new Set())
+
+function isActivated(t, i) {
+  if (!props.lazyTabs) return true
+  return i === activeIndex.value || activated.value.has(tabKey(t))
+}
+
+function rememberActive() {
+  const t = props.tabs[activeIndex.value]
+  if (!t) return
+  const key = tabKey(t)
+  if (activated.value.has(key)) return
+  const next = new Set(activated.value)
+  next.add(key)
+  activated.value = next
+}
+
+onMounted(rememberActive)
+onUpdated(rememberActive)
 
 /**
- * 标签页的**稳定标识**：`viewKey|instanceKey`，不含数组下标。
- *
- * ⚠️ 刻意不用下标：以前 key 是 `${viewKey}-${instanceKey}-${index}`，
- * 一旦在中间插入 / 删除标签页，后面所有标签的 key 全部平移 ——
- * 而运行时激活项与右键菜单 payload 都按 key 传递，
- * 结果就是「在 A 前面插入新标签 → 当前激活的内容莫名换成新标签」。
- * 用稳定 key 后，增删只影响「被删掉的那个」，其余标签身份不变。
+ * 标签页的**稳定标识**：view → `viewKey|instanceKey`；子布局 → `layout:<id>`。
+ * ⚠️ 刻意不用下标：下标会在编辑期增删标签时平移，导致「激活的内容莫名换掉」。
  */
 function tabKey(t) {
-  return `${t.viewKey}|${t.instanceKey ?? ''}`
+  return tabKeyOf(t)
+}
+
+/** 子布局页签的渲染根（缺引用 / 成环 → null，渲染占位） */
+function subRootOf(t) {
+  if (!t?.layoutId) return null
+  if (props.layoutChain.includes(t.layoutId)) return null
+  if (props.layoutChain.length >= 32) return null
+  return resolveRoot(t.layoutId)
+}
+
+function chainOf(t) {
+  return [...props.layoutChain, t.layoutId]
 }
 
 /** 视图引用（含 `params`：区块需要的参数经它传给适配壳，§3.4） */
@@ -63,10 +135,30 @@ function viewRefOf(t) {
   return { viewKey: t.viewKey, instanceKey: t.instanceKey ?? null, label: t.label, params: t.params }
 }
 
+/**
+ * 页签显示名：优先 tab.label；有 viewKey（身份，如左侧导航「扩展」）→ 视图名；
+ * 纯子布局页签（无 viewKey）→ 布局名（用户可在布局库里改名）。
+ */
+function labelOf(t) {
+  if (t.label) return t.label
+  if (t.viewKey) return viewLabel(t.viewKey)
+  return t.layoutId ? layoutName(t.layoutId) : ''
+}
+
+function iconOf(t) {
+  if (t.viewKey) return viewIcon(t.viewKey)
+  return t.layoutId ? 'layout-template' : ''
+}
+
+function layoutName(layoutId) {
+  const doc = props.design ? config.draft : config.live
+  return doc.layouts?.[layoutId]?.name || layoutId
+}
+
 /** 运行时记录的激活 key（老配置里可能是数字下标 → 兜底解析成稳定 key） */
 const activeKeyStored = computed(() => {
   const raw = runtime.activeFixedTab[props.nodeId]
-  if (typeof raw === 'string' && raw.includes('|')) return raw
+  if (typeof raw === 'string' && (raw.includes('|') || raw.startsWith('layout:'))) return raw
   const i = Number(raw)
   if (Number.isInteger(i) && i >= 0) return props.tabs[i] ? tabKey(props.tabs[i]) : ''
   return ''
@@ -86,20 +178,27 @@ const activeIndex = computed(() => {
  */
 
 const tabModels = computed(() =>
-  props.tabs.map((t, i) => ({
+  props.tabs.map((t) => ({
     key: tabKey(t),
-    label: t.label || viewLabel(t.viewKey),
-    icon: viewIcon(t.viewKey),
+    label: labelOf(t),
+    icon: iconOf(t),
     instanceKey: t.instanceKey,
+    viewKey: t.viewKey,
+    layoutId: t.layoutId,
     pinned: t.pinned === true,
-    title: `${t.label || viewLabel(t.viewKey)}${t.instanceKey ? ` · ${t.instanceKey}` : ''}`,
-    closable: t.pinned !== true,
+    title: `${labelOf(t)}${t.instanceKey ? ` · ${t.instanceKey}` : ''}`,
+    closable: props.tabsClosable !== false && t.pinned !== true,
   })),
 )
 
 /* ── 内联动作（G-89：同进程交互不走 mq）── */
 function onActivate(tab) {
   setFixedTab(props.nodeId, tab.key)
+  if (props.lazyTabs) {
+    const next = new Set(activated.value)
+    next.add(tab.key)
+    activated.value = next
+  }
 }
 function onClose(tab) {
   closeTab({ scope: 'fixed', ownerId: props.nodeId, key: tab.key })
@@ -141,6 +240,13 @@ const activeKey = computed(() => {
   justify-content: center;
   height: 100%;
   padding: 20px;
+  text-align: center;
+  color: var(--lf-text-weak);
+  font-size: 12px;
+}
+
+.pane-ref-missing {
+  padding: 12px;
   text-align: center;
   color: var(--lf-text-weak);
   font-size: 12px;

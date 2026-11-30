@@ -20,6 +20,7 @@ import {
   DataSessionGroupParticipantsLoadKeys,
   SubchatContinueKeys,
 } from '../events/msgkeys.js'
+import { withSessionScope } from '../api/session'
 
 /**
  * 读某群聊的**参与者名单 + 角色**（61 §3.1 `data-session-group-participants-load`）。
@@ -31,7 +32,7 @@ export async function loadGroupParticipants(sessionId, { refresh = false } = {})
   if (!refresh && participantCache.has(sessionId)) return participantCache.get(sessionId)
   const env = await mq.emit(
     MsgTopics.dataSessionGroupParticipantsLoad,
-    { [FieldKeys.session_id]: sessionId },
+    withSessionScope({ [FieldKeys.session_id]: sessionId }),
     { timeout: 30000 },
   )
   const r = (env && env.backend && env.backend.result) || {}
@@ -56,12 +57,12 @@ export async function loadGroupBoard(sessionId) {
   for (let i = 0; i < 100; i++) {
     const env = await mq.emit(
       MsgTopics.dataSessionHistory,
-      {
+      withSessionScope({
         [FieldKeys.session_id]: sessionId,
         [FieldKeys.before_turn_id]: beforeTurnId,
         [FieldKeys.target_messages]: 1000000,
         [FieldKeys.target_bytes]: 1000000000,
-      },
+      }),
       { timeout: 30000 },
     )
     const r = (env && env.backend && env.backend.result) || {}
@@ -84,7 +85,7 @@ export async function continueGroupChat(sessionId) {
   if (!sessionId) return false
   const env = await mq.emit(
     MsgTopics.subchatContinue,
-    { [FieldKeys.session_id]: sessionId },
+    withSessionScope({ [FieldKeys.session_id]: sessionId }),
     { timeout: 30000 },
   )
   const r = (env && env.backend && env.backend.result) || {}

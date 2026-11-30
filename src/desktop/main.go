@@ -23,23 +23,22 @@ import (
 var distFS embed.FS
 
 func main() {
-	// TOPO-1 §2.22.6（2026-10-29）：启动第一件事 = **实例 UDS 独占 listen** 判单例
-	// （替代已删除的命名互斥体 procsingleton）。作用域 = 数据根（`<work-dir>/.chonkpilot`）：
-	// 同一数据根只允许一份进程（保护 bbolt 库不被双开），不同数据根可并存。
-	// framework 只返回 typed error；**弹框与退出由本壳做**。
-	root := host.DesktopDataRoot()
-	inst, err := singleinstance.Acquire(root)
+	// TOPO-1 §2.22.6（2026-11-28 修订）：启动第一件事 = **整机级**实例 UDS 独占 listen 判单例。
+	// 作用域 = `%ProgramData%\chonkpilot\ipc`（不随 Windows 用户 / HOME / 数据根 / --work-dir 变化）：
+	// usr 库与工作区都是单进程形态，任何第二次启动（包括测试实例）都必须先退出既有进程；
+	// 需要多实例的测试显式设置 `CHONKPILOT_INSTANCE_DIR`（仅测试隔离）。
+	// 第二实例经 `CmdActivate{work_dir}` 交给既有进程打开/前置项目后退出。
+	inst, err := singleinstance.AcquireGlobal()
 	switch {
 	case errors.Is(err, singleinstance.ErrAlreadyRunning):
-		// 已有实例（49 §2.22.6-5）：不弹框 —— 让既有实例前置一个 workdir 窗口；一个都没开时
-		// 由它执行「打开工作目录」（打开本次启动解析出的 work_dir），随后本进程退出。
-		serr := singleinstance.Send(root, singleinstance.Command{
+		// 已有实例：不弹框 —— 让它按本次启动解析出的 work_dir 精确前置，未开则新开 webview 窗口。
+		serr := singleinstance.SendGlobal(singleinstance.Command{
 			Cmd:     singleinstance.CmdActivate,
 			WorkDir: host.DesktopWorkDir(),
 		})
 		if serr != nil {
 			// 交付失败（既有实例刚退出等）→ 退化为旧提示，避免「双击没反应」。
-			gui.NativeAlert("ChonkPilot", "已有实例在运行（数据根 "+root+"），激活失败："+serr.Error())
+			gui.NativeAlert("ChonkPilot", "已有实例在运行，激活失败："+serr.Error())
 		}
 		os.Exit(0)
 	case err != nil:

@@ -11,7 +11,7 @@ import (
 	"github.com/chonkpilot/chonkpilot-data"
 	"github.com/chonkpilot/chonkpilot-data/facade"
 	"github.com/chonkpilot/chonkpilot-data/internal/kernel"
-	"github.com/lsong98sh/chonkpilot-agent/session/component"
+	sessioncomponent "github.com/chonkpilot/chonkpilot-data/internal/sessioncomponent"
 )
 
 // componentInboxAppend 是 `InboxAppend` 的组件版（上限 / 幂等命中语义由组件判定）。
@@ -20,7 +20,7 @@ func (s *Service) componentInboxAppend(prj *data.DB, req facade.InboxAppendReque
 	if err != nil {
 		return facade.InboxAppendResponse{}, err
 	}
-	id, err := comp.InboxAppend(component.InboxAppendCmd{
+	id, err := comp.InboxAppend(sessioncomponent.InboxAppendCmd{
 		DialogID:       req.DialogID,
 		SessionID:      req.SessionID,
 		TurnID:         req.TurnID,
@@ -34,7 +34,7 @@ func (s *Service) componentInboxAppend(prj *data.DB, req facade.InboxAppendReque
 		Source:         req.Source,
 	})
 	if err != nil {
-		if errors.Is(err, component.ErrInboxFull) {
+		if errors.Is(err, sessioncomponent.ErrInboxFull) {
 			return facade.InboxAppendResponse{}, errors.New("inbox: full（每会话 pending 上限 50）")
 		}
 		return facade.InboxAppendResponse{}, err
@@ -48,7 +48,7 @@ func (s *Service) componentInboxList(prj *data.DB, req facade.InboxListRequest) 
 	if err != nil {
 		return facade.InboxListResponse{}, err
 	}
-	recs, err := comp.InboxList(component.InboxListCmd{
+	recs, err := comp.InboxList(sessioncomponent.InboxListCmd{
 		DialogID:  req.DialogID,
 		SessionID: req.SessionID,
 		Status:    req.Status,
@@ -83,7 +83,7 @@ func (s *Service) componentInboxCommit(prj *data.DB, req facade.InboxCommitReque
 	if err != nil {
 		return facade.InboxCommitResponse{}, err
 	}
-	key, err := comp.InboxCommit(component.InboxCommitCmd{
+	key, err := comp.InboxCommit(sessioncomponent.InboxCommitCmd{
 		DialogID:  req.DialogID,
 		InboxID:   req.InboxID,
 		TurnID:    req.TurnID,
@@ -92,9 +92,9 @@ func (s *Service) componentInboxCommit(prj *data.DB, req facade.InboxCommitReque
 	})
 	if err != nil {
 		switch {
-		case errors.Is(err, component.ErrInboxNotFound):
+		case errors.Is(err, sessioncomponent.ErrInboxNotFound):
 			return facade.InboxCommitResponse{}, errors.New("inbox: not found")
-		case errors.Is(err, component.ErrInboxDiscarded):
+		case errors.Is(err, sessioncomponent.ErrInboxDiscarded):
 			return facade.InboxCommitResponse{}, errors.New("inbox: discarded")
 		}
 		return facade.InboxCommitResponse{}, err
@@ -108,7 +108,7 @@ func (s *Service) componentInboxUpdate(prj *data.DB, req facade.InboxUpdateReque
 	if err != nil {
 		return facade.InboxUpdateResponse{}, err
 	}
-	if err := comp.InboxUpdate(component.InboxUpdateCmd{
+	if err := comp.InboxUpdate(sessioncomponent.InboxUpdateCmd{
 		DialogID: req.DialogID,
 		ID:       req.ID,
 		Status:   req.Status,
@@ -127,7 +127,7 @@ func (s *Service) componentNextRunCheckAndAdd(prj *data.DB, req facade.SessionNe
 	if err != nil {
 		return facade.SessionNextRunCheckAndAddResponse{}, err
 	}
-	res, err := comp.NextRunCheckAndAdd(component.NextRunCheckAndAddCmd{
+	res, err := comp.NextRunCheckAndAdd(sessioncomponent.NextRunCheckAndAddCmd{
 		DialogID:  req.DialogID,
 		SessionID: req.SessionID,
 		Max:       req.Max,
@@ -147,7 +147,7 @@ func (s *Service) componentNextRunReset(prj *data.DB, req facade.SessionNextRunR
 	if err != nil {
 		return facade.SessionNextRunResetResponse{}, err
 	}
-	if err := comp.NextRunReset(component.NextRunResetCmd{
+	if err := comp.NextRunReset(sessioncomponent.NextRunResetCmd{
 		DialogID: req.DialogID, SessionID: req.SessionID,
 	}); err != nil {
 		return facade.SessionNextRunResetResponse{}, err
@@ -161,7 +161,7 @@ func (s *Service) componentNextRunGet(prj *data.DB, req facade.SessionNextRunGet
 	if err != nil {
 		return facade.SessionNextRunGetResponse{}, err
 	}
-	count, err := comp.NextRunGet(component.NextRunGetCmd{
+	count, err := comp.NextRunGet(sessioncomponent.NextRunGetCmd{
 		DialogID: req.DialogID, SessionID: req.SessionID,
 	})
 	if err != nil {
@@ -176,7 +176,7 @@ func (s *Service) componentNextRunDec(prj *data.DB, req facade.SessionNextRunDec
 	if err != nil {
 		return facade.SessionNextRunDecResponse{}, err
 	}
-	count, err := comp.NextRunDec(component.NextRunDecCmd{
+	count, err := comp.NextRunDec(sessioncomponent.NextRunDecCmd{
 		DialogID: req.DialogID, SessionID: req.SessionID,
 	})
 	if err != nil {

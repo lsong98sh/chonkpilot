@@ -27,6 +27,9 @@ export const FrameworkEventNames = {
   guiWindowStatus: 'gui.window.status', // 统一窗口控制/查询：payload {command: null|'minimize'|'maximize'|'close'}
   guiWindowResize: 'gui.window.resize', // frameless 主窗口边缘命中 → 宿主 StartResize(HT*)（61 §1）
   windowMaximizedChanged: 'window-maximized-changed', // 后端执行最大化后广播，同步按钮图标
+
+  // ── 布局运行态观察（v10，2026-11-30；framework `layout/index.js` 的 `stateNotify` 发出）──
+  layoutState: 'layout-state',
 }
 
 /** framework 内部引用别名（等价于 FrameworkEventNames）。 */

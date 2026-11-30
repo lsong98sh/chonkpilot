@@ -29,7 +29,7 @@ import (
 	"github.com/chonkpilot/chonkpilot-data/facade/wire"
 	"github.com/chonkpilot/chonkpilot-data/internal/kernel"
 	"github.com/chonkpilot/chonkpilot-data/internal/sessionstore"
-	"github.com/lsong98sh/chonkpilot-agent/session/component"
+	sessioncomponent "github.com/chonkpilot/chonkpilot-data/internal/sessioncomponent"
 	"github.com/lsong98sh/chonkpilot-agent/session/store"
 	"github.com/lsong98sh/chonkpilot-framework/host/core/msgkeys"
 )
@@ -46,7 +46,7 @@ func New(base *kernel.Base) *Service { return &Service{Base: base} }
 var _ facade.TasktreeAPI = (*Service)(nil)
 
 // 表选择（`tasktree` / `task_shadow`）与行过滤（closed / init）实现唯一 = 会话组件
-// （`component.Tasktree*`，P4-2 批次 C，2026-10-31）；本包只保留 DTO 整形与跨库聚合。
+// （`sessioncomponent.Tasktree*`，P4-2 批次 C，2026-10-31）；本包只保留 DTO 整形与跨库聚合。
 
 // TasktreeList 读某主会话的任务树节点（Mode="init" → 仅 DSL 作业根（kind=dsl_job，DSL-3 起；
 // 原 kind=llm 已改判）/运行中存活节点）；
@@ -66,7 +66,7 @@ func (s *Service) TasktreeList(req facade.TasktreeListRequest) (facade.TasktreeL
 	if err != nil {
 		return facade.TasktreeListResponse{}, err
 	}
-	recs, err := comp.TasktreeList(component.TasktreeListCmd{
+	recs, err := comp.TasktreeList(sessioncomponent.TasktreeListCmd{
 		DialogID:      req.DialogID,
 		TopSession:    req.TopSession,
 		Mode:          req.Mode,
@@ -94,7 +94,7 @@ func (s *Service) TasktreeTasks(req facade.TasktreeTasksRequest) (facade.Tasktre
 	if err != nil {
 		return facade.TasktreeTasksResponse{}, err
 	}
-	cmd := component.TasktreeTasksCmd{
+	cmd := sessioncomponent.TasktreeTasksCmd{
 		SessionID: req.SessionID, TopSession: req.TopSession,
 		Shadow: req.Shadow, IncludeClosed: req.IncludeClosed,
 	}
@@ -248,7 +248,7 @@ func (s *Service) TasktreeUpsert(req facade.TasktreeUpsertRequest) (facade.Taskt
 		return facade.TasktreeUpsertResponse{}, err
 	}
 	// 单一实现 = 组件 `UpdateIn`（本次未携带的条件写入列保留旧值；行不存在 → 新建）。
-	if err := comp.TasktreeUpsert(component.TasktreeUpsertCmd{
+	if err := comp.TasktreeUpsert(sessioncomponent.TasktreeUpsertCmd{
 		DialogID: req.DialogID,
 		Shadow:   req.Shadow,
 		ID:       n.ID,
@@ -279,7 +279,7 @@ func (s *Service) TasktreeDelete(req facade.TasktreeDeleteRequest) (facade.Taskt
 		return facade.TasktreeDeleteResponse{}, err
 	}
 	// 级联子树实现唯一 = 组件（全表扫描建父子关系，替代 `_by_parent` 前缀索引；结果集等价）。
-	if err := comp.TasktreeDelete(component.TasktreeDeleteCmd{
+	if err := comp.TasktreeDelete(sessioncomponent.TasktreeDeleteCmd{
 		DialogID: req.DialogID, Shadow: req.Shadow, NodeID: req.NodeID,
 	}); err != nil {
 		return facade.TasktreeDeleteResponse{}, err

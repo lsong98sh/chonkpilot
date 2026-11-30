@@ -221,7 +221,7 @@ test('JsonSchema：chip 只显关键字名、值一律走 tooltip（enum 多行 
 
 test('JsonSchema：知识库编辑页 = 顶部标题 / 分区页签 Tabs / 底部 保存·恢复', () => {
   const panel = read('views/knowledge/PrimitivePanel.vue')
-  assert.match(panel, /prim-head/, '顶部标题区')
+  assert.doesNotMatch(panel, /class="prim-head"/, '第二行标题区已移除（v10 类型标签只在预览第一行）')
   assert.match(panel, /from '(?:\.\.\/\.\.\/components\/ui|@ckfw\/components\/ui)\/Tabs\.vue'/, '中间用 Tabs 撑满')
   // v2：页签 = 契约分区（预览默认 / 基本信息 / 摘要 / 参数 / 参考 / 委托 / 正文）
   for (const [name, key] of [['preview', 'tab_preview'], ['basic', 'tab_basic'], ['summary', 'tab_summary'], ['content', 'tab_content']]) {
@@ -284,20 +284,23 @@ test('JsonSchema：编辑器为共通控件（独立于知识库，逻辑纯函�
 
 // ── 目标文件系统操作（2026-10-15，req9 补充：编辑 md 时对目标文件三种处理）────────
 
-test('PrimitivePanel：目标文件「资源管理器打开 / 打开 / 打开方式」三入口', () => {
+test('PrimitivePanel：顶部文件名/路径/三入口移除；类型标签在内容页签右侧；AI 操作移到底部左侧', () => {
   const panel = read('views/knowledge/PrimitivePanel.vue')
-  // 复用导航右键同口径的三条 gui 消息封装（api/file.js）——零新增消息面
-  assert.match(panel, /import \{ revealInExplorer, openWithDefault, openWithDialog \} from '\.\.\/\.\.\/api\/file'/,
-    '应复用 api/file 的三条封装')
-  assert.match(panel, /function handleReveal\(\) \{ revealInExplorer\(props\.path\) \}/, '资源管理器打开处理')
-  assert.match(panel, /function handleOpen\(\) \{ openWithDefault\(props\.path\) \}/, '打开处理')
-  assert.match(panel, /function handleOpenWith\(\) \{ openWithDialog\(props\.path\) \}/, '打开方式处理')
-  assert.match(panel, /class="prim-actions"/, '三入口挂顶部标题区')
-  assert.match(panel, /@click="handleReveal"[\s\S]{0,200}@click="handleOpen"[\s\S]{0,200}@click="handleOpenWith"/,
-    '三按钮顺序：资源管理器打开 → 打开 → 打开方式')
-  // 文案复用 fileTree（req6 已建）
-  for (const loc of ['zh-CN', 'en-US']) {
-    const ft = JSON.parse(read('locales/' + loc + '/fileTree.json'))
-    assert.ok(ft.reveal_in_explorer && ft.open && ft.open_with, loc + ' 缺目标文件三入口文案')
-  }
+  // 顶部标题区：只剩智能体模式的极简头（类型标签 + 未保存）；不再有文件名输入/路径/三系统操作
+  assert.doesNotMatch(panel, /class="prim-actions"/, '顶部三入口须已移除（改走页签右键菜单）')
+  assert.doesNotMatch(panel, /v-model="form\.title"/, '顶部文件名输入须已移除')
+  // v10（2026-11-30）：第二行类型标签整体删除；类型标签只放在预览区第一行（.code-header）
+  assert.doesNotMatch(panel, /class="prim-head"/, '智能体极简头已移除（第二行不留）')
+  assert.doesNotMatch(panel, /prim-type-tag/, 'Tabs 头部不再挂类型标签')
+  const cv = read('views/codeview/CodeView.vue')
+  assert.match(cv, /class="file-name"/, '预览区第一行显示文件名')
+  assert.match(cv, /class="file-type-tag">\{\{ tab\.renderType \}\}/, '类型标签只在第一行')
+  // AI 操作（摘要：从正文提取 + 插入变量；正文：AI 生成/优化 + 插入变量）在 footer 左侧
+  assert.match(panel, /class="pf-footer-ai"/, 'AI 操作条在底部左侧')
+  assert.doesNotMatch(panel, /class="pf-desc-head"/, '页签内不再保留 AI 操作条')
+  assert.match(panel, /v-if="!isAgent && activeTab === 'summary'"/, '摘要页签 AI 操作')
+  assert.match(panel, /v-else-if="!isAgent && activeTab === 'content'"/, '正文页签 AI 操作')
+  // 主操作仍靠右且保持不变
+  assert.match(panel, /@click="handleSave"|@click="handleRestore"/, '保存/恢复主操作保留')
+  assert.match(panel, /class="pf-footer-ai"/, 'AI 操作条与主操作同处 footer（样式区分）')
 })

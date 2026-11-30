@@ -64,6 +64,16 @@ function withDialog(body) {
   return body
 }
 
+// withSessionScope 给**非 sessionReq** 的会话请求补 work_dir/data_dir + dialog_id。
+// 一树一库：子会话（group_chat / sub_chat）必须显式带 dialog_id，否则 persist 回
+// `dialog_required`；显式值优先（与 sessionReq 同口径）。供 useGroupChat 等直发 MQ 的
+// 取数路径复用，避免另建一套备忘。
+export function withSessionScope(body, opts = {}) {
+  applyScope(body, opts)
+  withDialog(body)
+  return body
+}
+
 // data-session-* 消息辅助：发送并等待回复（E-25：统一 30s 超时，对齐 fileRequest/guiReq 口径，
 // 后端卡死时 fetch abort → resolve(null) → 按 backend unreachable 报错，不永久挂起）。
 function sessionReqOnce(action, body, opts = {}) {
@@ -114,12 +124,24 @@ async function sessionReq(action, body = {}, opts = {}) {
 }
 
 export function listSessions(opts = {}) {
-  return sessionReq('list', {}, opts).then((r) => {
+  const body = opts.includeArchived ? { include_archived: true } : {}
+  return sessionReq('list', body, opts).then((r) => {
     const list = r[DataSessionListKeys.list] || []
     // shard=on 时列表项自带 dialog_id（每对话一行）；顺带预热备忘，后续请求免再查。
     for (const row of list) rememberDialog(row.session_id || row.id, row.dialog_id)
     return list
   })
+}
+
+/**
+ * 会话归档 / 置顶标记（`data-session-meta-set`；nil 不改该字段）。
+ * 归档运行中会话前，调用方须先 `cancelRunningTurnsOf` 优雅结束当前轮次。
+ */
+export function setSessionMeta(id, { archived, pinned } = {}, opts = {}) {
+  const body = { session_id: String(id || '') }
+  if (typeof archived === 'boolean') body.archived = archived
+  if (typeof pinned === 'boolean') body.pinned = pinned
+  return sessionReq('meta-set', body, opts).then(() => {})
 }
 
 export function getSession(id) {

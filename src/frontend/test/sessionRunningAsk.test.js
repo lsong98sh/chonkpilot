@@ -20,7 +20,8 @@ const repoDir = join(here, '..', '..') // → src
 const readRepo = (rel) => readFileSync(join(repoDir, rel), 'utf8')
 const readGo = (rel) => readRepo(join('lib', rel))
 
-const pane = readSrc('views/sessions/SessionsPane.vue')
+const statusStore = readSrc('stores/sessionStatus.js')
+const sessionItem = readSrc('views/sessions/SessionItem.vue')
 const chatApi = readSrc('api/chat.js')
 const handlerGo = readGo(join('llm', 'server', 'handler_session.go'))
 const turnGo = readGo(join('llm', 'server', 'turn.go'))
@@ -44,15 +45,15 @@ test('后端：session-running-list 返回 tool_names，未答 ask 合成 ask_us
   assert.match(handlerGo, /outstandingToolNames\(\)/, '应在锁外取工具名')
 })
 
-test('前端：SessionsPane 用 tool_names + Ask 缓存显示等待回答图标', () => {
-  assert.match(pane, /it\.tool_names/, '运行列表应读取 tool_names')
-  assert.match(pane, /includes\('ask_user'\)/, 'ask_user 应触发交互图标')
-  assert.match(pane, /hasPendingAsk/, '应有 Ask 缓存兜底判定')
-  assert.match(pane, /guiAskList/, '应使用宿主 gui.ask.list 快照')
-  assert.match(pane, /mouse-pointer-click/, '应使用交互图标')
-  assert.match(pane, /session_ask_pending/, '图标应有 i18n 标题')
-  assert.match(pane, /needsInteraction\(session\.session_id\)/, '模板应按会话渲染图标')
-  assert.match(pane, /refreshSessionStatus/, '轮询应同时刷新运行态与 Ask 缓存')
+test('前端：sessionStatus 用 tool_names + Ask 缓存派生「等待回答」，SessionItem 统一渲染', () => {
+  assert.match(statusStore, /it\.tool_names/, '运行列表应读取 tool_names')
+  assert.match(statusStore, /toolNames\.includes\('ask_user'\)/, 'ask_user 应触发等待回答状态')
+  assert.match(statusStore, /this\.asks\[sid\]/, '应有 Ask 缓存兜底判定')
+  assert.match(statusStore, /guiAskList/, '应使用宿主 gui.ask.list 快照')
+  assert.match(sessionItem, /mouse-pointer-click/, '等待回答使用交互图标')
+  assert.match(sessionItem, /fileTree\.session_status_ask/, '图标有 i18n 标题')
+  assert.match(statusStore, /statusOf\(session\)/, '按会话派生状态（优先级聚合）')
+  assert.match(statusStore, /refreshRunning\(\)/, '轮询刷新运行态')
   assert.match(chatApi, /tool_names/, 'api 注释应记录 tool_names')
 })
 

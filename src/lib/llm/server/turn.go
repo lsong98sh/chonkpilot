@@ -15,7 +15,9 @@ import (
 	"github.com/chonkpilot/chonkpilot-data"
 	"github.com/chonkpilot/chonkpilot-data/facade"
 	"github.com/chonkpilot/chonkpilot-data/persist"
+	"github.com/lsong98sh/chonkpilot-agent/chat"
 	"github.com/lsong98sh/chonkpilot-agent/gateway"
+	"github.com/lsong98sh/chonkpilot-agent/policies"
 	"github.com/lsong98sh/chonkpilot-agent/router"
 	"github.com/lsong98sh/chonkpilot-agent/session"
 	sessioninbox "github.com/lsong98sh/chonkpilot-agent/session/inbox"
@@ -66,6 +68,17 @@ func (r StartReq) scope() facade.Scope {
 
 // scope 是本轮的项目作用域（供会话/消息/快照/任务写入统一使用）。
 func (tc *turnCtx) scope() facade.Scope { return tc.req.scope() }
+
+// userName 返回本轮实例的 OS 用户（审批缓存的 user 级作用域键；取不到 → 空串）。
+func (tc *turnCtx) userName() string {
+	if tc == nil || tc.server == nil || tc.server.im == nil {
+		return ""
+	}
+	if rec, ok := tc.server.im.Lookup(tc.req.InstanceID); ok {
+		return rec.User
+	}
+	return ""
+}
 
 // SendReq 是 llm-send 载荷（进入 LLM 的统一消息）。
 type SendReq struct {
@@ -241,7 +254,16 @@ type turnCtx struct {
 	denyTools map[string]struct{}
 	// compressTrigger 是项目级「压缩触发阈值（tokens）」显式值（`compress_trigger_tokens`，
 	// 启动时加载一次）：>0 直接使用；0 = 自动（最大上下文的 70%，见 compressTriggerTokens()）。
+	// 它保留为测试/回退口径；生产以 compaction（默认策略）为准。
 	compressTrigger int
+	// compaction 是宿主构建并注入的压缩策略（默认实现 = agent/policies）。
+	compaction *policies.FourStep
+	// gate 是工具执行前置门禁（B5：approval → sandbox）。每轮构建一次（配置读一次），
+	// 默认配置 = 一律放行（零行为变更）；见 approval.go。
+	gate *toolGate
+	// cost 是本轮计费策略（B6；nil = 不统计）。内核 step 事件只带 provider/model/usage，
+	// 金额由宿主策略在此计算（见 cost.go）。
+	cost policies.CostPolicy
 	// 四步压缩策略的本轮状态（2026-11-14）：
 	//   - simplified / simplifiedFrom：已进入 2.2（简化），simplifiedFrom = 最早被简化的历史轮 id；
 	//   - compressAttempted：本轮已尝试过 2.3 压缩（每轮最多一次 LLM 摘要）；
@@ -457,7 +479,7 @@ func newTurnCtx(parent context.Context, s *Server, req StartReq) *turnCtx {
 	var llmImageFallbacks []ImageFallback
 	var llmVisionUnavailable bool
 	if autoMode {
-		llmAutoCandidates = autoCandidates(usrCfg, llmName)
+		llmAutoCandidates = s.routingPolicy().Candidates(usrCfg, llmName)
 		var needsVision bool
 		llmImageFallbacks, needsVision = s.autoImageFallbacks(usrCfg, llmName, req)
 		llmVisionUnavailable = needsVision && len(llmImageFallbacks) == 0
@@ -509,6 +531,9 @@ func newTurnCtx(parent context.Context, s *Server, req StartReq) *turnCtx {
 		allowedTools:         allowedTools,
 		denyTools:            denyTools,
 		compressTrigger:      compressTriggerTokensOf(zoneVals),
+		compaction:           s.compactionSettings(req.InstanceID, compressTriggerTokensOf(zoneVals)),
+		gate:                 s.newToolGate(zoneVals),
+		cost:                 s.costFor(zoneVals),
 		turnTokens:           turnTokens,
 		sysPromptText:        sc.sysPrompt,
 		isNotifyTurn:         req.NotifyTurn,
@@ -517,6 +542,59 @@ func newTurnCtx(parent context.Context, s *Server, req StartReq) *turnCtx {
 	tc.autoContinueOff = subTurnNoAutoContinue(req, sc)
 	tc.server.launchTurnLoop(tc)
 	return tc
+}
+
+// stepPolicies 装配本轮 StepRequest 的 section 策略（宿主装配点，B4c-b）。
+//
+// 每个策略只写自己的 section；未配置项保留 NewStepRequest 的默认值。取值全部来自
+// newTurnCtx 已解析好的本轮快照（不重复读配置 / 不重复计算）——旧直算路径（ChatOptions
+// 模板 + newAgentStepFuncWithRetry 参数）保留为回退，二者行为逐项等价：
+//   - Tools：本轮工具面（tc.llmTools()，已按白名单/硬拒/级别过滤）由调用方传入；
+//   - Routing：provider / model / protocol / auto 候选 / 图像替换候选；
+//   - Params：temperature / maxTokens / reasoning effort（Effort 优先于 Think）；
+//   - Transport：首字节/流间隔超时 + 报文级重试。
+func (tc *turnCtx) stepPolicies(specs []chat.ToolSpec) policies.StepPolicies {
+	// reasoning_effort：Effort 优先于 Think（旧口径），两者均空 = 不下发。
+	effort := tc.llmEffort
+	if effort == "" {
+		effort = tc.llmThink
+	}
+	fallbacks := make([]chat.ImageFallback, 0, len(tc.llmImageFallbacks))
+	for _, f := range tc.llmImageFallbacks {
+		fallbacks = append(fallbacks, chat.ImageFallback{Name: f.Name, Model: f.Model})
+	}
+	retryCount := tc.retryCount
+	return policies.StepPolicies{
+		Tools: policies.NewStaticTools(specs),
+		Routing: policies.NewRouting(policies.RoutingConfig{
+			Provider:       tc.llmSpec.Name,
+			Model:          tc.effectiveModel(),
+			Protocol:       tc.llmSpec.Protocol,
+			AutoCandidates: tc.llmAutoCandidates,
+			ImageFallbacks: fallbacks,
+		}),
+		Params: policies.NewParams(policies.ParamsConfig{
+			Temperature: tc.llmTemperature,
+			MaxTokens:   tc.llmMaxOutputToken,
+			Effort:      effort,
+		}),
+		Transport: policies.NewTransport(policies.TransportConfig{
+			ResponseTimeout: tc.responseTimeout,
+			StreamTimeout:   tc.streamTimeout,
+			MaxRetries:      &retryCount,
+			RetryBudget:     tc.retryBudget,
+		}),
+	}
+}
+
+// effectiveModel 返回本轮生效的请求模型：provider 配置的 model 优先，空则回落
+// provider 的 DefaultModel（与 router.Call 的回落逐项等价；switchTarget 在 model ==
+// 当前 provider 默认值时同样折到候选默认值 —— 故显式下发不改变 auto 切换语义）。
+func (tc *turnCtx) effectiveModel() string {
+	if tc.llmModel != "" {
+		return tc.llmModel
+	}
+	return tc.llmSpec.DefaultModel
 }
 
 // launchTurnLoop 启动轮次循环并纳入 Stop 的收口等待（收尾写库完成后再停数据服务）。
@@ -1305,6 +1383,10 @@ func (tc *turnCtx) filterDeniedTools(in []ToolDef) []ToolDef {
 	return out
 }
 
+// errToolDenied 标记「策略在派发前拒绝」（白名单/旁路加固）。
+// 适配器据此把回执映射为内核 ToolDenied，而不是普通工具错误。
+var errToolDenied = errors.New("tool_denied")
+
 // toolDenied 判定该工具名是否被本轮**硬拒**（调用面收窄，见 turnCtx.denyTools）。名字口径 =
 // LLM 工具面**暴露名**（= 原名）；空集 → 恒 false。
 func (tc *turnCtx) toolDenied(name string) bool {
@@ -1427,7 +1509,7 @@ func (tc *turnCtx) dispatchToolCall(call ToolCall) (toolMsg ChatMsg, pending boo
 	if !tc.toolAllowed(name) {
 		errText := fmt.Sprintf("错误: 工具 %q 不在本轮 agent 的工具白名单内，已拒绝执行（可用工具见本轮 tools 参数；白名单 = 场景 agent 的「工具过滤」配置）", name)
 		tc.persistToolResult(call.ID, errText, "failed", nil)
-		return ChatMsg{Role: "tool", ToolCallID: call.ID, Content: errText}, false, errors.New(errText)
+		return ChatMsg{Role: "tool", ToolCallID: call.ID, Content: errText}, false, fmt.Errorf("%w: %s", errToolDenied, errText)
 	}
 
 	// 白名单**旁路加固**（项 5a，2026-09-25）：白名单是「调用面」过滤而非沙箱 —— 若
@@ -1439,7 +1521,21 @@ func (tc *turnCtx) dispatchToolCall(call ToolCall) (toolMsg ChatMsg, pending boo
 		if target := strings.TrimSpace(str(args["name"])); target != "" && !tc.toolAllowed(target) {
 			errText := fmt.Sprintf("错误: mcp_invoke 的目标工具 %q 不在本轮 agent 的工具白名单内，已拒绝执行（白名单 = 场景 agent 的「工具过滤」配置；白名单内工具可直接调用）", target)
 			tc.persistToolResult(call.ID, errText, "failed", nil)
-			return ChatMsg{Role: "tool", ToolCallID: call.ID, Content: errText}, false, errors.New(errText)
+			return ChatMsg{Role: "tool", ToolCallID: call.ID, Content: errText}, false, fmt.Errorf("%w: %s", errToolDenied, errText)
+		}
+	}
+
+	// 前置门禁（B5：approval → sandbox；默认配置 = 一律放行）。deny 同白名单拒绝语义
+	// （不落 gateway、不建任务节点，回失败结果并标记 ToolDenied）；rewrite 用改写参数执行。
+	gate := tc.toolGateCheck(name, args)
+	switch gate.Action {
+	case gateDeny:
+		errText := "错误: " + gate.Reason
+		tc.persistToolResult(call.ID, errText, "failed", nil)
+		return ChatMsg{Role: "tool", ToolCallID: call.ID, Content: errText}, false, fmt.Errorf("%w: %s", errToolDenied, errText)
+	case gateAsk, gateAllow:
+		if gate.Args != nil {
+			args = gate.Args
 		}
 	}
 
@@ -1514,6 +1610,18 @@ func (tc *turnCtx) dispatchToolCall(call ToolCall) (toolMsg ChatMsg, pending boo
 	//   - 收敛途径：用户停止（llm-cancel → tc.Close 取消 ctx）或实例退出（exitInstance → tc.Close →
 	//     cancel）会取消 tc.ctx，Call 随 ctx 取消返回；上游 gateway 自身的执行超时策略另行兜底。
 	// 异步/超时策略由 gateway 按界面 > md > 默认 auto/30s/background 裁决；派发层不再改参数。
+	//
+	// 审批 ask（B5）：先落 running 行 + 任务节点（UI/历史一致），再发确认卡并**返回 Pending**
+	// ——答复到达后由 settleApprovalAnswer 走同一 worker 执行（或拒绝）。答复/超时/轮次取消
+	// 均由既有 ask 生命周期回收。
+	if gate.Action == gateAsk {
+		if !tc.registerApprovalAsk(call, name, args, node, ctxMsg, gate) {
+			errText := "错误: 审批确认登记失败，已拒绝执行该工具调用"
+			tc.persistToolResult(call.ID, errText, "failed", nil)
+			return ChatMsg{Role: "tool", ToolCallID: call.ID, Content: errText}, false, fmt.Errorf("%w: %s", errToolDenied, errText)
+		}
+		return ChatMsg{}, true, nil
+	}
 	tc.dispatchToolWorker(call, name, args, node, ctxMsg)
 	return ChatMsg{}, true, nil
 }

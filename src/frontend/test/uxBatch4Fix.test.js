@@ -397,19 +397,12 @@ test('A7 显示条件：会话进行中不显示；正常回复完成即收起�
 // ═══════════════════════════════════════════════════════════════
 // A8 会话导航（P3-C1 起为左侧「会话」页签）fork 占位
 // ═══════════════════════════════════════════════════════════════
-test('A8 fork：真 fork（P4 落地：派生对话 + 刷新列表）', () => {
+test('A8 fork：会话右键菜单按 2026-11-28 定稿收敛（不再提供 fork 入口）', () => {
   const src = read('views/sessions/SessionsPane.vue')
-  assert.match(src, /@click\.stop="handleFork\(session\)"/, '须有 fork 按钮（阻止冒泡到选中）')
-  assert.match(src, /<Icon name="fork" :size="13" \/>/, 'fork 按钮须用 fork 图标')
-  const fn = fnBody(src, 'handleFork')
-  assert.ok(fn, '未找到 handleFork')
-  assert.match(fn, /sessionApi\.sessionDialogOf\(/, '须解析会话所属对话（dialog）')
-  assert.match(fn, /await sessionApi\.forkSession\(dlg\)/, '须走真 fork 链路（P4：整树拷贝 + id 重映射）')
-  assert.match(fn, /message\.success\(t\('chat\.fork_done'\)\)/, '成功须提示已派生')
-  assert.match(fn, /await load\(\)/, '完成后须刷新列表')
-  assert.doesNotMatch(fn, /fork_coming_soon/, '占位提示须已删除（P4 已落地）')
-  // 图标 + i18n
-  assert.match(read('components/icon/icons.js'), /'fork':\s*'<svg/, 'icons.js 缺 fork 图标')
+  assert.doesNotMatch(src, /handleFork\(/, '会话菜单不再提供 fork 入口')
+  assert.doesNotMatch(src, /forkSession\(/, '不再从会话列表触发 fork')
+  // fork 能力（图标 / API / 文案）保留供其它入口复用，不移除。
+  assert.match(read('components/icon/icons.js'), /'fork':\s*'<svg/, 'icons.js 保留 fork 图标')
   for (const loc of LOCALES) {
     const j = readLocale(loc, 'chat.json')
     for (const k of ['fork_done', 'fork_failed']) {

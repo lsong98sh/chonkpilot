@@ -22,6 +22,7 @@ import (
 	"github.com/lsong98sh/chonkpilot-agent/agent"
 	"github.com/lsong98sh/chonkpilot-agent/agent/runpub"
 	"github.com/lsong98sh/chonkpilot-agent/chat"
+	"github.com/lsong98sh/chonkpilot-agent/policies"
 )
 
 // agentTurnConfig 是一轮的宿主装配。
@@ -33,6 +34,12 @@ type agentTurnConfig struct {
 	Specs      []chat.ToolSpec
 	Tools      chat.ToolInvoker
 	MaxSteps   int
+	// Provider/Model 是本轮实际使用的 provider/模型（写入内核 Actor：step 事件携带
+	// provider/model + usage，宿主据此计费；空 = 系统默认）。
+	Provider string
+	Model    string
+	// ToolMeta 是工具声明的能力（由 Specs[i].Meta 解析；nil = 全部走默认）。
+	ToolMeta map[string]agent.ToolMeta
 
 	AutoContinue      bool
 	AutoContinueMax   int
@@ -40,9 +47,12 @@ type agentTurnConfig struct {
 	AutoContinueText  string
 
 	// RetryCount/RetryBudget 是报文级重试配置（nil/0 = 宿主默认，<0 预算 = 关闭），
-	// 透传给 chat.StepOptions（router 报文级重试）。
+	// 透传给 chat.StepOptions（router 报文级重试）——仅在 StepPolicies 为空（回退路径）时使用；
+	// 策略装配路径以 StepRequest.transport 为准。
 	RetryCount  *int
 	RetryBudget time.Duration
+	// StepPolicies 是本轮 StepRequest 各 section 的默认策略（宿主装配；零值 = 旧直算回退）。
+	StepPolicies policies.StepPolicies
 
 	// PendingPlaceholder 是异步工具等待期的占位 tool 消息（空 = 不插）。
 	PendingPlaceholder string
@@ -86,7 +96,14 @@ func newAgentTurn(cfg agentTurnConfig) (*agentTurn, error) {
 	if lg == nil {
 		lg = slog.New(slog.NewTextHandler(discardWriter{}, nil))
 	}
-	base := newAgentStepFuncWithRetry(cfg.Step, cfg.Specs, cfg.InstanceID, cfg.SessionID, cfg.RetryCount, cfg.RetryBudget)
+	base := newAgentStepFunc(cfg.Step, agentStepPlan{
+		InstanceID:  cfg.InstanceID,
+		SessionID:   cfg.SessionID,
+		Specs:       cfg.Specs,
+		Policies:    cfg.StepPolicies,
+		RetryCount:  cfg.RetryCount,
+		RetryBudget: cfg.RetryBudget,
+	})
 	step := func(ctx context.Context, req runpub.StepRequest) (runpub.StepReply, error) {
 		rep, err := base(ctx, req)
 		if err != nil && cfg.OnStepError != nil {
@@ -96,12 +113,15 @@ func newAgentTurn(cfg agentTurnConfig) (*agentTurn, error) {
 	}
 	tools := newAgentToolExecutor(cfg.Tools)
 	rt, err := agent.Init(agent.Config{
-		Logger: lg,
-		RunnerFactory: runpub.Factory(func(agent.TurnRequest) runpub.InternalRunnerConfig {
+		Logger:   lg,
+		Policies: policies.Default(),
+		RunnerFactory: runpub.Factory(func(req agent.TurnRequest) runpub.InternalRunnerConfig {
 			return runpub.InternalRunnerConfig{
 				Step:               step,
 				Tools:              tools,
 				MaxSteps:           cfg.MaxSteps,
+				ToolMeta:           cfg.ToolMeta,
+				Policies:           req.Policies,
 				AutoContinue:       cfg.AutoContinue,
 				AutoContinueMax:    cfg.AutoContinueMax,
 				AutoContinueDelay:  cfg.AutoContinueDelay,
@@ -113,7 +133,10 @@ func newAgentTurn(cfg agentTurnConfig) (*agentTurn, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, err := rt.CreateChat([]agent.Target{{Agent: "default"}}, agent.ChatOptions{
+	c, err := rt.CreateChat([]agent.Target{{
+		Agent: "default",
+		LLM:   agent.LLMRef{Provider: cfg.Provider, Model: cfg.Model},
+	}}, agent.ChatOptions{
 		Storage: agent.StorageMemory,
 		History: append([]agent.Message(nil), cfg.History...),
 	})
@@ -227,6 +250,17 @@ func (t *agentTurn) Insert(id, text string) (agent.Receipt, error) {
 	m := agent.Text(text, agent.Insert())
 	m.ID = id
 	return t.chat.Send(m)
+}
+
+// ToolCancel 取消当前轮一个在飞工具（内核按 CancelMode 裁决；未找到/不可取消 → 拒绝回执）。
+// turnID 传空：Chat 作用于当前活动轮（与 SubmitToolResult 同口径）。
+func (t *agentTurn) ToolCancel(callID string) (agent.Receipt, error) {
+	return t.chat.ToolCancel("", callID)
+}
+
+// ToolDetach 把当前轮一个在飞工具转为 detached（不取消、不等待；内核裁决可脱离性）。
+func (t *agentTurn) ToolDetach(callID string) (agent.Receipt, error) {
+	return t.chat.ToolDetach("", callID)
 }
 
 // Close 释放本轮运行时（幂等）。宿主在轮末 defer 调用。

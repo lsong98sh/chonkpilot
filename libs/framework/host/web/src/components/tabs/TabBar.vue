@@ -76,6 +76,20 @@
         @mousedown.stop
         @click="closeMenu"
       >
+        <!-- 使用方注入的页签动作（如预览文件：打开 / 打开方式 / 资源管理器 / 文件树定位）；
+             走本地 emit（不新增 MQ 主题），由使用方按 tab 上下文执行。 -->
+        <template v-if="menu.items.length">
+          <template v-for="it in menu.items" :key="it.key || it.divider">
+            <div v-if="it.divider" class="tb-ctx-sep" />
+            <div
+              v-else
+              class="tb-ctx-item"
+              :class="{ danger: it.danger }"
+              @click="$emit('ctx-action', it.key, menu.tab); closeMenu()"
+            >{{ it.label }}</div>
+          </template>
+          <div class="tb-ctx-sep" />
+        </template>
         <div class="tb-ctx-item" v-mq:[mqTopics.closeThis].click="{ key: menu.key }">{{ closeThisLabel }}</div>
         <div class="tb-ctx-item" v-mq:[mqTopics.closeRight].click="{ key: menu.key }">{{ closeRightLabel }}</div>
         <div class="tb-ctx-item" v-mq:[mqTopics.closeOthers].click="{ key: menu.key }">{{ closeOthersLabel }}</div>
@@ -101,10 +115,13 @@ const props = defineProps({
   // 形状 { closeThis, closeRight, closeOthers, closeAll }，缺省/缺项回落本组件通用家族（tab-ctx-*）；
   // 预览区（CodeView）传 preview-tab-close-* 家族 → 与测试脚本 mq_emit 的主题一致。
   ctxTopics: { type: Object, default: null },
+  // 额外右键项：[{key,label,danger?,divider?}]，或 (tab) => 同形状数组（按页签上下文给项）。
+  // 渲染在关闭组之前；点击 → emit ctx-action(key, tab)。无内容时零占位。
+  ctxItems: { type: [Array, Function], default: () => [] },
 })
 // 右键菜单不再本地直连动作（收敛为单一 MQ 路径）：仅保留页签自身交互（选中/双击固定/× 关闭）。
 const emit = defineEmits([
-  'update:modelValue', 'close', 'pin',
+  'update:modelValue', 'close', 'pin', 'ctx-action',
 ])
 
 const { t } = useI18n()
@@ -231,12 +248,15 @@ const menu = ref({ visible: false, x: 0, y: 0, key: null })
 function openMenu(tab, e) {
   // 右键菜单：夹到视口内，避免贴边越界
   const MW = 168
-  const MH = 150
+  // 高度估算：基础四项各 30 + 额外项（含分隔线）。
+  const items = typeof props.ctxItems === 'function' ? (props.ctxItems(tab) || []) : (props.ctxItems || [])
+  const extra = items.reduce((n, it) => n + (it.divider ? 12 : 30), 0)
+  const MH = 150 + extra
   let x = e.clientX
   let y = e.clientY
   if (x + MW > window.innerWidth) x = window.innerWidth - MW - 8
   if (y + MH > window.innerHeight) y = window.innerHeight - MH - 8
-  menu.value = { visible: true, x: Math.max(4, x), y: Math.max(4, y), key: tab.key }
+  menu.value = { visible: true, x: Math.max(4, x), y: Math.max(4, y), key: tab.key, tab, items }
 }
 function closeMenu() { menu.value.visible = false }
 

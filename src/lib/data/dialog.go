@@ -1,7 +1,7 @@
 // dialog.go —— 对话库文件的命名规则（一树一库，SESSION-COMP-1）。
 //
 // 单一定义点：库文件名 `dialog-<hex(dialog_id)>.db` 与 dialog_id 的生成 / 反解只在本文件；
-// 内部（`internal/sessionstore`）与组件（`chonkpilot-session/component`）都复用本文件的导出函数，
+// 内部（`internal/sessionstore`）与组件（`src/lib/data/internal/sessioncomponent`）都复用本文件的导出函数，
 // 路径规则仍唯一由 [DialogDBPath] 负责（本文件只给文件名，不含目录）。
 package data
 

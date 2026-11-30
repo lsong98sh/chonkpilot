@@ -79,6 +79,9 @@ const defaultMaxSteps = 16
 // noToolExecutorContent 是没有注入 ToolExecutor 时合成的工具回执正文。
 const noToolExecutorContent = "[no tool executor]"
 
+// deniedToolResult 是策略拒绝的固定回执（G7：调用未派发到工具实现）。
+const deniedToolResult = `{"ok":false,"error":"tool_denied"}`
+
 // StepRequest 是一次单 step 调用的输入。
 //
 // Messages/Tools 是 Chat 传入口的快照副本，Step 可以自由读写而不影响 Chat。
@@ -119,8 +122,11 @@ type StepReply struct {
 	Reasoning string
 	ToolCalls []agent.ToolCall
 	Usage     agent.Usage
-	Finish    string
-	Retry     *agent.RetryState
+	// UsageRaw 是上游 usage 的归一原始明细（reasoning / cached 等 provider 差异项）。
+	// 只随 step 事件透传给宿主（计费/审计），不进入消息与累计 Usage。
+	UsageRaw map[string]any
+	Finish   string
+	Retry    *agent.RetryState
 }
 
 // StepFunc 是单 step 的 LLM 调用：不负责工具派发、重试、等待或持久化。
@@ -134,6 +140,9 @@ type ToolOutcome struct {
 	Content string
 	IsError bool
 	Pending bool
+	// Denied 是策略拒绝（工具实现未执行）：runner 落 ToolDenied 终态，
+	// 回执固定为 deniedToolResult。与 Pending 互斥。
+	Denied bool
 	// Meta 是工具回执元数据（_meta）：同步回执透传到 tool 消息；
 	// 异步回执由 TurnInputToolResult.Result.Meta 承担。
 	Meta map[string]any
@@ -171,6 +180,14 @@ type Config struct {
 	PendingPlaceholder string
 	// ContinueText 是自动续写注入的 user 消息正文（空 = ContinuePrompt）。
 	ContinueText string
+
+	// ToolMeta 是工具自身声明的能力（宿主从 gateway `_meta` / 能力文档转换）。
+	// 缺失（nil / 无该工具）→ defaultToolMeta()：保持历史行为（等待可插话、
+	// 协作取消）；声明只用于收窄，不改变未声明工具的既有语义。
+	ToolMeta map[string]agent.ToolMeta
+
+	// Policies 是可替换策略集合；零值 = 全部走历史默认。
+	Policies agent.Policies
 }
 
 // Runner 是 agent.TurnRunner 的 step/tool 循环实现。
@@ -287,6 +304,14 @@ func (r *Runner) execInsertTool(ctx context.Context, req agent.TurnRequest, buf 
 		emitToolSettled(req.OnUpdate, call, agent.ToolError, "dispatch_error")
 		return agent.Message{Role: agent.RoleTool, ToolCallID: call.ID, Text: err.Error()}, agent.Usage{}, false, nil
 	}
+	if outcome.Denied {
+		emitToolSettled(req.OnUpdate, call, agent.ToolDenied, "policy")
+		content := outcome.Content
+		if content == "" {
+			content = deniedToolResult
+		}
+		return agent.Message{Role: agent.RoleTool, ToolCallID: call.ID, Text: content}, agent.Usage{}, false, nil
+	}
 	if outcome.Pending {
 		emitToolWaiting(req.OnUpdate, call)
 		res := r.awaitToolResult(ctx, req, buf, step, model, call, true)
@@ -334,6 +359,9 @@ func (r *Runner) RunTurn(ctx context.Context, req agent.TurnRequest) (agent.Turn
 	}
 
 	model := req.Actor.LLM.Model
+	provider := req.Actor.LLM.Provider
+	// 按工具声明覆盖事件里的 Interruptible / CancelMode（未声明 → 历史默认）。
+	req.OnUpdate = r.instrumentUpdates(req.OnUpdate)
 	// buf.msgs 是本轮上下文（req.Messages 的副本，逐步追加）；buf.out 只保留本轮新增。
 	buf := &turnBuffer{
 		msgs:     append([]agent.Message(nil), req.Messages...),
@@ -361,17 +389,17 @@ func (r *Runner) RunTurn(ctx context.Context, req agent.TurnRequest) (agent.Turn
 			return agent.TurnResult{Messages: buf.out, Usage: usage, Err: err.Error()}, err
 		}
 
-		emitStep(req.OnUpdate, step, model, agent.StepRunning, "")
+		emitStep(req.OnUpdate, step, provider, model, agent.StepRunning, nil, "")
 
 		reply, err := r.callStep(ctx, req, buf, step, model)
 		if err != nil {
 			// ctx 取消优先于 Step 返回的错误：只要 ctx 已结束，不论 Step 返回
 			// 什么错误，都按 cancelled 上报并返回 ctx 错误（与旧引擎语义一致）。
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				emitStep(req.OnUpdate, step, model, agent.StepCancelled, ctxErr.Error())
+				emitStep(req.OnUpdate, step, provider, model, agent.StepCancelled, nil, ctxErr.Error())
 				return agent.TurnResult{Messages: buf.out, Usage: usage, Err: ctxErr.Error()}, ctxErr
 			}
-			emitStep(req.OnUpdate, step, model, agent.StepFailed, err.Error())
+			emitStep(req.OnUpdate, step, provider, model, agent.StepFailed, nil, err.Error())
 			return agent.TurnResult{Messages: buf.out, Usage: usage, Err: err.Error()}, err
 		}
 
@@ -397,17 +425,17 @@ func (r *Runner) RunTurn(ctx context.Context, req agent.TurnRequest) (agent.Turn
 		case FinishError:
 			// 本步明确失败：complete 是终态、不能再转 failed，故只发 failed。
 			// 已追加的部分文本保留在 out，便于上层审计。
-			emitStep(req.OnUpdate, step, model, agent.StepFailed, finishErrorReason)
+			emitStep(req.OnUpdate, step, provider, model, agent.StepFailed, nil, finishErrorReason)
 			return agent.TurnResult{Messages: buf.out, Usage: usage, Err: finishErrorReason}, errFinishError
 		case FinishLength:
-			emitStep(req.OnUpdate, step, model, agent.StepComplete, "")
+			emitStep(req.OnUpdate, step, provider, model, agent.StepComplete, stepUsage(reply), "")
 			// 截断：额度内注入 ContinuePrompt 后在**同一 turn**继续下一步（计入 MaxSteps）；
 			// 关闭/额度用尽（含 AutoContinueMax<=0）→ incomplete，已产生消息保留。
-			if !r.canContinue(continues) {
+			cont, text := r.continueDecision(continues)
+			if !cont {
 				return agent.TurnResult{Messages: buf.out, Usage: usage, Err: ErrIncomplete.Error(), Incomplete: true}, ErrIncomplete
 			}
 			continues++
-			text := r.cfg.ContinueText
 			if text == "" {
 				text = ContinuePrompt
 			}
@@ -419,7 +447,7 @@ func (r *Runner) RunTurn(ctx context.Context, req agent.TurnRequest) (agent.Turn
 			continue
 		}
 
-		emitStep(req.OnUpdate, step, model, agent.StepComplete, "")
+		emitStep(req.OnUpdate, step, provider, model, agent.StepComplete, stepUsage(reply), "")
 
 		if len(reply.ToolCalls) == 0 {
 			return agent.TurnResult{Messages: buf.out, Usage: usage}, nil
@@ -457,6 +485,33 @@ func (r *Runner) canContinue(used int) bool {
 		return false
 	}
 	return used < r.cfg.AutoContinueMax
+}
+
+// cancelMode 优先走注入策略；未注入 → 历史内置解析。
+func (r *Runner) cancelMode(name string) agent.CancelMode {
+	m := r.toolMeta(name)
+	if p := r.cfg.Policies.Cancel; p != nil {
+		return p.CancelMode(m)
+	}
+	return resolveCancelMode(m)
+}
+
+// continueDecision 优先走注入策略；未注入 → canContinue + 配置文案。
+func (r *Runner) continueDecision(used int) (bool, string) {
+	if p := r.cfg.Policies.Continue; p != nil {
+		d := p.Continue(agent.ContinueInput{
+			Finish:    FinishLength,
+			Continues: used,
+			Max:       r.cfg.AutoContinueMax,
+			Enabled:   r.cfg.AutoContinue,
+			Text:      r.cfg.ContinueText,
+		})
+		return d.Continue, d.Text
+	}
+	if !r.canContinue(used) {
+		return false, ""
+	}
+	return true, r.cfg.ContinueText
 }
 
 // waitContinue 在自动续写的宽限期内等待 AutoContinueDelay。
@@ -678,6 +733,14 @@ func (r *Runner) execToolCall(ctx context.Context, req agent.TurnRequest, buf *t
 		return toolCallResult{content: err.Error(), placeholder: -1}
 	}
 
+	if outcome.Denied {
+		emitToolSettled(req.OnUpdate, call, agent.ToolDenied, "policy")
+		content := outcome.Content
+		if content == "" {
+			content = deniedToolResult
+		}
+		return toolCallResult{content: content, placeholder: -1}
+	}
 	if outcome.Pending {
 		emitToolWaiting(req.OnUpdate, call)
 		placeholder := -1
@@ -816,12 +879,81 @@ func emitRetry(update func(agent.TurnUpdate), retry *agent.RetryState) {
 }
 
 // emitStep 安全地上报一次 step 状态；OnUpdate 为 nil 时静默跳过。
-func emitStep(update func(agent.TurnUpdate), index int, model string, status agent.StepStatus, reason string) {
+func emitStep(update func(agent.TurnUpdate), index int, provider, model string, status agent.StepStatus, usage *agent.StepUsage, reason string) {
+	st := agent.StepState{Index: index, Status: status, Model: model, Provider: provider}
+	if usage != nil {
+		st.Usage = *usage
+	}
 	emit(update, agent.TurnUpdate{
 		Kind:   agent.TurnUpdateStep,
-		Step:   agent.StepState{Index: index, Status: status, Model: model},
+		Step:   st,
 		Reason: reason,
 	})
+}
+
+// stepUsage 把 StepReply 用量折成 step 事件载荷（nil = 本步无用量可报）。
+func stepUsage(reply StepReply) *agent.StepUsage {
+	if reply.Usage.InputTokens == 0 && reply.Usage.OutputTokens == 0 &&
+		reply.Usage.TotalTokens == 0 && len(reply.UsageRaw) == 0 {
+		return nil
+	}
+	return &agent.StepUsage{
+		InputTokens:  reply.Usage.InputTokens,
+		OutputTokens: reply.Usage.OutputTokens,
+		TotalTokens:  reply.Usage.TotalTokens,
+		Raw:          reply.UsageRaw,
+	}
+}
+
+// defaultToolMeta 是工具未声明能力时的保守默认。
+//
+// 与改造前行为逐项一致：等待期可插话（Interruptible=true）、协作取消。
+// 工具声明只能在此基础上收窄（如 read_only=true / risk=high）。
+func defaultToolMeta() agent.ToolMeta {
+	return agent.ToolMeta{WaitInterruptible: true, Risk: agent.RiskMedium}
+}
+
+// toolMeta 取工具声明；未声明 → defaultToolMeta。
+func (r *Runner) toolMeta(name string) agent.ToolMeta {
+	if m, ok := r.cfg.ToolMeta[name]; ok {
+		return m
+	}
+	return defaultToolMeta()
+}
+
+// resolveCancelMode 按工具声明解析取消模式（声明只能收窄，默认沿用历史行为）：
+//   - 不可逆 → cooperative（绝不 abort）
+//   - 只读 → abort（不改外部状态，杀掉安全）
+//   - 其余 → cooperative（历史默认）
+func resolveCancelMode(m agent.ToolMeta) agent.CancelMode {
+	switch {
+	case m.Risk == agent.RiskIrreversible:
+		return agent.CancelCooperativeMode
+	case m.ReadOnly:
+		return agent.CancelAbortMode
+	default:
+		return agent.CancelCooperativeMode
+	}
+}
+
+// instrumentUpdates 包装 OnUpdate：在事件进入 Chat 前按 ToolMeta 覆盖
+// Interruptible / CancelMode。nil OnUpdate 保持 nil（emit 静默跳过）。
+func (r *Runner) instrumentUpdates(update func(agent.TurnUpdate)) func(agent.TurnUpdate) {
+	if update == nil {
+		return nil
+	}
+	return func(u agent.TurnUpdate) {
+		if u.Kind == agent.TurnUpdateTool {
+			switch u.Tool.Phase {
+			case agent.ToolRunning, agent.ToolWaiting:
+				u.Tool.CancelMode = r.cancelMode(u.Tool.Name)
+				if u.Tool.Phase == agent.ToolWaiting {
+					u.Tool.Interruptible = r.toolMeta(u.Tool.Name).WaitInterruptible
+				}
+			}
+		}
+		update(u)
+	}
 }
 
 // emitToolRunning 上报工具调用进入 running（Name 供 UI/审计关联）。

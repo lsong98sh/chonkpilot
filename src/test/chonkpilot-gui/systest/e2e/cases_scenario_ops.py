@@ -226,11 +226,25 @@ def s_scen_matrix_01(env):
 
     panel = ("const ps=[...document.querySelectorAll('.prim-panel')]"
              ".filter(x=>x.getBoundingClientRect().width>0);"
-             "const P=ps.find(x=>{const e=x.querySelector('.prim-path');"
-             "return e&&e.textContent.trim().endsWith('代码审查.agent.md');});")
-    P = env.wait(lambda: True if env.js(
-        "(()=>{%s return !!P&&!!P.querySelector('.agent-editor');})()" % panel) is True else None,
-        "app 智能体原语面板打开", timeout=25)
+             "const P=ps.find(x=>String(x.dataset.path||'')"
+             ".split(String.fromCharCode(92)).join('/')"
+             ".endsWith('代码审查.agent.md'));")
+    try:
+        P = env.wait(lambda: True if env.js(
+            "(()=>{%s return !!P&&!!P.querySelector('.agent-editor');})()" % panel) is True else None,
+            "app 智能体原语面板打开", timeout=25)
+    except Exception:
+        try:
+            print("    [diag] agent-panel: %s" % json.dumps(env.jsj(
+                """JSON.stringify({panels:[...document.querySelectorAll('.prim-panel')]
+                  .map(p=>({w:p.getBoundingClientRect().width,p:p.dataset.path||'',
+                            ed:!!p.querySelector('.agent-editor')})),
+                  console:((window.__ckConsole||[]).slice(-5))})"""), ensure_ascii=False)[:800], flush=True)
+            print("    [diag] console entries: %s" % json.dumps(
+                (env.client.console() or {}).get("entries", [])[-6:], ensure_ascii=False)[:1500], flush=True)
+        except Exception as e:
+            print("    [diag] 诊断失败: %s" % e, flush=True)
+        raise
     env.check("app 智能体原语面板就绪", P is True)
 
     click_tools = ("(()=>{%s if(!P)return 'no-panel';const ed=P.querySelector('.agent-editor');"

@@ -208,6 +208,7 @@ WS 化只需替换载体；真正的缺口是 **history 旁路注册**（G4）�
   bridgebus `history-tool-call` / `mcp-tools-*` 路由。
 - 行为差异（有意）：工具面**静态注册**（不再随 `history.enabled`/git 动态摘除），不可用时由调用返回
   错误文本；`hot_tools: []` 保证默认不下发（发现走 `mcp_find`/`mcp_load`，UI 可用 `tool_hot` 覆盖）。
+  —— **已被 S6 取代**：工具面随门控动态注册/注销。
 - 验收（已过）：
   - gateway `TestPreHookServerLevel`（registry 计数/移除归零）+ `TestPreHookServerSpecParsedToGateway`
     （真实 `servers/register` → 进程内 Streamable HTTP MCP server → 工具执行前钩子被调用一次 →
@@ -217,6 +218,26 @@ WS 化只需替换载体；真正的缺口是 **history 旁路注册**（G4）�
     全绿（前置钩子打点 / 轮末补点 / 非 git 与未启用报错 / 无用户分支提交）；
   - 真实 GUI：`plugin-history connected: 4 tools`、`plugin.mcp.register status=ok`、
     `plugin.tool.bind status=ok`（钩子主题绑定）。
+
+### S6 · history 工具面动态暴露 + 前置钩子作用域 ✅ 2026-11-29
+S5 的「工具面静态注册 + 默认声明全局前置钩子」有两个后果：history 关闭时 4 枚工具仍占工具面；
+且 gateway 只要发现**任一**前置钩子，就把**所有**工具调用改为 pending 异步（表现为所有任务被
+「转后台执行」；e2e 092901 批 11 个失败即此）。S6 收敛为「按需登记 + 显式作用域」：
+
+- SDK（`framework/plugin/src/sdk`）：`Options.MCPDeferred` 让 `Run` **不**自动 `plugin.mcp.register`；
+  新增 `StartMCP(ctx)`（等 `plugin.register` 完成后登记，幂等）与 `StopMCP(ctx)`（注销 + 关 server，幂等）。
+  manifest `mcp` 增 `pre_hook_scope`（`self` 缺省 / `global`），随注册上报。
+- 宿主/gateway：`MCPRegistration` / `regServerSpec` / `ServerEntry` 增 `PreHookScope`；registry 维护
+  `globalHooks` 计数与 `GlobalPreHookSubjects()`；`preHookSubjectsFor` = 全局钩子 + 本 server 自身作用域
+  钩子（global 已覆盖则不重复）。语义：`self` = 只对本 server 自己的工具生效；`global` = 覆盖所有 server。
+- history 插件：`MCPDeferred: true`；可见性门（`enabled && workdir is git`，多实例「任一满足」）变化时
+  回调插件，由**单 worker 串行收敛**到最新期望值（避免 Start/Stop 乱序），调用 `StartMCP`/`StopMCP`；
+  manifest 声明 `pre_hook_scope: "global"`（逻辑删改前要对**其它 server 的文件工具**打点）。
+- 结果：默认（history 未启用）→ 工具面只有 4 个基础工具、无任何前置钩子、工具调用走同步；
+  启用且 git → 热注册 4 工具 + 全局打点；非 git / 关闭 / 实例退出 → 注销回原状。
+- 验收：framework `TestMCPDeferredDynamicRegister`、`TestMCPRegisterCarriesPreHookScope`；
+  gateway `TestPreHookGlobalScopeCoversOtherServers` + 原 self 作用域用例；history
+  `TestToolsVisibilityByGateAndGit`；全量 e2e 116 点（真实 LLM 四角色群聊在内）。
 
 ---
 

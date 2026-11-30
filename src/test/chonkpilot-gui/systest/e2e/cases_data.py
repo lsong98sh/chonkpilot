@@ -95,6 +95,10 @@ def s_cfg_02_prj_batch(env):
     env.eq("prj 键 a", lst.get(a), va)
     env.eq("prj 键 b", lst.get(b), vb)
 
+    # refresh 是**异步广播**：回读（list 响应）可能先于事件到达；先等事件，再留 300ms
+    # 确认无重复（「只广播 1 条」语义不变），避免批量写用例被时序抖动打成 flake。
+    env.wait(lambda: env.events("data-prj-config-refresh") or None, "refresh 到达", timeout=10)
+    time.sleep(0.3)
     refs = env.events("data-prj-config-refresh")
     env.check("批量写只广播 1 条 refresh", len(refs) == 1, "n=%d" % len(refs))
     if refs:

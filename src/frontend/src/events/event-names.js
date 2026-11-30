@@ -69,6 +69,19 @@ export const EventNames = {
   // **不带 instance_id** → 全局：每个窗口的桥各自转发 → **所有窗口都收到**）。
   // 用途 = 主窗侧改会话标题 → 已开**对话窗口**标题跟随（61 §3.2 · G-48 ⑦ / #12）。
   sessionTitleChanged: 'data-session-title-changed',
+  // 会话归档/置顶变更**下行广播**（服务方在 `data-session-meta-set` / `workspace-action`
+  // 写库成功后发出；不带 instance_id → 全局，所有窗口的 store 据此收敛）。
+  sessionMetaChanged: 'data-session-meta-changed',
+  // 项目清单变更**下行广播**（Manager 在 update/add/remove 后发出；全局）：
+  // 载荷 = { projects: [全量项目视图], order: [work_dir 顺序] }。
+  projectChanged: 'gui.project.changed',
+  // 工作区动作（唯一后端入口）：UI 菜单 / LLM 工具共用；kind=session|project。
+  workspaceAction: 'workspace-action',
+  // 工作区动作执行失败**定向**回源窗口（v-mq 触发不 await，不能静默失败）。
+  workspaceActionFailed: 'workspace-action-failed',
+  // 工作区 UI 本地动作（前端内部；需确认/行内编辑/外部命令等 UI 流程）：
+  // 由菜单发，组件订阅后执行；状态变更类再转 workspace-action。
+  workspaceUiAction: 'workspace-ui-action',
   generateToken: 'generate-token',
   generateDone: 'generate-done',
   generateError: 'generate-error',
@@ -296,4 +309,15 @@ export const EventNames = {
   filetreeModeSelect: 'filetree-mode-select', // payload {mode:'project'|'sessions'|'memory'|'extensions'[, ext]}
   //   扩展页（mode='extensions'）下 ext = 子 tab（'resource'|'skill'|'tool'|'prompt'|'agent'）；仅扩展页受理 ext。
   filetreeModeRefresh: 'filetree-mode-refresh', // 扩展页 / 记忆列表手动刷新
+
+  // ── 布局控制 / 观察面（v10，2026-11-30；schema：frontend-local → scope=instance）──
+  // 不跨项目进程：同项目其它窗口可经这些主题激活页签 / 显隐区域 / 开合抽屉 / 打开菜单 / 执行命令。
+  layoutTabActivate: 'layout-tab-activate',
+  layoutTabOpen: 'layout-tab-open',
+  layoutTabClose: 'layout-tab-close',
+  layoutAreaVisible: 'layout-area-visible',
+  layoutDrawer: 'layout-drawer',
+  layoutMenuOpen: 'layout-menu-open',
+  layoutCommand: 'layout-command',
+  layoutState: 'layout-state', // 布局运行态变化（观侧面；framework `stateNotify` 发出）
 }

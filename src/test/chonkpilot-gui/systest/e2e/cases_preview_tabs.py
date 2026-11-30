@@ -43,9 +43,9 @@ def _active_name(env):
 
 
 def _panel_order(env):
+    # 顶部文件名已移除（2026-11-29 用户口径：文件名改作页签 tooltip）→ 面板自带的 data-path 为准。
     return env.jsj("JSON.stringify([...document.querySelectorAll('.code-view .tab-panel')]"
-                   ".map(p=>{const e=p.querySelector('.file-path');"
-                   "return e?e.textContent.trim():''}))") or []
+                   ".map(p=>p.getAttribute('data-path') || ''))") or []
 
 
 def _preview_handle_idx(env):
@@ -106,9 +106,11 @@ def s_preview_02_tabs_and_selection(env):
     errs_before = len(((env.client.console() or {}).get("entries") or []))
 
     # 1) 选中浮条：先等面板内容稳定两次采样，再建立选区（防抖动吞掉 selectionchange）
+    env.snap()  # B7：打开页签前基线
     env.emit("file-open", {"path": env.posix(env.path(sel_rel)), "temporary": False})
     env.wait(lambda: True if _active_name(env) == sel_rel else None,
              "选中浮条夹具页签激活", timeout=20)
+    env.snap_diff("打开页签后 DOM 变化（预览面板渲染）")
 
     def _stable():
         return env.jsj("JSON.stringify((()=>{const t=document.querySelector("
@@ -169,10 +171,12 @@ def s_preview_02_tabs_and_selection(env):
     env.check("页签数 ≥ 13", int(st.get("n") or 0) >= 13, st.get("n"))
 
     # 3) 弹框列出全部页签（顺序一致），选中第 5 项 → 移到首位，面板顺序不变
+    env.snap()  # B7：弹框打开前基线
     env.js("document.querySelector('.code-view .tb-bar.tb-bottom .tb-more')"
            "?.dispatchEvent(new MouseEvent('click',{bubbles:true})); 'ok'")
     env.wait(lambda: True if env.js("!!document.querySelector('.tb-more-pop')") is True else None,
              "溢出弹框出现", timeout=15)
+    env.snap_diff("打开页签弹框后 DOM 变化（弹框出现）")
     pop = env.jsj("JSON.stringify([...document.querySelectorAll('.tb-more-item .tb-more-name')]"
                   ".map(n=>n.textContent.trim()))") or []
     env.eq("弹框列出全部页签且顺序一致", pop, names)
@@ -181,10 +185,12 @@ def s_preview_02_tabs_and_selection(env):
     picked = pop[pick]
     expected = [picked] + names[:pick] + names[pick + 1:]
     panels_before = _panel_order(env)
+    env.snap()  # B7：切换页签前基线
     env.js("""(()=>{const it=document.querySelectorAll('.tb-more-item')[%d];
       if(it) it.dispatchEvent(new MouseEvent('click',{bubbles:true}));return 'ok';})()""" % pick)
     env.wait(lambda: True if not env.js("!!document.querySelector('.tb-more-pop')") else None,
              "选中后弹框关闭", timeout=10)
+    env.snap_diff("切换页签后 DOM 变化（激活态/面板切换）")
     after = _tabbar(env).get("names") or []
     env.eq("选中项移到显示首位、其余相对顺序顺移", after, expected)
     env.check("选中后激活该页签", _active_name(env) == picked, _active_name(env))

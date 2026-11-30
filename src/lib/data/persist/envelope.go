@@ -169,7 +169,9 @@ func (s *Service) handleSession(action string, payload []byte) {
 
 	switch action {
 	case "list":
-		resp, err := s.SessionList(facade.SessionListRequest{InstanceID: p.InstanceID, Scope: p.scope()})
+		resp, err := s.SessionList(facade.SessionListRequest{
+			InstanceID: p.InstanceID, Scope: p.scope(), IncludeArchived: bool(f.IncludeArchived),
+		})
 		if err != nil {
 			failf("%v", err)
 			return
@@ -232,6 +234,15 @@ func (s *Service) handleSession(action string, payload []byte) {
 	case "active-set":
 		if _, err := s.SessionActiveSet(facade.SessionActiveSetRequest{
 			InstanceID: p.InstanceID, Scope: p.scope(), SessionID: sid, DialogID: f.DialogID,
+		}); err != nil {
+			failf("%v", err)
+			return
+		}
+		okf(wire.OKResult())
+	case "meta-set":
+		if _, err := s.SessionMetaSet(facade.SessionMetaSetRequest{
+			InstanceID: p.InstanceID, Scope: p.scope(), SessionID: sid, DialogID: f.DialogID,
+			Archived: f.Archived, Pinned: f.Pinned,
 		}); err != nil {
 			failf("%v", err)
 			return

@@ -31,8 +31,12 @@ type Manifest struct {
 		Origin    string         `json:"origin"`
 		Tools     []ManifestTool `json:"tools"`
 		// PreHookSubject：server 级前置钩子主题（可选）。随 plugin.mcp.register 上报给宿主，
-		// 由 gateway 在任意工具执行前同步调用（失败即拒绝）。history 使用（S5）。
+		// 由 gateway 在工具执行前调用（失败即拒绝）。history 使用（S5）。
 		PreHookSubject string `json:"pre_hook_subject"`
+		// PreHookScope：钩子作用域（可选）："" / "self"（缺省）= 仅该 server 名下工具；
+		// "global" = 全工具面（任何 server 的任意工具）—— 文件历史这类「执行工具前打点」
+		// 必须覆盖其它 server 的写文件工具，故 history 显式声明 global（2026-11-29）。
+		PreHookScope string `json:"pre_hook_scope"`
 	} `json:"mcp"`
 
 	Config struct {

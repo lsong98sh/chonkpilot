@@ -229,10 +229,20 @@ func (b *internalBus) replyIfResult(v *Value, reqID string) {
 	resp := map[string]any{"req_id": reqID, "ok": !hasErrs}
 	if hasErrs {
 		msgs := make([]string, 0, len(v.Errors))
+		codes := make([]string, 0, len(v.Errors))
 		for _, e := range v.Errors {
 			msgs = append(msgs, e.Error())
+			// 稳定错误码（可选；与 errors 同序）：filesys 等 mapErr 实现 Code()。
+			if ce, ok := e.(interface{ Code() string }); ok {
+				codes = append(codes, ce.Code())
+			} else {
+				codes = append(codes, "")
+			}
 		}
 		resp["error"] = strings.Join(msgs, "; ")
+		if len(codes) > 0 {
+			resp["error_codes"] = codes
+		}
 	} else {
 		resp["result"] = v.Result
 	}

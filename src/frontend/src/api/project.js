@@ -12,6 +12,7 @@ const PROJECT_TOPICS = {
   add: MsgTopics.guiProjectAdd,
   remove: MsgTopics.guiProjectRemove,
   list: MsgTopics.guiProjectList,
+  update: MsgTopics.guiProjectUpdate,
 }
 
 function guiProject(action, body = {}) {
@@ -33,6 +34,16 @@ export function addProject(workDir, dataDir = '') {
 
 export function removeProject(workDir) {
   return guiProject('remove', { work_dir: workDir })
+}
+
+/**
+ * 工作区项目元数据更新（不改磁盘）：
+ *  - { work_dir, label } 显示名
+ *  - { order: [work_dir…] } 全量顺序（拖拽后整组提交）
+ *  - { work_dir, pinned } / { work_dir, show_archived }
+ */
+export function updateProject(patch = {}) {
+  return guiProject('update', patch)
 }
 
 export async function listProjects() {

@@ -30,6 +30,10 @@ export const icons = {
   // Folder icons
   'folder': '<svg viewBox="0 0 1024 1024" fill="currentColor"><path d="M42.666667 213.333333a85.333333 85.333333 0 0 1 85.333333-85.333333h245.930667a85.333333 85.333333 0 0 1 76.330666 47.189333L490.666667 256H896a85.333333 85.333333 0 0 1 85.333333 85.333333v469.333334a85.333333 85.333333 0 0 1-85.333333 85.333333H128a85.333333 85.333333 0 0 1-85.333333-85.333333V213.333333z m853.333333 85.333334H85.333333v512a42.666667 42.666667 0 0 0 37.674667 42.368L128 853.333333h768a42.666667 42.666667 0 0 0 42.368-37.674666L938.666667 810.666667V341.333333a42.666667 42.666667 0 0 0-37.674667-42.368L896 298.666667zM373.930667 170.666667H128a42.666667 42.666667 0 0 0-42.368 37.674666L85.333333 213.333333v42.666667h357.632l-30.890666-61.738667a42.666667 42.666667 0 0 0-32.853334-23.253333L373.973333 170.666667z"/></svg>',
   'folder-opened': '<svg viewBox="0 0 1024 1024" fill="currentColor"><path d="M853.333333 938.666667 42.666667 938.666667c-25.6 0-42.666667-17.066667-42.666667-42.666667L0 128c0-25.6 17.066667-42.666667 42.666667-42.666667l298.666667 0c25.6 0 42.666667 17.066667 42.666667 42.666667l0 42.666667 469.333333 0c25.6 0 42.666667 17.066667 42.666667 42.666667l0 170.666667c0 25.6-17.066667 42.666667-42.666667 42.666667s-42.666667-17.066667-42.666667-42.666667L810.666667 256 341.333333 256C315.733333 256 298.666667 238.933333 298.666667 213.333333L298.666667 170.666667 85.333333 170.666667l0 682.666667 768 0c25.6 0 42.666667 17.066667 42.666667 42.666667S878.933333 938.666667 853.333333 938.666667z"/><path d="M853.333333 938.666667 42.666667 938.666667c-12.8 0-25.6-4.266667-34.133333-17.066667S0 900.266667 0 887.466667l128-512C132.266667 354.133333 149.333333 341.333333 170.666667 341.333333l810.666667 0c12.8 0 25.6 4.266667 34.133333 17.066667S1024 379.733333 1024 392.533333l-128 512C891.733333 925.866667 874.666667 938.666667 853.333333 938.666667zM98.133333 853.333333l721.066667 0 106.666667-426.666667L204.8 426.666667 98.133333 853.333333z"/></svg>',
+  // 细线（lucide 口径）目录图标：与关闭态保持同一线宽，避免「打开态比关闭态粗」
+  'folder-outline': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
+  // 注册表（扩展视图）：表格 + 钥匙（细线，语义 = 可枚举/可配置的注册项）
+  'registry': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M9 9v12"/><circle cx="15" cy="15" r="2"/><path d="M17 15h4"/><path d="M18 15v2.5"/></svg>',
   'folder-delete': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><path d="M10 12l4 4M14 12l-4 4"/></svg>',
 
   // Document
@@ -67,6 +71,7 @@ export const icons = {
   'shield': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
   'star-filled': '<svg viewBox="0 0 24 24" fill="currentColor"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
   'list': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>',
+  'message-square-plus': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M12 7v6"/><path d="M9 10h6"/></svg>',
   'message-box': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
 
   // Thinking / Reasoning
@@ -310,6 +315,8 @@ export const icons = {
   'camera': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>',
   'image': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>',
   'images': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 22H4a2 2 0 0 1-2-2V6"/><path d="m22 13-1.296-1.296a2.41 2.41 0 0 0-3.408 0L11 18"/><circle cx="12" cy="8" r="2"/><rect width="16" height="16" x="6" y="2" rx="2"/></svg>',
+  'image-off': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="2" y2="22"/><path d="M10.41 10.41a2 2 0 1 1-2.83-2.83"/><path d="M13.5 13.5 18 18"/><path d="M21 15V5a2 2 0 0 0-2-2H9"/><path d="M3 8v11a2 2 0 0 0 2 2h12"/></svg>',
+  'separator-horizontal': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h18"/><path d="m8 8 4-4 4 4"/><path d="m16 16-4 4-4-4"/></svg>',
   'music': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
   'video': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>',
   'film': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/></svg>',
@@ -351,7 +358,7 @@ export const iconGroups = [
     label: 'LLM',
     icons: [
       'sparkles', 'sparkle', 'brain', 'wand-sparkles', 'message-circle', 'send', 'lightbulb', 'network',
-      'atom', 'orbit', 'bot', 'icon-llm', 'think', 'effort', 'magic-stick', 'message-box', 'messages-square',
+      'atom', 'orbit', 'bot', 'icon-llm', 'think', 'effort', 'magic-stick', 'message-box', 'message-square-plus', 'messages-square',
       'chat-dot-round', 'chat-dot-square', 'new-window',
     ],
   },
@@ -368,7 +375,7 @@ export const iconGroups = [
     label: '文件',
     icons: [
       'file', 'file-plus', 'file-check', 'file-x', 'files', 'folder', 'folder-opened', 'folder-open',
-      'folder-plus', 'folder-minus', 'folder-cog', 'folder-delete', 'folder-tree', 'download', 'upload',
+      'folder-plus', 'folder-minus', 'folder-cog', 'folder-delete', 'folder-tree', 'folder-outline', 'download', 'upload',
       'paperclip', 'file-archive', 'file-image', 'database', 'server', 'copy-document', 'save', 'copy', 'paste',
     ],
   },
@@ -385,7 +392,7 @@ export const iconGroups = [
     key: 'config',
     label: '配置',
     icons: [
-      'toggle-left', 'toggle-right', 'key', 'fingerprint', 'shield-check', 'shield', 'bell-ring', 'bell',
+      'toggle-left', 'toggle-right', 'key', 'registry', 'fingerprint', 'shield-check', 'shield', 'bell-ring', 'bell',
       'volume-2', 'sliders', 'sliders-horizontal', 'settings', 'setting', 'settings-2', 'monitor-check',
       'palette', 'sunny', 'moon', 'moon-night', 'language', 'lock', 'unlock', 'eye', 'eye-closed', 'eye-off',
       'pin', 'pin-off', 'help', 'info',
@@ -407,7 +414,7 @@ export const iconGroups = [
     label: '媒体',
     icons: [
       'play', 'pause', 'skip-forward', 'skip-back', 'volume', 'volume-x', 'mic', 'mic-off', 'camera',
-      'image', 'images', 'music', 'video', 'film', 'headphones', 'radio', 'podcast', 'external-link', 'link',
+      'image', 'images', 'image-off', 'separator-horizontal', 'music', 'video', 'film', 'headphones', 'radio', 'podcast', 'external-link', 'link',
     ],
   },
   {

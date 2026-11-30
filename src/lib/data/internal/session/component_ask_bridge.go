@@ -7,7 +7,7 @@ import (
 	"github.com/chonkpilot/chonkpilot-data"
 	"github.com/chonkpilot/chonkpilot-data/facade"
 	"github.com/chonkpilot/chonkpilot-data/internal/kernel"
-	"github.com/lsong98sh/chonkpilot-agent/session/component"
+	sessioncomponent "github.com/chonkpilot/chonkpilot-data/internal/sessioncomponent"
 )
 
 // componentAskPending 是单库 `askPendingIn` 的组件版：组件回原始行，本函数做 DTO 映射。
@@ -16,7 +16,7 @@ func (s *Service) componentAskPending(prj *data.DB, dialogID string, req facade.
 	if err != nil {
 		return nil, err
 	}
-	recs, err := comp.AskPending(component.AskPendingCmd{
+	recs, err := comp.AskPending(sessioncomponent.AskPendingCmd{
 		DialogID:    dialogID,
 		AskID:       req.AskID,
 		PendingOnly: req.PendingOnly,

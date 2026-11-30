@@ -29,6 +29,7 @@ import (
 
 	"github.com/chonkpilot/chonkpilot-appwire"
 	"github.com/chonkpilot/chonkpilot-data"
+	"github.com/chonkpilot/chonkpilot-data/runtimecache"
 	"github.com/chonkpilot/chonkpilot-gui/bridge"
 	"github.com/chonkpilot/chonkpilot-gui/mqpolicy"
 	"github.com/chonkpilot/chonkpilot-llm/llmbridge"
@@ -129,8 +130,9 @@ func runMain(distFS fs.FS, opts gui.Options, activations <-chan singleinstance.C
 	var testPort int
 	var llmBase, llmModel string
 	var noServer bool
+	var noTray bool
 	var uiAssetsAddr string
-	flag.StringVar(&workDir, "work-dir", "", "工作目录（前端文件树根）")
+	flag.StringVar(&workDir, "work-dir", "", "初始**选中**的项目目录（工作区仍列出全部项目，不按它过滤；单例由用户级实例锁保证）")
 	flag.StringVar(&bridgeURL, "bridge-url", "", "分离形态（-tags split 编译）下 bridge 对端地址（HTTP）；合并单进程形态（默认构建）忽略")
 	// 兼容旧名（已废弃，勿在新脚本中使用）：nats-url 语义已演进为 bridge-url，
 	// 仅在未显式给出 --bridge-url 时生效，避免既有脚本/参数失效。
@@ -143,6 +145,9 @@ func runMain(distFS fs.FS, opts gui.Options, activations <-chan singleinstance.C
 	flag.StringVar(&llmBase, "llm-base", "http://127.0.0.1:8901/v1", "OpenAI 兼容 base URL（inprocess 会话服务）")
 	flag.StringVar(&llmModel, "llm-model", "mock", "默认 LLM 模型名（inprocess 会话服务）")
 	flag.BoolVar(&noServer, "no-server", false, "不启动 inprocess 会话服务（UI 注入测试模式：注入事件完全控制回合，无真实 LLM）")
+	// --no-tray：自动化测试/无桌面环境不创建托盘图标（否则测试实例会与用户 app 各留一个
+	// 通知区图标；进程被强杀时还会留下 ghost 图标）。
+	flag.BoolVar(&noTray, "no-tray", false, "不创建托盘图标（自动化测试 / 无托盘环境）")
 	// 只读静态资产端口（UIBRIDGE-1）：第三方页面 include 公共前端资产用；`off` / 空 = 关闭。
 	// 仅 loopback（非 loopback 拒启）、只接受 GET/HEAD、路径硬白名单、无任何消息/动态接口。
 	flag.StringVar(&uiAssetsAddr, "ui-assets-addr", assetserver.DefaultAddr, "只读静态资产端口（/themes.css 与 /shared/<枚举文件>；off/空 = 关闭；仅 loopback）")
@@ -237,6 +242,22 @@ func runMain(distFS fs.FS, opts gui.Options, activations <-chan singleinstance.C
 	}
 	// 2026-11-02：桌面单体不再拉起 core-mcp-server（executor 已全退场，工具全部 runtime=builtin
 	// → 由内嵌 gateway 进程内注册）。`CHONKPILOT_EXTERNAL_TOOLS` 不再设置。
+	// 运行时小状态持久化（R1/R2）：审批缓存 + 计费明细落 usr 库（跨进程/重启复用）。
+	// 两者都是「宿主级事实」：审批缓存读失败按未命中（再询问，安全），计费写失败留内存重试
+	//（缓冲批量，不阻断轮次）；计费 store 关停前 flush。
+	usrDBPath := data.UserPath()
+	cacheLogf := func(format string, args ...any) {
+		if w := gui.LogFileSink(); w != nil {
+			_, _ = fmt.Fprintln(w, fmt.Sprintf(format, args...))
+		}
+	}
+	approvalCache := runtimecache.NewApprovalCache(usrDBPath, runtimecache.ApprovalOptions{Logf: cacheLogf})
+	costStore := runtimecache.NewCostStore(usrDBPath, runtimecache.CostOptions{Logf: cacheLogf})
+	defer func() {
+		if cerr := costStore.Close(); cerr != nil {
+			slog.Warn("cost store close failed", "err", cerr)
+		}
+	}()
 	app, err := appwire.Build(appwire.Snapshot(appwire.BootConfig{
 		Form:           opts.Form,
 		WorkDir:        workDir,
@@ -249,7 +270,12 @@ func runMain(distFS fs.FS, opts gui.Options, activations <-chan singleinstance.C
 		Filesys:        true,
 		Pool:           appwire.DefaultPool(),
 		EnvKeys:        []string{"CHONK_PLUGIN_LISTEN", "CHONK_LLM_UDS"},
-	}), appwire.BuildOptions{LogWriter: gui.LogFileSink()})
+	}), appwire.BuildOptions{
+		LogWriter:     gui.LogFileSink(),
+		ProjectStore:  hostProjectStore{},
+		ApprovalStore: approvalCache,
+		CostStore:     appwire.PersistentCostStore(costStore),
+	})
 	if err != nil {
 		return err
 	}
@@ -769,6 +795,17 @@ func runMain(distFS fs.FS, opts gui.Options, activations <-chan singleinstance.C
 	// ── 托盘（PRODSIM-1）：常驻入口 —— 显示日志 / 打开目录（最近目录 + 其他…）/ 项目列表 / 退出 ──
 	// 托盘不可用（启动失败）→ 退回旧行为：所有项目主窗口关闭即退出。
 	// （退出通道 exitCh / requestExit 已在建窗之前声明：测试通道 `/quit` 与托盘共用。）
+	if noTray {
+		// 自动化测试 / 无托盘环境：不注册 Shell_NotifyIcon（避免测试实例与用户 app 各留一个
+		// 通知区图标，以及进程被强杀后的 ghost 图标）。
+		slog.Info("tray disabled（--no-tray）")
+		waitAllProjectsClosed(
+			func() int { return len(env.Projects()) },
+			projectClosed.changed,
+			exitCh,
+		)
+		return nil
+	}
 	trayStop, trayErr := tray.Start(tray.Callbacks{
 		Tip:           "Chonkpilot",
 		OnDoubleClick: func() { env.ShowLogWindow() },
@@ -830,21 +867,29 @@ func runMain(distFS fs.FS, opts gui.Options, activations <-chan singleinstance.C
 
 // activationEnv 是 handleActivation 依赖的最小窗口面（测试可替身）。
 type activationEnv interface {
+	// ActivateProject 精确前置某 workdir 的项目主窗口（未打开 → false）。
+	ActivateProject(workDir string) bool
+	// ActivateProjectAny 前置任一已开项目窗口（仅“命令无 workdir”时兜底）。
 	ActivateProjectAny(preferred string) bool
 }
 
-// handleActivation 处理第二实例的激活请求（49 §2.22.6-5）：优先前置一个已打开的 workdir
-// 窗口（匹配本次启动 work_dir → 前台项目 → 最近活动 → 字典序兜底）；一个都没开 →
-// 执行「打开工作目录」（打开本次启动解析出的 work_dir）。
+// handleActivation 处理第二实例的激活请求：
+//   - 命令/启动带 workdir：**只精确前置同 workdir 的窗口**；没有则直接打开一个新的
+//     webview 窗口（工作区里只是选中该项目，仍显示全部项目）。不再回落到“任意项目窗口”。
+//   - 完全无 workdir（异常/旧命令）：兜底前置任一已开项目。
 func handleActivation(env activationEnv, open func(string) error, startupWorkDir string, cmd singleinstance.Command) {
 	if cmd.Cmd != singleinstance.CmdActivate {
 		return
 	}
 	target := strings.TrimSpace(cmd.WorkDir)
 	if target == "" {
-		target = startupWorkDir
+		target = strings.TrimSpace(startupWorkDir)
 	}
-	if env.ActivateProjectAny(target) {
+	if target == "" {
+		env.ActivateProjectAny("")
+		return
+	}
+	if env.ActivateProject(target) {
 		return
 	}
 	if err := open(target); err != nil {
@@ -864,7 +909,8 @@ func flagSet(name string) bool {
 }
 
 // DesktopWorkDir 返回本次启动解析出的**工作目录**（与 runMain 同口径：`--work-dir` →
-// 最近项目 → 默认工作目录 → 当前 cwd）。供壳在单例判定前使用（数据根与第二实例激活请求）。
+// 最近项目 → 默认工作目录 → 当前 cwd）。只用于“初始选中项目”与第二实例激活请求；
+// 进程单例是整机级（`singleinstance.AcquireGlobal`），与它无关。
 func DesktopWorkDir() string {
 	wd := scanWorkDirArg(os.Args[1:])
 	if wd == "" {
@@ -877,12 +923,8 @@ func DesktopWorkDir() string {
 }
 
 // DesktopDataRoot 返回本进程的**项目数据根**（`<work-dir>/.chonkpilot`），与 runMain 的
-// projectDataDir 同口径。供壳（`src/desktop`）在做进程单例判定**之前**使用：`singleinstance`
-// 以数据根指纹命名实例 UDS socket（同一数据根只允许一份进程，保护 bbolt 库不被双开；不同数据根可并存）。
-//
-// 此刻 flag.Parse 尚未执行（单例判定必须早于任何库/目录副作用），故自行读 `--work-dir`；
-// 未显式给出时与 runMain 同口径回落 defaultWorkDir()。无法确定工作目录 → 返回 ""，
-// 调用方退回全局单例 socket（`global.sock`，保住「整机一份」的旧行为）。
+// projectDataDir 同口径。供需要项目级路径时使用；**进程单例不使用它**（整机级单例见
+// `singleinstance.AcquireGlobal`）。
 func DesktopDataRoot() string {
 	wd := DesktopWorkDir()
 	if wd == "" {
