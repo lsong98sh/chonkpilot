@@ -74,3 +74,14 @@ test('前插更早历史（loadMore）：与现有消息同 id / 同 tool_call_i
   const add = withoutDuplicates(existing, older)
   assert.deepEqual(add.map((m) => m.id), ['tp_c1', 'tp_c2'])
 })
+test('运行期 manualThreshold 跨历史合并保留（超时裁决图标不因回填消失）', () => {
+  const hist = [pair('c1', 'tool', 'slow call')]
+  const local = pair('c1', 'assistant', '')
+  local.localOnly = true
+  local.manualThreshold = { options: ['detach', 'cancel'], timeout_s: 3, task_id: 'tk-1' }
+  const merged = mergeHistoryWithLocals(hist, [local])
+  assert.equal(merged.length, 1, '仍只有一张工具卡')
+  assert.equal(merged[0].role, 'tool', '保留历史视图')
+  assert.deepEqual(merged[0].manualThreshold, local.manualThreshold,
+    'manualThreshold 是运行期状态，须带到历史行')
+})

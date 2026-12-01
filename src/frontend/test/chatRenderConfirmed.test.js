@@ -108,3 +108,20 @@ test('④ sessionMessages：加载带代次守卫（切换会话丢弃过期批�
   // teardown：推进代次使在途加载全部失效
   assert.match(fnBody(src, 'function teardown()'), /loadGen\+\+/, 'teardown 须推进代次使在途加载失效')
 })
+
+test('⑤ sessionMessages：首屏惰性小批次 + 滚顶续载（不做后台自动预取）', () => {
+  const src = readSrc('utils/sessionMessages.js')
+  // 首屏与续载的批量口径（2026-11-30 用户口径：最近若干轮，滚动再加载）
+  assert.match(src, /const INITIAL_TARGET_MESSAGES = 50/, '首屏须小批量（50 条 ≈ 最近若干轮）')
+  assert.match(src, /const INITIAL_TARGET_BYTES = 256 \* 1024/, '首屏字节上限')
+  assert.match(src, /const OLDER_TARGET_MESSAGES = 100/, '滚顶续载批量')
+  assert.match(src, /const OLDER_TARGET_BYTES = 512 \* 1024/, '滚顶续载字节上限')
+  assert.doesNotMatch(src, /autoPreload/, '首屏后不得后台自动预取（否则惰性失效、LRU 切回成本变高）')
+  assert.doesNotMatch(src, /getTurnsPaginated\([^)]*300, 4 \* 1024 \* 1024/, '不得再首屏拉 300 条/4MB')
+  const load = fnBody(src, "async function loadMessages(sessionId, dialogId = '')")
+  assert.match(load, /getTurnsPaginated\(sessionId, '', INITIAL_TARGET_MESSAGES,\s*\n?\s*INITIAL_TARGET_BYTES, currentDialogId\)/,
+    '首屏须走 INITIAL_* 小批次参数')
+  const more = fnBody(src, 'async function loadMoreMessages()')
+  assert.match(more, /getTurnsPaginated\(currentSessionId, beforeTurnId, OLDER_TARGET_MESSAGES,\s*\n?\s*OLDER_TARGET_BYTES, currentDialogId\)/,
+    '滚顶须走 OLDER_* 续载参数')
+})

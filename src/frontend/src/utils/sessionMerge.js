@@ -22,7 +22,22 @@ export function mergeHistoryWithLocals(hist, locals) {
   const histToolCalls = new Set(
     base.filter((m) => m && m.type === 'tool_pair' && m.tool_call_id).map((m) => m.tool_call_id),
   )
+  // 运行期 UI 状态（`mcp-tools-timeout` 的 manualThreshold）不在 DB：历史重载若丢弃同
+  // tool_call_id 的本地工具卡，必须把该标记带到历史行，否则「转异步」图标会消失
+  // （多实例/会话切换时历史回填与超时事件并发，2026-11-30 复现）。
+  const localRuntime = new Map()
+  for (const m of (Array.isArray(locals) ? locals : [])) {
+    if (!m || m.type !== 'tool_pair' || !m.tool_call_id || !m.manualThreshold) continue
+    if (!localRuntime.has(m.tool_call_id)) localRuntime.set(m.tool_call_id, m.manualThreshold)
+  }
   const out = base
+  if (localRuntime.size) {
+    for (const h of out) {
+      if (!h || h.type !== 'tool_pair' || !h.tool_call_id || h.manualThreshold) continue
+      const flag = localRuntime.get(h.tool_call_id)
+      if (flag) h.manualThreshold = flag
+    }
+  }
   for (const m of (Array.isArray(locals) ? locals : [])) {
     if (!m) continue
     // 同一消息（tool_pair 恒为 tp_<tool_call_id>）→ 历史已有一份，不再追加。

@@ -426,12 +426,13 @@ def s_cron_03(env):
         env.check("会话列表（诊断）", True,
                   [s for s in _all_sess if "cron" in str(s.get("session_id") or "")
                    or "crontab" in str(s.get("session_id") or "")][:4] or _all_sess[:4])
+        # 未读水位由后端在通知落库后异步写入；全量批跑负载下 15s 会偶发不足（2026-11-30）。
         row = _wait(lambda: (lambda s: s if s.get("notify_unread") else None)(_sess_row(sid)),
-                    "主会话通知未读点", timeout=15, interval=0.5)
+                    "主会话通知未读点", timeout=30, interval=0.5)
         env.check("主会话列表行带 notify_unread", row.get("notify_unread") is True, row)
         c.req("data-session-active-set", {"session_id": sid})
         cleared = _wait(lambda: (lambda s: s if not s.get("notify_unread") else None)(_sess_row(sid)),
-                        "打开主会话后未读点清除", timeout=15, interval=0.5)
+                        "打开主会话后未读点清除", timeout=30, interval=0.5)
         env.check("打开会话后 notify_unread 持久化清除",
                   cleared.get("notify_unread") in (False, None), cleared)
 

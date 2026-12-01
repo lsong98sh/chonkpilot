@@ -3,7 +3,7 @@
 （迁移自 run_server_deps B1–B4、B10）。
 
 历史经既有消息面直接落库（`data-session-ensure-turn` / `append-message` / `complete-turn`），
-主会话 305 轮 → 首屏只加载最近 300 轮，滚顶触发更早消息加载；另一会话 3 轮用于切换恢复。
+主会话 305 轮 → 首屏只加载最近一小批（惰性），滚顶按批续载更早消息；另一会话 3 轮用于切换恢复。
 B10 用挂起 LLM 的实时轮注入超长 reasoning，验证「+更多」展开。
 """
 
@@ -66,9 +66,9 @@ def _paused(env):
 
 @case("S-CHAT-SCROLL-01", "会话消息", "滚顶加载更早消息 / 顶栏提示 / 自动滚动暂停恢复 / 切会话恢复 / 长内容+更多",
       stage="seeded", order=311, fp="33 主 chat 内容区（run_server_deps B1–B4/B10）",
-      desc="主会话 305 轮历史首屏加载最近 300 轮；滚顶 → 消息数增加、scrollHeight 增长且位置不回零、"
-           "顶栏提示出现（加载中/已到最早）；底部不暂停、上滚暂停、回底恢复；切到 3 轮会话仅 6 条"
-           "且末条为该会话内容，切回主会话恢复 ≥300 条；实时超长 reasoning →「+更多」展开。")
+      desc="主会话 305 轮历史首屏**惰性小批次**（非全量）；滚顶按批续载至 ≥300 条、scrollHeight 增长且"
+           "位置不回零、顶栏提示出现（加载中/已到最早）；底部不暂停、上滚暂停、回底恢复；切到 3 轮会话仅 6 条"
+           "且末条为该会话内容，切回主会话仍只加载最近一小批且最新内容正确；实时超长 reasoning →「+更多」展开。")
 def s_chat_scroll_01(env):
     rid = env.run_id
     main_sid = "e2e-scroll-%s" % rid
@@ -90,31 +90,50 @@ def s_chat_scroll_01(env):
           pick();return 'ok';})()""")
 
         _open_session(env, main_sid)
-        first = 0
-        samples = []
-        for _ in range(90):
-            first = _count(env)
-            samples.append(first)
-            if first >= 300:
-                break
-            time.sleep(1.0)
-        env.note("首屏加载采样", "counts=%s tag=%r empty=%s" % (
-            samples[-6:], env.js("document.querySelector('.chat-session-tag')"
-                                "?.textContent || ''"),
+        latest = "assistant-text-%03d" % (MAIN_PAIRS - 1)
+        first = env.wait(lambda: _count(env)
+                         if 0 < _count(env) < n_main and latest in _last_text(env) else None,
+                         "首屏惰性小批次", timeout=30)
+        env.note("首屏加载采样", "count=%d full=%d tag=%r empty=%s" % (
+            first, n_main, env.js("document.querySelector('.chat-session-tag')"
+                                  "?.textContent || ''"),
             env.js("!!document.querySelector('.empty-inside')")))
-        env.check("首屏加载最近 300 轮（≥300 条）", first >= 300, first)
+        env.check("首屏只加载最近一小批（lazy，< 全量）", 0 < first < n_main, first)
+        env.check("首屏批量 ≈ 最近若干轮（≤80 条）", first <= 80, first)
 
-        # B4 切到 other → 6 条且末条为本会话内容；切回恢复
-        _open_session(env, other_sid)
-        env.wait(lambda: True if _count(env) == 6 else None, "other 会话 6 条", timeout=40)
-        env.check("切会话 other → 6 条且内容匹配",
-                  _count(env) == 6 and "other text" in _last_text(env),
-                  {"n": _count(env), "last": _last_text(env)[:60]})
-        _open_session(env, main_sid)
-        back = env.wait(lambda: _count(env) if _count(env) >= 300 else None,
-                        "切回主会话消息恢复", timeout=90)
-        env.check("切回主会话恢复 ≥300 条且最新内容非空",
-                  back >= 300 and bool(_last_text(env).strip()), {"n": back})
+        # B2/B1：滚顶**按批续载**（每批 100 条），直到覆盖 ≥300 条；不做后台预取。
+        sh_before = float(env.js("document.querySelector('.message-list')?.scrollHeight || 0") or 0)
+        loaded = first
+        samples = [first]
+        stagnant = 0
+        for _ in range(12):
+            _to_top(env)
+            time.sleep(1.0)
+            _to_bottom(env)
+            time.sleep(0.8)
+            n = _count(env)
+            samples.append(n)
+            if n >= 300:
+                loaded = n
+                break
+            stagnant = stagnant + 1 if n <= loaded else 0
+            loaded = n
+            if stagnant >= 2:
+                break
+        env.note("滚顶采样", "first=%d samples=%s indicator=%r" % (
+            first, samples[-8:],
+            env.js("document.querySelector('.top-indicator')?.textContent?.trim() || ''")))
+        env.check("滚顶按批续载更早消息（累计 ≥300 条）", loaded >= 300,
+                  {"first": first, "loaded": loaded, "samples": samples})
+        _scroll(env, "el.scrollTop=Math.floor(el.scrollHeight*0.4)")
+        time.sleep(0.5)
+        sh_after = float(env.js("document.querySelector('.message-list')?.scrollHeight || 0") or 0)
+        st_mid = float(env.js("document.querySelector('.message-list')?.scrollTop || 0") or 0)
+        env.check("续载后内容高度增长且中部滚动位置可保持",
+                  sh_after > sh_before and st_mid > 0,
+                  {"sh": [sh_before, sh_after], "st": st_mid})
+        texts = env.jsj("JSON.stringify(window.__topTexts||[])") or []
+        env.check("顶栏提示出现（加载中/已到最早）", bool(texts), texts[:4])
 
         # B3 自动滚动暂停/恢复（在底部不暂停；上滚暂停；回底恢复）
         _to_bottom(env)
@@ -127,41 +146,18 @@ def s_chat_scroll_01(env):
         time.sleep(0.8)
         env.check("回底 → 自动滚动恢复", not _paused(env))
 
-        # B2/B1 滚顶加载更早消息 + 顶栏提示
-        # 窗口化下顶部只渲染最早几项（data-idx 小），故每次滚顶后回到底部再取总数。
-        _to_bottom(env)
-        time.sleep(0.6)
-        before = _count(env)
-        sh_before = float(env.js("document.querySelector('.message-list')?.scrollHeight || 0") or 0)
-        loaded = None
-        samples = []
-        for _ in range(12):
-            _to_top(env)
-            time.sleep(1.0)
-            _to_bottom(env)
-            time.sleep(0.8)
-            n = _count(env)
-            samples.append(n)
-            if n > before:
-                loaded = n
-                break
-        env.note("滚顶采样", "before=%d samples=%s indicator=%r" % (
-            before, samples[-8:],
-            env.js("document.querySelector('.top-indicator')?.textContent?.trim() || ''")))
-        if loaded:
-            env.check("滚顶加载更早消息（总数增加）", loaded > before,
-                      {"before": before, "after": loaded})
-            _scroll(env, "el.scrollTop=Math.floor(el.scrollHeight*0.4)")
-            time.sleep(0.5)
-            sh_after = float(env.js("document.querySelector('.message-list')?.scrollHeight || 0") or 0)
-            st_mid = float(env.js("document.querySelector('.message-list')?.scrollTop || 0") or 0)
-            env.check("加载后内容高度增长且中部滚动位置可保持",
-                      sh_after > sh_before and st_mid > 0,
-                      {"sh": [sh_before, sh_after], "st": st_mid})
-        else:
-            env.note("滚顶未新增（首屏已全量加载）", "before=%d" % before)
-        texts = env.jsj("JSON.stringify(window.__topTexts||[])") or []
-        env.check("顶栏提示出现（加载中/已到最早）", bool(texts), texts[:4])
+        # B4 切到 other → 6 条且末条为本会话内容；切回主会话 → 同样惰性首屏（不是 300 条）
+        _open_session(env, other_sid)
+        env.wait(lambda: True if _count(env) == 6 else None, "other 会话 6 条", timeout=40)
+        env.check("切会话 other → 6 条且内容匹配",
+                  _count(env) == 6 and "other text" in _last_text(env),
+                  {"n": _count(env), "last": _last_text(env)[:60]})
+        _open_session(env, main_sid)
+        back = env.wait(lambda: _count(env)
+                        if 0 < _count(env) < n_main and latest in _last_text(env) else None,
+                        "切回惰性首屏", timeout=30)
+        env.check("切回主会话同样只加载最近一小批（惰性/LRU）", 0 < back < n_main, back)
+        env.check("切回后最新内容正确", latest in _last_text(env), _last_text(env)[:60])
 
         # B10 长 reasoning → +更多 展开
         srv, port = _start_hang()

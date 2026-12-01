@@ -5,6 +5,21 @@ import { classifyError } from './errorMessage'
 import { mergeHistoryWithLocals, withoutDuplicates } from './sessionMerge'
 import { normalizeToolStatus } from './toolStatus'
 
+/**
+ * 聊天历史**惰性分页**（2026-11-30 恢复用户口径）。
+ *
+ *  · 首屏只取最近一小批（50 条 / 256KB ≈ 最近若干轮），**不做后台自动预取**；
+ *  · 滚到顶部才续载更早一批（100 条 / 512KB）；
+ *  · LRU 淘汰 ChatPanel 后切回 = 普通挂载 → 同样只拉首屏小批次，不会重放几百轮。
+ *
+ * 后端按**整轮**取（target_messages/target_bytes 是上限，至少返回一轮），
+ * 因此实际条数可能略超；长工具轮也不会被截断。
+ */
+const INITIAL_TARGET_MESSAGES = 50
+const INITIAL_TARGET_BYTES = 256 * 1024
+const OLDER_TARGET_MESSAGES = 100
+const OLDER_TARGET_BYTES = 512 * 1024
+
 function computeContentSize(callArgs, result) {
   let sz = 0
   if (callArgs) sz += typeof callArgs === 'string' ? callArgs.length : JSON.stringify(callArgs).length
@@ -87,13 +102,12 @@ export function createSessionMessages() {
   const turnActive = ref(false)
   const hasMore = ref(true)        // whether there are older turns to load
   const loadingMore = ref(false)   // whether a load-more is in progress
-  const loadingMessages = ref(false) // 初始加载进行中：防止 onScroll/auto-preload 在加载未完成时误触发 loadMore
+  const loadingMessages = ref(false) // 初始加载进行中：防止 onScroll 在加载未完成时误触发 loadMore
   let currentSection = null
   let loadedTurnIds = new Set()    // set of turn IDs already loaded
   let currentSessionId = null       // track which session is loaded
   let loadGen = 0                   // 加载代次：切换会话/teardown 递增；await 后校验以丢弃过期批次
   let msgIdSeq = 0                  // 消息 id 自增后缀：Date.now() 同毫秒会撞 → 追加序号保证唯一
-  let autoPreloadTimer = null       // 自动预取（后台补一批更早消息）定时器句柄（loadMessages/teardown 清理）
   let currentDialogId = ''          // 当前会话所属对话（一树一库；子会话 viewer 由父组件显式给）
 
   // ── 「加载中」占位（发送后立即显示 LLM 处理进度）──
@@ -277,8 +291,7 @@ export function createSessionMessages() {
     // 避免慢速返回把上一个会话的消息写进当前视图、或把新一代的 loading 标志置回。
     const gen = ++loadGen
 
-    // 切换/重载会话：取消上一会话挂起的自动预取定时器
-    if (autoPreloadTimer) { clearTimeout(autoPreloadTimer); autoPreloadTimer = null }
+    // 切换/重载会话：整体清空，随后只取**首屏小批次**（不做后台自动预取）
     messages.value = []
     turnActive.value = false
     currentSection = null
@@ -290,9 +303,9 @@ export function createSessionMessages() {
 
     try {
       const { getTurnsPaginated } = await import('../api/session')
-      // 目标消息数/字节数放大：普通对话 turn 单 turn 可达数十条消息，
-      // 50 条/200KB 的旧参数会让每批只返回 2~10 个 turn，滚顶加载体验极差。
-      const res = await getTurnsPaginated(sessionId, '', 300, 4 * 1024 * 1024, currentDialogId)
+      // 惰性首屏：只取最近一小批（最近若干轮）；更早历史由滚顶 `loadMoreMessages` 续载。
+      const res = await getTurnsPaginated(sessionId, '', INITIAL_TARGET_MESSAGES,
+                                          INITIAL_TARGET_BYTES, currentDialogId)
       if (gen !== loadGen) return // 代次已变：丢弃本批，不写任何状态
       if (res && res.messages) {
         // 竞态保护（2026-10-31）：loadMessages 期间本地新增的消息（乐观 user 气泡 / 流式
@@ -311,15 +324,7 @@ export function createSessionMessages() {
           loadedTurnIds.add(t.turn_id)
         }
       }
-      // Auto-preload: if there are more turns, fetch one extra batch in background
-      // so the user doesn't hit the top immediately.
-      if (hasMore.value && messages.value.length > 0) {
-        if (autoPreloadTimer) clearTimeout(autoPreloadTimer)
-        autoPreloadTimer = setTimeout(() => {
-          autoPreloadTimer = null
-          loadMoreMessages().catch(() => {})
-        }, 100)
-      }
+      // 首屏后**不再自动预取**：用户滚到顶部时才续载（真正惰性；LRU 切回成本 = 一小批）。
       return res
     } catch (e) {
       if (gen !== loadGen) return // 过期批次的失败不提示（属已切换的会话）
@@ -351,7 +356,8 @@ export function createSessionMessages() {
       const beforeTurnId = turns.value.length > 0 ? (turns.value[0].turn_id || '') : ''
 
       const { getTurnsPaginated } = await import('../api/session')
-      const res = await getTurnsPaginated(currentSessionId, beforeTurnId, 300, 4 * 1024 * 1024, currentDialogId)
+      const res = await getTurnsPaginated(currentSessionId, beforeTurnId, OLDER_TARGET_MESSAGES,
+                                          OLDER_TARGET_BYTES, currentDialogId)
 
       if (gen !== loadGen) return // 代次已变：丢弃本批，不写任何状态
       if (res && res.messages && res.messages.length > 0) {
@@ -380,7 +386,6 @@ export function createSessionMessages() {
 
   function teardown() {
     loadGen++ // 使在途加载全部失效（其 finally 不再回写状态）
-    if (autoPreloadTimer) { clearTimeout(autoPreloadTimer); autoPreloadTimer = null }
     messages.value = []
     turnActive.value = false
     currentSection = null
