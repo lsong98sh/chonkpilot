@@ -123,8 +123,12 @@ type metaRow struct {
 	revision      uint64
 	status        agent.ChatStatus
 	// snapshot 是 snapshotWire 的 JSON；空 = 尚无快照。
-	snapshot  string
-	updatedAt time.Time
+	// stateVersion >= 1 时它只承载 meta（列表在组件行里）。
+	snapshot      string
+	stateVersion  int
+	messagesCount uint64
+	turnsCount    uint64
+	updatedAt     time.Time
 }
 
 func encodeMeta(m metaRow) data.Record {
@@ -142,6 +146,9 @@ func encodeMeta(m metaRow) data.Record {
 		"revision":       encUint(m.revision),
 		"status":         string(status),
 		"snapshot":       m.snapshot,
+		"state_version":  encInt(m.stateVersion),
+		"messages_count": encUint(m.messagesCount),
+		"turns_count":    encUint(m.turnsCount),
 		"updated_at":     encTime(m.updatedAt),
 	}
 }
@@ -161,12 +168,27 @@ func decodeMeta(rec data.Record) (metaRow, error) {
 	if err != nil {
 		return metaRow{}, err
 	}
+	stateVersion, err := recordInt(rec, "state_version")
+	if err != nil {
+		return metaRow{}, err
+	}
+	messagesCount, err := recordUint(rec, "messages_count")
+	if err != nil {
+		return metaRow{}, err
+	}
+	turnsCount, err := recordUint(rec, "turns_count")
+	if err != nil {
+		return metaRow{}, err
+	}
 	return metaRow{
 		chatID:        recordString(rec, "chat_id"),
 		schemaVersion: schemaVersion,
 		revision:      revision,
 		status:        agent.ChatStatus(recordString(rec, "status")),
 		snapshot:      recordString(rec, "snapshot"),
+		stateVersion:  stateVersion,
+		messagesCount: messagesCount,
+		turnsCount:    turnsCount,
 		updatedAt:     updatedAt,
 	}, nil
 }

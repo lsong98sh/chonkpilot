@@ -25,7 +25,12 @@ type boltTx struct {
 	status        agent.ChatStatus
 	schemaVersion int
 	// snapshotJSON 是当前快照的 snapshotWire JSON；空 = 无快照。
+	// stateVersion >= 1 时它只承载 meta（Messages/Turns 等列表在组件行里）。
 	snapshotJSON string
+	// 组件行布局版本与水位（schema v2）。
+	stateVersion  int
+	messagesCount uint64
+	turnsCount    uint64
 
 	// metaDirty：本事务改过 meta（或 meta 本不存在，需惰性创建）。
 	metaDirty bool
@@ -53,6 +58,9 @@ func newBoltTx(tx *data.Tx, chatID string, retention int) (*boltTx, error) {
 	if found {
 		t.rev = m.revision
 		t.snapshotJSON = m.snapshot
+		t.stateVersion = m.stateVersion
+		t.messagesCount = m.messagesCount
+		t.turnsCount = m.turnsCount
 		t.schemaVersion = m.schemaVersion
 		if t.schemaVersion <= 0 {
 			t.schemaVersion = agent.SnapshotSchemaVersion
@@ -161,11 +169,24 @@ func (t *boltTx) SaveSnapshot(s agent.Snapshot) error {
 		return t.abort(fmt.Errorf("%w: chat %s snapshot revision %d < current revision %d",
 			agent.ErrRevisionConflict, t.chatID, s.Revision, t.rev))
 	}
-	raw, err := encodeSnapshot(s)
+	// schema v2：整快照替换 = 清空并全量重写组件行 + meta-only 快照。
+	split := agent.SplitSnapshot(s)
+	meta := split.Meta
+	meta.SchemaVersion = s.SchemaVersion
+	raw, err := encodeSnapshot(meta)
 	if err != nil {
 		return t.abort(err)
 	}
+	if err := clearStateBuckets(t.tx); err != nil {
+		return t.abort(err)
+	}
+	if err := writeFullState(t.tx, split); err != nil {
+		return t.abort(err)
+	}
 	t.snapshotJSON = string(raw)
+	t.stateVersion = stateLayoutVersion
+	t.messagesCount = uint64(len(split.Messages))
+	t.turnsCount = uint64(len(split.Turns))
 	if s.Revision > t.rev {
 		t.rev = s.Revision
 	}
@@ -174,6 +195,165 @@ func (t *boltTx) SaveSnapshot(s agent.Snapshot) error {
 	}
 	t.schemaVersion = s.SchemaVersion
 	t.metaDirty = true
+	return nil
+}
+
+// CommitSnapshotDelta 提交一条命令的增量（schema v2）：先校验连续性，再写
+// 消息/turn/step/request/实体行与 meta-only 快照。任一失败整体回滚（bbolt tx）。
+func (t *boltTx) CommitSnapshotDelta(d agent.SnapshotDelta) error {
+	if t.err != nil {
+		return t.err
+	}
+	if d.Meta.SchemaVersion > agent.SnapshotSchemaVersion {
+		return t.abort(fmt.Errorf("%w: chat %s snapshot schema %d > supported %d",
+			agent.ErrSchemaUnsupported, t.chatID, d.Meta.SchemaVersion, agent.SnapshotSchemaVersion))
+	}
+	if d.Revision < t.rev {
+		return t.abort(fmt.Errorf("%w: chat %s delta revision %d < current %d",
+			agent.ErrRevisionConflict, t.chatID, d.Revision, t.rev))
+	}
+
+	// 罕见路径：旧格式（单快照 blob）尚未被 LoadChat 懒迁移（写回被并发写者跳过）。
+	// 在本次事务里先组件化，保证连续性校验有正确基准；一次性 O(n)。
+	if t.stateVersion < stateLayoutVersion {
+		if t.snapshotJSON != "" {
+			legacy, err := decodeSnapshot([]byte(t.snapshotJSON))
+			if err != nil {
+				return t.abort(err)
+			}
+			if legacy != nil {
+				split := agent.SplitSnapshot(*legacy)
+				if err := clearStateBuckets(t.tx); err != nil {
+					return t.abort(err)
+				}
+				if err := writeFullState(t.tx, split); err != nil {
+					return t.abort(err)
+				}
+				t.messagesCount = uint64(len(split.Messages))
+				t.turnsCount = uint64(len(split.Turns))
+			}
+		}
+		t.stateVersion = stateLayoutVersion
+	}
+
+	meta := d.Meta
+	if meta.SchemaVersion == 0 {
+		meta.SchemaVersion = agent.SnapshotSchemaVersion
+	}
+	// meta 只承载非列表状态；列表一律走组件行（与 LoadChat 组装约定一致）。
+	meta.Messages = nil
+	meta.Turns = nil
+	meta.Tasks = nil
+	meta.Asks = nil
+	meta.Artifacts = nil
+
+	wantMsgs := t.messagesCount + uint64(len(d.Messages))
+	if uint64(d.MessagesCount) != wantMsgs {
+		return t.abort(fmt.Errorf("agentstore: chat %s message continuity: %d + %d != %d",
+			t.chatID, t.messagesCount, len(d.Messages), d.MessagesCount))
+	}
+	if uint64(d.TurnsCount) < t.turnsCount {
+		return t.abort(fmt.Errorf("agentstore: chat %s turn continuity: %d < %d",
+			t.chatID, d.TurnsCount, t.turnsCount))
+	}
+	for _, td := range d.Turns {
+		if td.Index < 0 || uint64(td.Index) > t.turnsCount || uint64(td.Index+1) > uint64(d.TurnsCount) {
+			return t.abort(fmt.Errorf("agentstore: chat %s turn delta index %d out of range (have %d, total %d)",
+				t.chatID, td.Index, t.turnsCount, d.TurnsCount))
+		}
+	}
+
+	raw, err := encodeSnapshot(meta)
+	if err != nil {
+		return t.abort(err)
+	}
+
+	for i, m := range d.Messages {
+		if err := putStateMessage(t.tx, t.messagesCount+uint64(i)+1, m); err != nil {
+			return t.abort(err)
+		}
+	}
+	for _, td := range d.Turns {
+		ord := uint64(td.Index) + 1
+		if err := putStateTurn(t.tx, ord, td.Turn); err != nil {
+			return t.abort(err)
+		}
+		for _, st := range td.Steps {
+			if err := putStateStep(t.tx, ord, st); err != nil {
+				return t.abort(err)
+			}
+		}
+		if err := putStateRequest(t.tx, ord, td.Request); err != nil {
+			return t.abort(err)
+		}
+	}
+	for _, a := range d.Asks {
+		if err := putStateEntity(t.tx, stateAsksBucket, a.ID, "id", a.ID, a); err != nil {
+			return t.abort(err)
+		}
+	}
+	for _, x := range d.Tasks {
+		if err := putStateEntity(t.tx, stateTasksBucket, x.ID, "id", x.ID, x); err != nil {
+			return t.abort(err)
+		}
+	}
+	for _, a := range d.Artifacts {
+		if err := putStateEntity(t.tx, stateArtifactsBucket, a.Name, "name", a.Name, a); err != nil {
+			return t.abort(err)
+		}
+	}
+
+	t.snapshotJSON = string(raw)
+	t.stateVersion = stateLayoutVersion
+	t.messagesCount = wantMsgs
+	t.turnsCount = uint64(d.TurnsCount)
+	if d.Revision > t.rev {
+		t.rev = d.Revision
+	}
+	if meta.Chat.Status != "" {
+		t.status = meta.Chat.Status
+	}
+	t.schemaVersion = meta.SchemaVersion
+	t.metaDirty = true
+	return nil
+}
+
+// writeFullState 是 SaveSnapshot 的全量写入路径（调用方先清空组件桶）。
+func writeFullState(tx *data.Tx, p agent.PersistedState) error {
+	for i, m := range p.Messages {
+		if err := putStateMessage(tx, uint64(i+1), m); err != nil {
+			return err
+		}
+	}
+	for i, pt := range p.Turns {
+		ord := uint64(i + 1)
+		if err := putStateTurn(tx, ord, pt.Turn); err != nil {
+			return err
+		}
+		for _, st := range pt.Steps {
+			if err := putStateStep(tx, ord, st); err != nil {
+				return err
+			}
+		}
+		if err := putStateRequest(tx, ord, pt.Request); err != nil {
+			return err
+		}
+	}
+	for _, a := range p.Asks {
+		if err := putStateEntity(tx, stateAsksBucket, a.ID, "id", a.ID, a); err != nil {
+			return err
+		}
+	}
+	for _, x := range p.Tasks {
+		if err := putStateEntity(tx, stateTasksBucket, x.ID, "id", x.ID, x); err != nil {
+			return err
+		}
+	}
+	for _, a := range p.Artifacts {
+		if err := putStateEntity(tx, stateArtifactsBucket, a.Name, "name", a.Name, a); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -289,6 +469,9 @@ func (t *boltTx) commit() error {
 		revision:      t.rev,
 		status:        t.status,
 		snapshot:      t.snapshotJSON,
+		stateVersion:  t.stateVersion,
+		messagesCount: t.messagesCount,
+		turnsCount:    t.turnsCount,
 		updatedAt:     nowUTC(),
 	}
 	return t.tx.Put(metaBucket, metaKey, encodeMeta(m))

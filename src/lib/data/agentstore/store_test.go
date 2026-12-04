@@ -892,7 +892,13 @@ func TestAgentResumeWithBoltStore(t *testing.T) {
 	if _, err := c2.Send(agent.Text("again")); err != nil {
 		t.Fatalf("Send after resume: %v", err)
 	}
-	waitFor(t, 10*time.Second, func() bool { return c2.State().Idle && c2.State().Turns == 2 })
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && !(c2.State().Idle && c2.State().Turns == 2) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if st := c2.State(); !st.Idle || st.Turns != 2 {
+		t.Fatalf("second turn not completed: state=%+v degraded=%v snapshot=%+v", st, c2.Degraded(), c2.Snapshot())
+	}
 	if got := c2.Snapshot(); len(got.Messages) != 4 {
 		t.Fatalf("messages after second turn = %d, want 4", len(got.Messages))
 	}
@@ -1479,8 +1485,25 @@ func TestBoltLoadMigratesLegacySnapshot(t *testing.T) {
 	if got, err := recordInt(after, "schema_version"); err != nil || got != agent.SnapshotSchemaVersion {
 		t.Fatalf("写回 schema_version = %d (err=%v), want %d", got, err, agent.SnapshotSchemaVersion)
 	}
-	if got := recordString(after, "snapshot"); !strings.Contains(got, `"schema_version":1`) {
+	if got := recordString(after, "snapshot"); !strings.Contains(got, `"schema_version":2`) {
 		t.Fatalf("写回 snapshot wire 未升版本: %s", got)
+	}
+	// v2 写回：列表已迁移到组件行，meta 快照只承载非列表状态。
+	metaSnap, err := decodeSnapshot([]byte(recordString(after, "snapshot")))
+	if err != nil || metaSnap == nil {
+		t.Fatalf("写回 meta 快照解码失败: %v", err)
+	}
+	if len(metaSnap.Messages) != 0 || len(metaSnap.Turns) != 0 {
+		t.Fatalf("写回 meta 快照仍含列表: messages=%d turns=%d", len(metaSnap.Messages), len(metaSnap.Turns))
+	}
+	if got, err := recordInt(after, "state_version"); err != nil || got != 1 {
+		t.Fatalf("写回 state_version = %d (err=%v), want 1", got, err)
+	}
+	if got, err := recordUint(after, "messages_count"); err != nil || got != 1 {
+		t.Fatalf("写回 messages_count = %d (err=%v), want 1", got, err)
+	}
+	if got, err := recordUint(after, "turns_count"); err != nil || got != 1 {
+		t.Fatalf("写回 turns_count = %d (err=%v), want 1", got, err)
 	}
 	if got := recordString(after, "updated_at"); got != encTime(baseTime) {
 		t.Fatalf("迁移改写了 updated_at: %q", got)
@@ -1669,5 +1692,223 @@ func TestBoltArtifactSnapshotRoundTrip(t *testing.T) {
 	}
 	if got.UpdatedAt.IsZero() {
 		t.Fatalf("restored updated_at is zero")
+	}
+}
+
+// TestBoltComponentDeltaRoundTrip 覆盖 schema v2 组件行的增量写入与组装：
+// 命令级 delta 落盘后，LoadChat 组装的快照必须与内存快照字节一致，
+// 且 meta 只保留非列表状态（列表在组件行里）。
+func TestBoltComponentDeltaRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+	runner := agent.NewRecordingRunner(agent.TurnResult{
+		Messages: []agent.Message{{Role: agent.RoleAssistant, Text: "hi"}},
+	})
+	a, err := agent.Init(agent.Config{Store: st, Runner: runner, Logger: quietLogger()}, nil)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	c, err := a.CreateChat([]agent.Target{{Agent: "default"}}, agent.ChatOptions{
+		Scope: testScope, Storage: agent.StorageExternal,
+	})
+	if err != nil {
+		t.Fatalf("CreateChat: %v", err)
+	}
+
+	if r, err := c.Send(agent.Text("hello")); err != nil || !r.Accepted {
+		t.Fatalf("send = %+v, %v", r, err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return c.State().Turns == 1 && c.State().Idle })
+
+	if r, err := c.OpenAsk("ask1", "", "continue?", time.Time{}); err != nil || !r.Accepted {
+		t.Fatalf("open ask = %+v, %v", r, err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return len(c.AskList(agent.AskPending)) == 1 })
+	if r, err := a.AnswerAsk("ask1", "yes"); err != nil || !r.Accepted {
+		t.Fatalf("answer ask = %+v, %v", r, err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return len(c.AskList(agent.AskAnswered)) == 1 })
+
+	if r, err := c.PutArtifact("report.md", "file:///out/report.md"); err != nil || !r.Accepted {
+		t.Fatalf("artifact = %+v, %v", r, err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return len(c.ArtifactList()) == 1 })
+
+	lc := mustLoad(t, st, testScope, c.ID())
+	if lc.Snapshot == nil {
+		t.Fatal("LoadChat returned nil snapshot")
+	}
+	gotRaw := mustEncodeSnapshot(t, *lc.Snapshot)
+	wantRaw := mustEncodeSnapshot(t, c.Snapshot())
+	if !bytes.Equal(gotRaw, wantRaw) {
+		t.Fatalf("assembled snapshot != memory snapshot: got=%s want=%s", gotRaw, wantRaw)
+	}
+
+	// meta 只承载非列表状态；水位与组件行一致。
+	raw := mustReadRawMeta(t, st, testScope, c.ID())
+	if got, err := recordInt(raw, "state_version"); err != nil || got != 1 {
+		t.Fatalf("state_version = %d (err=%v), want 1", got, err)
+	}
+	snap := c.Snapshot()
+	if got, err := recordUint(raw, "messages_count"); err != nil || got != uint64(len(snap.Messages)) {
+		t.Fatalf("messages_count = %d (err=%v), want %d", got, err, len(snap.Messages))
+	}
+	if got, err := recordUint(raw, "turns_count"); err != nil || got != uint64(len(snap.Turns)) {
+		t.Fatalf("turns_count = %d (err=%v), want %d", got, err, len(snap.Turns))
+	}
+	metaSnap, err := decodeSnapshot([]byte(recordString(raw, "snapshot")))
+	if err != nil || metaSnap == nil {
+		t.Fatalf("meta snapshot decode: %v", err)
+	}
+	if len(metaSnap.Messages) != 0 || len(metaSnap.Turns) != 0 {
+		t.Fatalf("meta snapshot must not carry lists: messages=%d turns=%d",
+			len(metaSnap.Messages), len(metaSnap.Turns))
+	}
+
+	// 组件行数与快照消息数一致：证明命令级 delta 没有重写历史。
+	db, ok, err := st.openExisting(testScope, c.ID())
+	if err != nil || !ok {
+		t.Fatalf("openExisting: ok=%v err=%v", ok, err)
+	}
+	rows := 0
+	if err := db.View(func(tx *data.Tx) error {
+		return tx.ForEach(stateMessagesBucket, func(_ string, _ data.Record) error {
+			rows++
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("count messages: %v", err)
+	}
+	if rows != len(snap.Messages) {
+		t.Fatalf("message rows = %d, want %d", rows, len(snap.Messages))
+	}
+
+	// 重开 Agent resume：组件行必须完整还原（含 ask/artifact）。
+	if err := a.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	a2, err := agent.Init(agent.Config{Store: st, Runner: runner, Logger: quietLogger()}, nil)
+	if err != nil {
+		t.Fatalf("Init2: %v", err)
+	}
+	defer a2.Shutdown(ctx)
+	c2, err := a2.ResumeChat(ctx, c.ID(), agent.WithScope(testScope))
+	if err != nil {
+		t.Fatalf("ResumeChat: %v", err)
+	}
+	restored := c2.Snapshot()
+	if restored.Revision < snap.Revision {
+		t.Fatalf("resumed revision = %d, want >= %d", restored.Revision, snap.Revision)
+	}
+	// 时间经 JSON 往返会丢失单调时钟读数，用快照 wire 比较列表内容。
+	gotPart := mustEncodeSnapshot(t, agent.Snapshot{
+		Messages: restored.Messages, Turns: restored.Turns,
+		Asks: restored.Asks, Artifacts: restored.Artifacts,
+	})
+	wantPart := mustEncodeSnapshot(t, agent.Snapshot{
+		Messages: snap.Messages, Turns: snap.Turns,
+		Asks: snap.Asks, Artifacts: snap.Artifacts,
+	})
+	if !bytes.Equal(gotPart, wantPart) {
+		t.Fatalf("resume mismatch: got=%s want=%s", gotPart, wantPart)
+	}
+}
+
+// BenchmarkBoltLoadChatLongHistory 记录长历史下的恢复组装成本（一次性 O(历史)）。
+func BenchmarkBoltLoadChatLongHistory(b *testing.B) {
+	ctx := context.Background()
+	dir := b.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	b.Cleanup(func() { _ = st.Close() })
+
+	msgs := make([]agent.Message, 1000)
+	for i := range msgs {
+		msgs[i] = agent.Message{ID: fmt.Sprintf("m%d", i), Role: agent.RoleUser, Text: "history message"}
+	}
+	turns := make([]agent.TurnState, 50)
+	for i := range turns {
+		steps := make([]agent.StepState, 5)
+		for j := range steps {
+			steps[j] = agent.StepState{Index: j, Status: agent.StepComplete}
+		}
+		turns[i] = agent.TurnState{TurnID: fmt.Sprintf("turn-%d", i), Status: agent.TurnComplete, Steps: steps}
+	}
+	snap := agent.Snapshot{
+		ChatID:        "bench-chat",
+		SchemaVersion: agent.SnapshotSchemaVersion,
+		Revision:      1234,
+		Chat:          agent.ChatState{ChatID: "bench-chat", Status: agent.ChatIdle, Revision: 1234},
+		Messages:      msgs,
+		Turns:         turns,
+	}
+	if err := st.Tx(ctx, testScope, "bench-chat", func(tx agent.Tx) error {
+		return tx.SaveSnapshot(snap)
+	}); err != nil {
+		b.Fatalf("seed: %v", err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		lc, err := st.LoadChat(ctx, testScope, "bench-chat")
+		if err != nil {
+			b.Fatalf("LoadChat: %v", err)
+		}
+		if len(lc.Snapshot.Messages) != len(msgs) || len(lc.Snapshot.Turns) != len(turns) {
+			b.Fatalf("assembled size mismatch")
+		}
+	}
+}
+
+// TestBoltDeltaBootstrapsLegacySnapshot 覆盖旧格式尚未懒迁移时的增量提交：
+// 事务内先组件化（一次性 O(n)），再按正确基准应用 delta。
+func TestBoltDeltaBootstrapsLegacySnapshot(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+	const chatID = "chat-delta-legacy"
+
+	legacy := mustEncodeSnapshot(t, agent.Snapshot{
+		ChatID:        chatID,
+		SchemaVersion: agent.SnapshotSchemaVersion,
+		Revision:      2,
+		Chat:          agent.ChatState{ChatID: chatID, Status: agent.ChatIdle, Revision: 2},
+		Messages: []agent.Message{
+			{ID: "m1", Role: agent.RoleUser, Text: "one"},
+			{ID: "m2", Role: agent.RoleAssistant, Text: "two"},
+		},
+		Turns: []agent.TurnState{{TurnID: "turn-1", Status: agent.TurnComplete}},
+	})
+	mustWriteRawMeta(t, st, testScope, chatID, data.Record{
+		"chat_id":        chatID,
+		"schema_version": fmt.Sprintf("%d", agent.SnapshotSchemaVersion),
+		"revision":       "2",
+		"status":         string(agent.ChatIdle),
+		"snapshot":       string(legacy),
+		"updated_at":     encTime(baseTime),
+	})
+
+	if err := st.Tx(ctx, testScope, chatID, func(tx agent.Tx) error {
+		return tx.(agent.DeltaTx).CommitSnapshotDelta(agent.SnapshotDelta{
+			Revision:      3,
+			Meta:          agent.Snapshot{ChatID: chatID, SchemaVersion: agent.SnapshotSchemaVersion, Revision: 3, Chat: agent.ChatState{ChatID: chatID, Status: agent.ChatIdle, Revision: 3}},
+			Messages:      []agent.Message{{ID: "m3", Role: agent.RoleUser, Text: "three"}},
+			MessagesCount: 3,
+			TurnsCount:    1,
+			Turns:         []agent.TurnDelta{{Index: 0, Turn: agent.TurnState{TurnID: "turn-1", Status: agent.TurnComplete}}},
+		})
+	}); err != nil {
+		t.Fatalf("delta on legacy: %v", err)
+	}
+
+	lc := mustLoad(t, st, testScope, chatID)
+	if lc.Snapshot == nil || len(lc.Snapshot.Messages) != 3 || len(lc.Snapshot.Turns) != 1 {
+		t.Fatalf("assembled = %+v", lc.Snapshot)
+	}
+	raw := mustReadRawMeta(t, st, testScope, chatID)
+	if got, err := recordInt(raw, "state_version"); err != nil || got != 1 {
+		t.Fatalf("state_version = %d (err=%v), want 1", got, err)
 	}
 }

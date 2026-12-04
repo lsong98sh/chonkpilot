@@ -78,9 +78,9 @@ type openFlight struct {
 }
 
 var (
-	_ agent.Store        = (*Store)(nil)
-	_ agent.CommandStore = (*Store)(nil)
-	_ agent.EventPruner  = (*Store)(nil)
+	_ agent.Store             = (*Store)(nil)
+	_ agent.CommandBatchStore = (*Store)(nil)
+	_ agent.EventPruner       = (*Store)(nil)
 )
 
 // Option 配置 Store 的可选行为（Open 时传入）。
@@ -251,13 +251,33 @@ func (s *Store) LoadChat(ctx context.Context, scope agent.Scope, chatID string) 
 		if !found {
 			return agent.ErrStoreNotFound
 		}
-		snap, err := decodeSnapshot([]byte(m.snapshot))
-		if err != nil {
-			return err
-		}
-		needWriteBack, err := migrateLoadedSnapshot(snap, m.schemaVersion)
-		if err != nil {
-			return err
+		var snap *agent.Snapshot
+		var needWriteBack bool
+		if m.stateVersion >= stateLayoutVersion {
+			ps, err := readPersistedState(tx, m)
+			if err != nil {
+				return err
+			}
+			s := ps.Snapshot()
+			needWriteBack, err = migrateLoadedSnapshot(&s, m.schemaVersion)
+			if err != nil {
+				return err
+			}
+			snap = &s
+		} else {
+			legacy, err := decodeSnapshot([]byte(m.snapshot))
+			if err != nil {
+				return err
+			}
+			needWriteBack, err = migrateLoadedSnapshot(legacy, m.schemaVersion)
+			if err != nil {
+				return err
+			}
+			// 旧格式（单快照 blob）且已有快照：读时懒迁移到组件行。
+			if m.snapshot != "" {
+				needWriteBack = true
+			}
+			snap = legacy
 		}
 		events, err := readEvents(tx)
 		if err != nil {
@@ -348,22 +368,62 @@ func writeBackMigratedMeta(db *data.DB, wb *migrationWriteBack) error {
 			return err
 		}
 		if !found {
-			return agent.ErrStoreNotFound
-		}
-		if cur.revision != wb.meta.revision || cur.snapshot != wb.meta.snapshot {
 			return nil
 		}
-		snapshotJSON := cur.snapshot
-		if wb.snapshot != nil {
-			raw, err := encodeSnapshot(*wb.snapshot)
+		if cur.revision != wb.meta.revision || cur.snapshot != wb.meta.snapshot {
+			// 期间被其它写者改动：放弃写回（返回的视图仍是本次一致结果）。
+			return nil
+		}
+		if wb.snapshot == nil {
+			// 无快照：只归一 meta 版本。
+			m := cur
+			if m.schemaVersion < agent.SnapshotSchemaVersion {
+				m.schemaVersion = agent.SnapshotSchemaVersion
+			}
+			return tx.Put(metaBucket, metaKey, encodeMeta(m))
+		}
+		snap := *wb.snapshot
+		if snap.SchemaVersion < agent.SnapshotSchemaVersion {
+			if err := agent.MigrateSnapshot(&snap, agent.DefaultSnapshotMigrations); err != nil {
+				return err
+			}
+		}
+		m := cur
+		m.schemaVersion = agent.SnapshotSchemaVersion
+		if snap.Revision > m.revision {
+			m.revision = snap.Revision
+		}
+		if snap.Chat.Status != "" {
+			m.status = snap.Chat.Status
+		}
+		if cur.stateVersion >= stateLayoutVersion {
+			// 组件已就绪：只刷新 meta-only 快照。
+			metaOnly := agent.SplitSnapshot(snap).Meta
+			raw, err := encodeSnapshot(metaOnly)
 			if err != nil {
 				return err
 			}
-			snapshotJSON = string(raw)
+			m.snapshot = string(raw)
+		} else {
+			// 旧格式 → 组件化（一次性 O(n)）。
+			split := agent.SplitSnapshot(snap)
+			if err := clearStateBuckets(tx); err != nil {
+				return err
+			}
+			if err := writeFullState(tx, split); err != nil {
+				return err
+			}
+			raw, err := encodeSnapshot(split.Meta)
+			if err != nil {
+				return err
+			}
+			m.snapshot = string(raw)
+			m.stateVersion = stateLayoutVersion
+			m.messagesCount = uint64(len(split.Messages))
+			m.turnsCount = uint64(len(split.Turns))
 		}
-		cur.schemaVersion = agent.SnapshotSchemaVersion
-		cur.snapshot = snapshotJSON
-		return tx.Put(metaBucket, metaKey, encodeMeta(cur))
+		m.updatedAt = cur.updatedAt
+		return tx.Put(metaBucket, metaKey, encodeMeta(m))
 	})
 }
 
@@ -599,6 +659,72 @@ func (s *Store) RemoveCommand(ctx context.Context, scope agent.Scope, chatID, id
 		}
 		if err := tx.Delete(commandsBucket, key); err != nil && !errors.Is(err, data.ErrNotFound) {
 			return err
+		}
+		return nil
+	})
+}
+
+// RemoveCommands 批量删除命令日志行：一次桶扫描 + 一次事务，不存在的 ID 忽略。
+// 供 Chat 的命令日志清除 goroutine 按批调用（避免逐条 O(n) 扫描）。
+func (s *Store) RemoveCommands(ctx context.Context, scope agent.Scope, chatID string, ids []string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	db, ok, err := s.openExisting(scope, chatID)
+	if err != nil || !ok {
+		return err
+	}
+	drop := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		drop[id] = struct{}{}
+	}
+	return db.Update(func(tx *data.Tx) error {
+		var keys []string
+		if err := tx.ForEach(commandsBucket, func(key string, rec data.Record) error {
+			if _, hit := drop[recordString(rec, "id")]; hit {
+				keys = append(keys, key)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, key := range keys {
+			if err := tx.Delete(commandsBucket, key); err != nil && !errors.Is(err, data.ErrNotFound) {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// ClearCommands 清空该会话的全部命令日志（Delete 路径）：一次桶扫描 + 一次事务。
+func (s *Store) ClearCommands(ctx context.Context, scope agent.Scope, chatID string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	db, ok, err := s.openExisting(scope, chatID)
+	if err != nil || !ok {
+		return err
+	}
+	return db.Update(func(tx *data.Tx) error {
+		var keys []string
+		if err := tx.ForEach(commandsBucket, func(key string, _ data.Record) error {
+			keys = append(keys, key)
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, key := range keys {
+			if err := tx.Delete(commandsBucket, key); err != nil && !errors.Is(err, data.ErrNotFound) {
+				return err
+			}
 		}
 		return nil
 	})
