@@ -38,14 +38,23 @@ type SnapshotMigration func(s *Snapshot) error
 // DefaultSnapshotMigrations 是内置迁移表（键 = from 版本），调用方不要修改它
 // （包级只读契约）；需要额外迁移时传自己的 map。
 //
-// 当前只含 0 → 1：旧快照没有 schema 字段（或为 0），补齐 SchemaVersion 即可，
-// 不改变任何历史语义。
+// 当前含 0 → 1 与 1 → 2：
+//   - 0 → 1：旧快照没有 schema 字段（或为 0），补齐 SchemaVersion；
+//   - 1 → 2：落库布局升级为组件行（persisted_state.go）。快照 wire 字段不变，
+//     迁移函数只标注版本；旧二进制读到 v2 会得到 ErrSchemaUnsupported。
 var DefaultSnapshotMigrations = map[int]SnapshotMigration{
 	0: func(s *Snapshot) error {
 		if s == nil {
 			return errSnapshotNil
 		}
 		s.SchemaVersion = 1
+		return nil
+	},
+	1: func(s *Snapshot) error {
+		if s == nil {
+			return errSnapshotNil
+		}
+		s.SchemaVersion = 2
 		return nil
 	},
 }
@@ -96,16 +105,29 @@ type memChatKey struct {
 
 // memChatRecord 是一个 chat 的权威进程内状态。
 //
-// events 是 source of truth；snapshot 是物化派生；turns / inbox 是派生的
-// 可查询表。inboxOrder 维护插入顺序，使 LoadChat 的 Inbox 顺序稳定。
+// 存储口径与 agentstore 的组件行一致（schema v2，见 persisted_state.go）：
+//   - meta 是非列表状态；messages / turns(steps,requests) / asks / tasks /
+//     artifacts 是组件，按追加序或 ID upsert；
+//   - events 是事件日志；turnRows / inbox 是历史投影表（UpsertTurn/CommitInbox），
+//     运行时 Chat 不消费；
+//   - commands 是 durable mailbox 的 splice 行，与状态/事件完全分离。
 type memChatRecord struct {
-	scope      Scope
-	chatID     string
-	revision   uint64
-	status     ChatStatus
-	events     []StoredEvent
-	snapshot   *Snapshot
-	turns      map[string]TurnRow
+	scope    Scope
+	chatID   string
+	revision uint64
+	status   ChatStatus
+	events   []StoredEvent
+
+	meta      *Snapshot
+	messages  []Message
+	turns     []TurnState // Steps/Request 恒为空（分别在 steps/requests 中）
+	steps     map[int][]StepState
+	requests  map[int]*RequestEnvelope
+	asks      map[string]AskState
+	tasks     map[string]TaskState
+	artifacts map[string]ArtifactState
+
+	turnRows   map[string]TurnRow
 	inbox      map[string]InboxItem
 	inboxOrder []string
 	// commands 是 durable mailbox 的 splice 行（accepted 未处理完的命令），
@@ -116,54 +138,72 @@ type memChatRecord struct {
 
 func newMemChatRecord(scope Scope, chatID string) *memChatRecord {
 	return &memChatRecord{
-		scope:    scope,
-		chatID:   chatID,
-		status:   ChatCreated,
-		turns:    make(map[string]TurnRow),
-		inbox:    make(map[string]InboxItem),
-		commands: make(map[string]CommandRecord),
+		scope:     scope,
+		chatID:    chatID,
+		status:    ChatCreated,
+		steps:     make(map[int][]StepState),
+		requests:  make(map[int]*RequestEnvelope),
+		asks:      make(map[string]AskState),
+		tasks:     make(map[string]TaskState),
+		artifacts: make(map[string]ArtifactState),
+		turnRows:  make(map[string]TurnRow),
+		inbox:     make(map[string]InboxItem),
+		commands:  make(map[string]CommandRecord),
 	}
 }
 
-// clone 深拷贝整个记录，用于事务的 staged 副本：fn 返回错误时直接丢弃。
-func (r *memChatRecord) clone() *memChatRecord {
-	out := &memChatRecord{
-		scope:        r.scope,
-		chatID:       r.chatID,
-		revision:     r.revision,
-		status:       r.status,
-		events:       stCopyEvents(r.events),
-		snapshot:     stCopySnapshot(r.snapshot),
-		turns:        make(map[string]TurnRow, len(r.turns)),
-		inbox:        make(map[string]InboxItem, len(r.inbox)),
-		inboxOrder:   append([]string(nil), r.inboxOrder...),
-		commands:     make(map[string]CommandRecord, len(r.commands)),
-		commandOrder: append([]string(nil), r.commandOrder...),
+// persistedState 生成组件视图；与记录共享底层数据，Snapshot() 负责深拷贝。
+func (r *memChatRecord) persistedState() PersistedState {
+	var meta Snapshot
+	if r.meta != nil {
+		meta = *r.meta
 	}
-	for k, v := range r.turns {
-		out.turns[k] = v
+	out := PersistedState{Meta: meta, Messages: r.messages}
+	out.Turns = make([]PersistedTurn, len(r.turns))
+	for i, turn := range r.turns {
+		out.Turns[i] = PersistedTurn{Turn: turn, Steps: r.steps[i], Request: r.requests[i]}
 	}
-	for k, v := range r.inbox {
-		out.inbox[k] = stCopyInboxItem(v)
+	out.Asks = make([]AskState, 0, len(r.asks))
+	for _, a := range r.asks {
+		out.Asks = append(out.Asks, a)
 	}
-	for k, v := range r.commands {
-		out.commands[k] = stCopyCommandRecord(v)
+	out.Tasks = make([]TaskState, 0, len(r.tasks))
+	for _, x := range r.tasks {
+		out.Tasks = append(out.Tasks, x)
+	}
+	if len(r.artifacts) > 0 {
+		out.Artifacts = make([]ArtifactState, 0, len(r.artifacts))
+		for _, a := range r.artifacts {
+			out.Artifacts = append(out.Artifacts, a)
+		}
 	}
 	return out
 }
 
+// hasState 报告记录是否已物化出快照（空 chat 的 LoadChat 返回 nil Snapshot）。
+func (r *memChatRecord) hasState() bool {
+	return r.meta != nil || len(r.messages) > 0 || len(r.turns) > 0 ||
+		len(r.asks) > 0 || len(r.tasks) > 0 || len(r.artifacts) > 0
+}
+
 // loaded 生成对外副本；所有可变字段均深拷贝，调用方无法穿透到 Store。
 func (r *memChatRecord) loaded() LoadedChat {
+	var snap *Snapshot
+	if r.hasState() {
+		// 组件 → 完整快照只走 PersistedState.Snapshot()（唯一组装实现）。
+		s := r.persistedState().Snapshot()
+		snap = &s
+	}
 	out := LoadedChat{
 		ChatID:        r.chatID,
 		SchemaVersion: SnapshotSchemaVersion,
 		Scope:         r.scope,
 		Revision:      r.revision,
 		Status:        r.status,
-		Snapshot:      stCopySnapshot(r.snapshot),
+		Snapshot:      snap,
 		Events:        stCopyEvents(r.events),
 	}
-	// 快照的 SchemaVersion 保持记录里的原值：LoadChat 会在深拷贝上执行迁移
+	// 快照的 SchemaVersion 保持记录里的原值：LoadChat 会在组装结果上执行迁移
 	// （见 G3），因此这里不能"预先标注"当前版本，否则旧快照会被当成已迁移。
 	if len(r.inbox) == 0 && len(r.inboxOrder) == 0 {
 		return out

@@ -136,54 +136,15 @@ type artifactPayload struct {
 	Meta   map[string]string `json:"meta,omitempty"`
 }
 
-// encodeCommand 把对外命令编码为 (Kind, Payload)。内部命令/定时器返回
+// encodeCommand 把对外命令编码为 (Kind, Payload)。是否可落盘由
+// command_spec.go 的 commandSpecs 声明：没有 codec 的内部命令/定时器返回
 // errNotDurable；真正的 marshal 失败返回普通 error。
 func encodeCommand(cmd command) (string, json.RawMessage, error) {
-	var payload any
-	switch x := cmd.(type) {
-	case *sendCmd:
-		payload = messagePayloadOf(x.msg)
-	case *stopCmd:
-		payload = stopPayload{Mode: x.mode}
-	case *retryCmd:
-		payload = retryPayload{TurnID: x.turnID, Actor: x.actor}
-	case *resumeTurnCmd:
-		payload = resumeTurnPayload{TurnID: x.turnID}
-	case *inboxCmd:
-		payload = inboxPayload{Action: string(x.kind()), IDs: x.ids, ItemID: x.itemID, Text: x.text}
-	case *toolCmd:
-		payload = toolPayload{TurnID: x.turnID, CallID: x.callID, Mode: x.mode}
-	case *toolResultCmd:
-		payload = toolResultPayload{TurnID: x.turnID, CallID: x.callID, Content: x.content, IsError: x.isError}
-	case *taskCmd:
-		payload = taskPayload{TaskID: x.taskID}
-	case *askCmd:
-		switch x.kind() {
-		case cmdAskOpen, cmdAskAnswer, cmdAskCancel:
-			payload = askPayload{
-				Action: string(x.kind()), AskID: x.askID, CallID: x.callID,
-				Question: x.question, Expires: x.expires, Text: x.text, AutoAnswer: x.autoAnswer,
-			}
-		default: // ask_timeout 等内部定时器命令
-			return "", nil, errNotDurable
-		}
-	case *memberCmd:
-		payload = memberPayload{Target: x.target, MemberID: x.memberID, Patch: x.patch, MemberOpts: x.memberOpts}
-	case *artifactCmd:
-		payload = artifactPayload{Name: x.name, URI: x.uri, Size: x.size, SHA256: x.sha256, Meta: x.meta}
-	case *lifecycleCmd:
-		switch x.kind() {
-		case cmdArchive, cmdDelete:
-			payload = lifecyclePayload{Action: string(x.kind())}
-		default:
-			return "", nil, errNotDurable
-		}
-	default:
-		// turnDoneCmd / turnUpdateCmd / taskPollCmd / taskPollDoneCmd 等
+	spec, ok := lookupCommandSpec(cmd)
+	if !ok || !spec.durable() {
 		return "", nil, errNotDurable
 	}
-
-	raw, err := json.Marshal(payload)
+	raw, err := spec.codec.encode(cmd)
 	if err != nil {
 		return "", nil, err
 	}
@@ -194,87 +155,9 @@ func encodeCommand(cmd command) (string, json.RawMessage, error) {
 // 时记日志并删除该行（不可重放）。返回的命令 ID 由调用方用 CommandRecord.ID
 // 填充（setCommandID/setDurableID）。
 func decodeCommand(kind string, payload json.RawMessage) (command, error) {
-	base := commandBase{Kind: commandKind(kind)}
-	switch commandKind(kind) {
-	case cmdSend:
-		var p messagePayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &sendCmd{commandBase: base, msg: p.message()}, nil
-	case cmdStop:
-		var p stopPayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &stopCmd{commandBase: base, mode: p.Mode}, nil
-	case cmdRetry:
-		var p retryPayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &retryCmd{commandBase: base, turnID: p.TurnID, actor: p.Actor}, nil
-	case cmdResumeTurn:
-		var p resumeTurnPayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &resumeTurnCmd{commandBase: base, turnID: p.TurnID}, nil
-	case cmdInboxDiscard, cmdInboxPromote, cmdInboxRevert, cmdInboxUpdate:
-		var p inboxPayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &inboxCmd{commandBase: base, itemID: p.ItemID, ids: p.IDs, text: p.Text}, nil
-	case cmdToolDetach, cmdToolCancel:
-		var p toolPayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &toolCmd{commandBase: base, turnID: p.TurnID, callID: p.CallID, mode: p.Mode}, nil
-	case cmdToolResult:
-		var p toolResultPayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &toolResultCmd{commandBase: base, turnID: p.TurnID, callID: p.CallID, content: p.Content, isError: p.IsError}, nil
-	case cmdTaskCancel:
-		var p taskPayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &taskCmd{commandBase: base, taskID: p.TaskID}, nil
-	case cmdAskOpen, cmdAskAnswer, cmdAskCancel:
-		var p askPayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &askCmd{
-			commandBase: base, askID: p.AskID, callID: p.CallID,
-			question: p.Question, expires: p.Expires, text: p.Text, autoAnswer: p.AutoAnswer,
-		}, nil
-	case cmdAddMember, cmdRemoveMember, cmdUpdateMember:
-		var p memberPayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &memberCmd{commandBase: base, target: p.Target, memberID: p.MemberID, patch: p.Patch, memberOpts: p.MemberOpts}, nil
-	case cmdArchive, cmdDelete:
-		var p lifecyclePayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &lifecycleCmd{commandBase: base}, nil
-	case cmdArtifactPut:
-		var p artifactPayload
-		if err := json.Unmarshal(payload, &p); err != nil {
-			return nil, err
-		}
-		return &artifactCmd{
-			commandBase: base, name: p.Name, uri: p.URI,
-			size: p.Size, sha256: p.SHA256, meta: p.Meta,
-		}, nil
-	default:
+	spec, ok := commandSpecs[commandKind(kind)]
+	if !ok || !spec.durable() {
 		return nil, fmt.Errorf("%w: unknown durable command kind %q", errNotDurable, kind)
 	}
+	return spec.codec.decode(commandBase{Kind: commandKind(kind)}, payload)
 }

@@ -187,6 +187,7 @@ func MigrateSnapshot
 func NewMemoryStore
 func NewRecordingRunner
 func QueueOnly
+func SplitSnapshot
 func StrictInsert
 func Text
 func WithActor
@@ -217,6 +218,7 @@ method Agent.FindTask
 method Agent.FlushEvents
 method Agent.ForkChat
 method Agent.Get
+method Agent.Metrics
 method Agent.ResumeChat
 method Agent.Shutdown
 method Agent.SubmitTaskResult
@@ -227,6 +229,7 @@ method Chat.Ask
 method Chat.AskAnswer
 method Chat.AskCancel
 method Chat.AskList
+method Chat.Degraded
 method Chat.Delete
 method Chat.Done
 method Chat.Fork
@@ -243,6 +246,7 @@ method Chat.Members
 method Chat.Mode
 method Chat.OpenAsk
 method Chat.PutArtifact
+method Chat.QueueDepth
 method Chat.RemoveParticipant
 method Chat.RequestEnvelope
 method Chat.ResumeTurn
@@ -267,11 +271,15 @@ method ChatStatus.CanTransition
 method DeltaSubscription.Close
 method MemoryStore.AppendCommand
 method MemoryStore.ChatCount
+method MemoryStore.ClearCommands
 method MemoryStore.LoadChat
 method MemoryStore.LoadCommands
 method MemoryStore.PruneEvents
 method MemoryStore.RemoveCommand
+method MemoryStore.RemoveCommands
 method MemoryStore.Tx
+method Metrics.AvgHandleNanos
+method PersistedState.Snapshot
 method RecordingRunner.Calls
 method RecordingRunner.RunTurn
 method StepStatus.CanTransition
@@ -299,6 +307,7 @@ type ChatMode
 type ChatOptions
 type ChatState
 type ChatStatus
+type CommandBatchStore
 type CommandRecord
 type CommandRejected
 type CommandStore
@@ -308,6 +317,7 @@ type ContinueInput
 type ContinuePolicy
 type Delivery
 type DeltaSubscription
+type DeltaTx
 type ErrorPayload
 type Event
 type EventPruner
@@ -328,12 +338,15 @@ type MemoryStore
 type MemoryStoreOption
 type Message
 type MessageDelta
+type Metrics
 type Opt
 type OptMode
 type ParticipantPatch
 type ParticipantState
 type PendingKind
 type PendingWrite
+type PersistedState
+type PersistedTurn
 type Policies
 type ReassignPolicy
 type Receipt
@@ -352,6 +365,7 @@ type RuntimeError
 type Scope
 type SendOption
 type Snapshot
+type SnapshotDelta
 type SnapshotMigration
 type StateChanged
 type StepState
@@ -378,6 +392,7 @@ type ToolPhase
 type ToolResult
 type ToolSelector
 type TranscriptPolicy
+type TurnDelta
 type TurnInput
 type TurnInputKind
 type TurnRequest

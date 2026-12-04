@@ -59,14 +59,18 @@ func TestMigrateSnapshotCustomChain(t *testing.T) {
 			s.Messages = append(s.Messages, Message{ID: "m1", Role: RoleUser, Text: "hello"})
 			return nil
 		},
+		1: func(s *Snapshot) error {
+			calls++
+			return nil
+		},
 	}
 
 	s := &Snapshot{ChatID: "orig", SchemaVersion: 0}
 	if err := MigrateSnapshot(s, migrations); err != nil {
 		t.Fatalf("MigrateSnapshot(v0) = %v", err)
 	}
-	if calls != 1 {
-		t.Fatalf("migration calls = %d, want 1", calls)
+	if calls != 2 {
+		t.Fatalf("migration calls = %d, want 2 (0->1, 1->2)", calls)
 	}
 	if s.SchemaVersion != SnapshotSchemaVersion {
 		t.Fatalf("SchemaVersion = %d, want %d", s.SchemaVersion, SnapshotSchemaVersion)
@@ -78,7 +82,7 @@ func TestMigrateSnapshotCustomChain(t *testing.T) {
 	if err := MigrateSnapshot(s, migrations); err != nil {
 		t.Fatalf("MigrateSnapshot(current) = %v", err)
 	}
-	if calls != 1 {
+	if calls != 2 {
 		t.Fatalf("idempotent re-run executed migration again: calls = %d", calls)
 	}
 }
@@ -106,7 +110,10 @@ func TestMemoryStoreLoadMigratesLegacySnapshot(t *testing.T) {
 	rec := newMemChatRecord(scope, "chat_legacy")
 	rec.revision = 7
 	rec.status = ChatIdle
-	rec.snapshot = legacy
+	seed := SplitSnapshot(*legacy)
+	rec.meta = &seed.Meta
+	rec.messages = append([]Message(nil), seed.Messages...)
+	rec.turns, rec.steps, rec.requests = copyPersistedTurns(seed.Turns)
 	st.chats[legacyKey] = rec
 	st.mu.Unlock()
 
@@ -132,7 +139,7 @@ func TestMemoryStoreLoadMigratesLegacySnapshot(t *testing.T) {
 
 	// 迁移只发生在返回的深拷贝上：内部记录仍是 v0、字段未被改写。
 	st.mu.RLock()
-	stored := st.chats[legacyKey].snapshot
+	stored := st.chats[legacyKey].meta
 	st.mu.RUnlock()
 	if stored == nil || stored.SchemaVersion != 0 {
 		t.Fatalf("internal snapshot mutated: %+v", stored)
@@ -145,7 +152,7 @@ func TestMemoryStoreLoadMigratesLegacySnapshot(t *testing.T) {
 	futureKey := memChatKey{scope: scope, chatID: "chat_future"}
 	st.mu.Lock()
 	frec := newMemChatRecord(scope, "chat_future")
-	frec.snapshot = &Snapshot{ChatID: "chat_future", SchemaVersion: SnapshotSchemaVersion + 1}
+	frec.meta = &Snapshot{ChatID: "chat_future", SchemaVersion: SnapshotSchemaVersion + 1}
 	st.chats[futureKey] = frec
 	st.mu.Unlock()
 	if _, err := st.LoadChat(ctx, scope, "chat_future"); !errors.Is(err, ErrSchemaUnsupported) {

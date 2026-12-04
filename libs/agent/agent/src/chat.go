@@ -27,7 +27,16 @@ type Chat struct {
 	// cmdStore 非 nil 表示底层 Store 支持 durable mailbox（CommandStore）。
 	// 为 nil 时 enqueue 退回纯内存邮箱，行为与旧运行时一致。
 	cmdStore CommandStore
-	runner   TurnRunner
+	// cmdBatch 非 nil 表示 Store 支持批量删除命令日志（CommandBatchStore）。
+	// 为 nil 时 clearDurable 回退逐条 RemoveCommand。
+	cmdBatch CommandBatchStore
+	// clearQ 是待删除的命令日志行队列；由 loop push、独立 goroutine 批量提交，
+	// 保证 loop 不做存储 I/O。clearStop/clearDone 用于收口时停掉清除 goroutine
+	// 并等它把已取走的 id 提交完（否则 Shutdown 后行残留 → 重放重复命令）。
+	clearQ    *clearQueue
+	clearStop chan struct{}
+	clearDone chan struct{}
+	runner    TurnRunner
 
 	hub *eventHub
 	// deltas 是流式增量扇出（瞬态，不落 Store/不占 Seq）；与事件 hub 分离，
@@ -83,8 +92,41 @@ type Chat struct {
 	// loop goroutine 内读写、不入快照，用于判定 StopGraceful 能否立即停。
 	atBoundary bool
 
+	// degraded 记录首次持久化失败。非 nil 后该会话对变更类命令 fail-closed
+	// （只读），内部命令（turn_done / turn_update 等）仍放行，让在飞轮收口。
+	// 首个失败即冻结，不做"重试成功就恢复"的假设：revision 已可能落后于
+	// Store，继续写只会产生持续的 ErrRevisionConflict。
+	degraded atomic.Pointer[persistFailure]
+
+	// batch 是当前命令的事件批次（loop-only）：非 nil 时 emit 只缓冲，
+	// 命令末尾由 commitBatch 一次事务落盘。
+	batch *eventBatch
+	// snapDirty 表示 batch 期间有快照发布请求（被推迟到 commitBatch）。
+	snapDirty bool
+
+	// ── 增量持久化水位（loop-only，见 persisted_state.go）──
+	// persistedMessages 是已落盘的消息条数；commit 时只写 [persisted:]
+	// batchActiveBefore 是 beginBatch 时的活动轮下标（0/-1），用于覆盖
+	// "命令内结束旧轮并开新轮"的场景。
+	persistedMessages int
+	batchActiveBefore int
+	// snapTurns 是已发布快照的 turn 缓存：未变更的轮复用上次的深拷贝，避免
+	// 每命令 clone 全部 turns/steps（消息切片另按只读共享处理）。
+	snapTurns []TurnState
+	// forceFullSave 表示下一次提交必须整快照写（启动/建会话期，一次 O(n)）。
+	forceFullSave  bool
+	dirtyTurns     map[int]struct{}
+	dirtySteps     map[int]map[int]StepState
+	dirtyRequests  map[int]*RequestEnvelope
+	dirtyAsks      map[string]AskState
+	dirtyTasks     map[string]TaskState
+	dirtyArtifacts map[string]ArtifactState
+
 	snap atomic.Pointer[Snapshot]
 }
+
+// persistFailure 是 degraded 的载荷（只存文本，避免外部持有内部错误值）。
+type persistFailure struct{ message string }
 
 func newChat(a *Agent, id string, scope Scope, storage StorageMode, opts ChatOptions, store Store, targets []Target) *Chat {
 	c := &Chat{
@@ -110,6 +152,9 @@ func newChat(a *Agent, id string, scope Scope, storage StorageMode, opts ChatOpt
 		artifacts:   make(map[string]ArtifactState),
 		status:      ChatCreated,
 		targets:     append([]Target(nil), targets...),
+		clearQ:      newClearQueue(),
+		clearStop:   make(chan struct{}),
+		clearDone:   make(chan struct{}),
 	}
 	if c.runner == nil {
 		c.runner = noopRunner{}
@@ -117,6 +162,9 @@ func newChat(a *Agent, id string, scope Scope, storage StorageMode, opts ChatOpt
 	if store != nil {
 		if cs, ok := store.(CommandStore); ok {
 			c.cmdStore = cs
+			if bs, ok := store.(CommandBatchStore); ok {
+				c.cmdBatch = bs
+			}
 		}
 	}
 	for i, t := range targets {
@@ -175,6 +223,10 @@ func (c *Chat) start(parent context.Context, loaded *LoadedChat) error {
 		restoredInterrupted = c.restore(loaded.Snapshot)
 	}
 
+	// 启动期事件（chat_created / chat_restored / turn_interrupted / 对账）合并为
+	// 一个事务、一次全量 checkpoint：避免每个事件都重写一遍 O(历史) 快照。
+	c.beginBatch()
+	c.forceFullSave = true
 	if loaded == nil {
 		// 新建会话：ChatCreated -> ChatIdle 是“构造即初始 idle”，不是状态机的
 		// 合法转移边（Created 只出向 restoring/deleted），因此不发 state_changed。
@@ -183,18 +235,15 @@ func (c *Chat) start(parent context.Context, loaded *LoadedChat) error {
 		if !c.forked {
 			t = EventChatCreated
 		}
-		if err := c.emit(t, "", c.chatData(0)); err != nil {
-			c.cancel()
-			return err
-		}
+		c.emit(t, "", c.chatData(0))
 	} else {
+		// restore 不是运行时状态转移：快照状态已由 restore() 装回，restoring
+		// 仅作为 chat_restored 事件的 from 标记。这里不走 transitionChat，
+		// 避免 legacy 快照状态（如空/created）在恢复期触发非法转移告警。
 		c.status = ChatRestoring
 		from := ChatRestoring
 		c.status = ChatIdle
-		if err := c.emit(EventChatRestored, "", map[string]any{"from": from, "to": ChatIdle}); err != nil {
-			c.cancel()
-			return err
-		}
+		c.emit(EventChatRestored, "", map[string]any{"from": from, "to": ChatIdle})
 		// 注意：restore 不属于“运行时状态转移”，且既有事件顺序契约固定为
 		// chat_restored → turn_interrupted → 对账事件；这里不发 state_changed。
 		// 恢复的对外事件顺序固定：chat_restored → turn_interrupted（本次被标中断的轮）
@@ -206,11 +255,22 @@ func (c *Chat) start(parent context.Context, loaded *LoadedChat) error {
 		}
 		c.reconcileResume()
 	}
+	if err := c.commitBatch(); err != nil {
+		c.cancel()
+		return err
+	}
 	// durable mailbox 重放：在 loop 启动前把命令日志按 append 顺序直接放入
 	// mailbox（不再 AppendCommand），随后由同一 handle 路径处理。崩溃前已
 	// accepted 的 send 在空闲 Chat 上会正常开轮，这正是“已接受”的语义。
 	c.replayCommands()
+	// startup 的 full SaveSnapshot 已写入全部消息；此后按增量提交。
+	c.persistedMessages = len(c.messages)
 	go c.loop()
+	if c.cmdBatch != nil {
+		// 命令日志删除必须与 loop 分离：批量能力存在时由独立 goroutine 提交，
+		// loop 只把 id 放进队列（纯内存），不做任何存储 I/O。
+		go c.runDurableClear()
+	}
 	return nil
 }
 
@@ -224,12 +284,13 @@ func (c *Chat) restore(s *Snapshot) []string {
 	c.targets = restoreTargets(s)
 	c.messages = append([]Message(nil), s.Messages...)
 	c.turns = append([]TurnState(nil), s.Turns...)
+	c.snapTurns = nil
 	c.inbox = append([]InboxItem(nil), s.Inbox...)
 	// Artifacts 恢复：旧快照没有该字段 → 空 map；恢复后按 Name 重建权威 map
 	// （Meta 深拷贝，不与快照共享）。
 	c.artifacts = make(map[string]ArtifactState, len(s.Artifacts))
 	for _, a := range s.Artifacts {
-		c.artifacts[a.Name] = stCopyArtifactState(a)
+		c.putArtifact(a)
 	}
 	c.tasks = make(map[string]TaskState, len(s.Tasks))
 	c.taskCalls = make(map[string]string, len(s.Tasks))
@@ -238,7 +299,7 @@ func (c *Chat) restore(s *Snapshot) []string {
 			task.Status = TaskError
 			task.Error = "turn_interrupted"
 		}
-		c.tasks[task.ID] = task
+		c.putTask(task)
 		if task.CallID != "" {
 			c.taskCalls[task.CallID] = task.ID
 		}
@@ -280,7 +341,7 @@ func (c *Chat) restore(s *Snapshot) []string {
 				c.armAskTimer(ask)
 			}
 		}
-		c.asks[ask.ID] = ask
+		c.putAsk(ask)
 		if ask.CallID != "" {
 			c.askCalls[ask.CallID] = ask.ID
 		}
@@ -332,10 +393,11 @@ func (c *Chat) restoreFromSnapshot(s *Snapshot, at ForkPoint, pending bool) {
 	c.targets = restoreTargets(s)
 	c.messages = append([]Message(nil), s.Messages...)
 	c.turns = append([]TurnState(nil), s.Turns...)
+	c.snapTurns = nil
 	// Fork 复制产物版本（Meta 深拷贝），两侧后续 Put 互不影响。
 	c.artifacts = make(map[string]ArtifactState, len(s.Artifacts))
 	for _, a := range s.Artifacts {
-		c.artifacts[a.Name] = stCopyArtifactState(a)
+		c.putArtifact(a)
 	}
 	if pending {
 		c.inbox = append([]InboxItem(nil), s.Inbox...)
@@ -753,6 +815,11 @@ func (c *Chat) SubscribeDeltas(buffer int) *DeltaSubscription { return c.deltas.
 
 func (c *Chat) loop() {
 	defer close(c.done)
+	// 收口顺序（defer 逆序执行）：先停掉清除 goroutine（它会 flush 已取走的 id），
+	// 再由 loop flush 队列里剩余的 id，最后才 close(done)。这样 Shutdown 返回时
+	// 已处理命令的日志行一定已删除，不会在下次 resume 重放成重复轮次。
+	defer c.stopDurableClear()
+	defer c.flushDurableClear()
 	// 收口时关闭 delta 订阅通道（先于 done，Shutdown 等 done 时订阅方已看到关闭）。
 	defer c.deltas.close()
 	// 关闭时在 loop goroutine 内停掉全部任务 poll timer：timer 表只由 loop 写，
@@ -764,10 +831,19 @@ func (c *Chat) loop() {
 		if !ok {
 			return
 		}
+		// 每条命令一个事件批次：handle 内的事件先缓冲，命令处理完统一
+		// "一次事务 + 一次快照"落盘，然后按序投递。
+		started := time.Now()
+		c.a.stats.commands.Add(1) // 按出队计数：状态对读者可见时计数已就位
+		c.beginBatch()
 		c.handle(cmd)
-		// 命令处理完（无论 accept/reject）才删除 splice 行；删除失败只记日志，
-		// 行保留 → 下次 resume 重放（at-least-once）。
-		c.clearDurable(cmd)
+		commitErr := c.commitBatch()
+		c.a.stats.handleNanosTotal.Add(uint64(time.Since(started)))
+		if commitErr == nil {
+			// 持久化成功才删除 splice 行；失败则保留，下次 resume 重放
+			// （at-least-once，命令幂等）。
+			c.clearDurable(cmd)
+		}
 		if c.closedFlag.Load() {
 			return
 		}
@@ -775,49 +851,28 @@ func (c *Chat) loop() {
 }
 
 func (c *Chat) handle(cmd command) {
+	spec, ok := lookupCommandSpec(cmd)
+	if !ok {
+		// 未知 kind 不静默吞掉：记日志并按无效命令收口（fail-closed）。
+		c.a.stats.unknownCommand.Add(1)
+		c.a.logger.Warn("agent: unknown command kind", "chat", c.id, "kind", string(cmd.kind()))
+		c.reject(cmd, CodeInvalid, "unknown command kind")
+		return
+	}
 	// G16 admission seam：归档后所有变更类对外命令在 loop 入口统一 gate 成
 	// CodeArchived。lifecycle 命令（Archive 幂等 / Delete）不在变更类之列；
 	// 内部命令（turn_done/turn_update/poll 等）没有 Receipt，也不在此 gate。
-	if c.status == ChatArchived && changeCommand(cmd) {
+	if c.status == ChatArchived && spec.change {
 		c.reject(cmd, CodeArchived, "chat is archived")
 		return
 	}
-	switch x := cmd.(type) {
-	case *sendCmd:
-		c.handleSend(x)
-	case *kickCmd:
-		c.handleKick(x)
-	case *stopCmd:
-		c.handleStop(x)
-	case *retryCmd:
-		c.handleRetry(x)
-	case *resumeTurnCmd:
-		c.handleResumeTurn(x)
-	case *inboxCmd:
-		c.handleInbox(x)
-	case *toolCmd:
-		c.handleTool(x)
-	case *taskCmd:
-		c.handleTaskCancel(x)
-	case *askCmd:
-		c.handleAsk(x)
-	case *memberCmd:
-		c.handleMember(x)
-	case *lifecycleCmd:
-		c.handleLifecycle(x)
-	case *artifactCmd:
-		c.handleArtifact(x)
-	case *turnDoneCmd:
-		c.handleTurnDone(x)
-	case *turnUpdateCmd:
-		c.handleTurnUpdate(x)
-	case *toolResultCmd:
-		c.handleToolResult(x)
-	case *taskPollCmd:
-		c.handleTaskPoll(x)
-	case *taskPollDoneCmd:
-		c.handleTaskPollDone(x)
+	// 持久化失败后 fail-closed：拒绝一切变更类命令，但放行内部命令，让
+	// 在飞轮的取消/终态仍能收口（它们只在内存推进，不再落盘）。
+	if spec.change && c.degraded.Load() != nil {
+		c.reject(cmd, CodeStoreFailure, "persistence failed; chat is read-only until restart")
+		return
 	}
+	spec.handle(c, cmd)
 }
 
 func (c *Chat) handleKick(x *kickCmd) {
@@ -970,7 +1025,7 @@ func (c *Chat) startTurnBatch(items []InboxItem, retryOf string, actor Actor) {
 	c.toolResults = make(map[string]struct{})
 	c.earlyMsgs = make(map[string]struct{})
 	chatFrom := c.status
-	c.status = ChatBusy
+	c.transitionChat(ChatBusy)
 	for _, item := range items {
 		if item.Message.Role == "" && item.Message.Text == "" {
 			continue // kick：无新消息，仅以既有上下文起轮
@@ -982,6 +1037,8 @@ func (c *Chat) startTurnBatch(items []InboxItem, retryOf string, actor Actor) {
 	msgs := c.contextForParticipant(participant)
 	env := c.buildRequestEnvelope(turnID, actor, msgs)
 	c.turns[c.active].Request = env
+	c.markTurnDirty(c.active)
+	c.markRequestDirty(c.active, env)
 	// 发言成员在轮内标记 busy；其余成员保持 active。
 	if participant != "" {
 		c.setMemberStatus(turnID, participant, MemberBusy)
@@ -1011,7 +1068,9 @@ func (c *Chat) startTurnBatch(items []InboxItem, retryOf string, actor Actor) {
 			c.emit(EventInboxChanged, turnID, map[string]any{"item": item.ID, "status": InboxConsumed})
 		}
 	}
-	c.publishSnapshot(c.revision)
+	// 可见性契约：runner 启动前 turn 必须已在快照里可见（订阅者/测试依赖
+	// turn_started → 快照可见的顺序）。因此这里立即发布，不受 batch 延迟。
+	c.publishSnapshotNow(c.revision)
 
 	req := TurnRequest{
 		ChatID:    c.id,
@@ -1102,6 +1161,8 @@ func (c *Chat) handleTurnUpdate(x *turnUpdateCmd) {
 		if !found {
 			t.Steps = append(t.Steps, u.Step)
 		}
+		c.markStepDirty(c.active, u.Step)
+		c.markTurnDirty(c.active)
 		if fromStatus != u.Step.Status && fromStatus.CanTransition(u.Step.Status) {
 			c.emitState("step", t.TurnID, string(fromStatus), string(u.Step.Status), "runner_update", 0)
 		}
@@ -1216,7 +1277,7 @@ func (c *Chat) handleTurnUpdate(x *turnUpdateCmd) {
 			st.Wait = u.Wait
 			st.Error = u.TaskError
 			st.UpdatedAt = c.a.cfg.Now()
-			c.tasks[u.TaskID] = st
+			c.putTask(st)
 			if taskFrom != st.Status {
 				c.emitState("task", u.TaskID, string(taskFrom), string(st.Status), "runner_update", 0)
 			}
@@ -1408,7 +1469,7 @@ func (c *Chat) handleTurnDone(x *turnDoneCmd) {
 	if chatFrom != ChatIdle && chatFrom.CanTransition(ChatIdle) {
 		c.emitState("chat", c.id, string(chatFrom), string(ChatIdle), "turn_done", 0)
 	}
-	c.status = ChatIdle
+	c.transitionChat(ChatIdle)
 	c.emit(EventChatIdle, t.TurnID, nil)
 	c.publishSnapshot(c.revision)
 }
@@ -1831,7 +1892,7 @@ func (c *Chat) handleTaskCancel(x *taskCmd) {
 	taskFrom := st.Status
 	st.Status = TaskCancelled
 	st.UpdatedAt = c.a.cfg.Now()
-	c.tasks[x.taskID] = st
+	c.putTask(st)
 	c.stopTaskPoll(x.taskID)
 	c.accept(x)
 	c.emitState("task", st.ID, string(taskFrom), string(TaskCancelled), "task_cancel", 0)
@@ -1915,7 +1976,7 @@ func (c *Chat) handleAskOpen(x *askCmd) {
 		Expires:    x.expires,
 		CreatedAt:  c.a.cfg.Now(),
 	}
-	c.asks[id] = ask
+	c.putAsk(ask)
 	if x.callID != "" {
 		c.askCalls[x.callID] = id
 	}
@@ -1954,7 +2015,7 @@ func (c *Chat) handleAskAnswer(x *askCmd) {
 	c.stopAskTimer(ask.ID)
 	ask.Status = AskAnswered
 	ask.Answer = x.text
-	c.asks[ask.ID] = ask
+	c.putAsk(ask)
 	c.accept(x)
 	c.emitState("ask", ask.ID, string(AskPending), string(AskAnswered), "answer", 0)
 	c.emit(EventAskResolved, ask.TurnID, ask)
@@ -2029,7 +2090,7 @@ func (c *Chat) handleAskCancel(x *askCmd) {
 	}
 	c.stopAskTimer(ask.ID)
 	ask.Status = AskCancelled
-	c.asks[ask.ID] = ask
+	c.putAsk(ask)
 	c.accept(x)
 	c.emitState("ask", ask.ID, string(AskPending), string(AskCancelled), "cancel", 0)
 	c.emit(EventAskResolved, ask.TurnID, ask)
@@ -2069,7 +2130,7 @@ func (c *Chat) handleAskTimeout(x *askCmd) {
 	if auto != "" {
 		ask.Answer = auto
 	}
-	c.asks[ask.ID] = ask
+	c.putAsk(ask)
 	c.emitState("ask", ask.ID, string(AskPending), string(AskExpired), "timeout", 0)
 	c.emit(EventAskResolved, ask.TurnID, ask)
 	if auto != "" {
@@ -2098,14 +2159,14 @@ func (c *Chat) applyRunnerAsk(t *TurnState, u TurnUpdate) {
 			Expires:    u.AskExpires,
 			CreatedAt:  c.a.cfg.Now(),
 		}
-		c.asks[id] = ask
+		c.putAsk(ask)
 		if u.AskCallID != "" {
 			c.askCalls[u.AskCallID] = id
 		}
 	} else if ask.AutoAnswer == "" && u.AskAutoAnswer != "" {
 		// 先由宿主 OpenAsk 登记、随后 runner 上报补全自动答复：只填一次，不覆盖宿主值。
 		ask.AutoAnswer = u.AskAutoAnswer
-		c.asks[id] = ask
+		c.putAsk(ask)
 	}
 	c.bindAskToTurn(t, ask)
 	if !exists {
@@ -2215,7 +2276,7 @@ func (c *Chat) cancelPendingAsks(turnID string) {
 		}
 		c.stopAskTimer(id)
 		ask.Status = AskCancelled
-		c.asks[id] = ask
+		c.putAsk(ask)
 		c.emitState("ask", id, string(AskPending), string(AskCancelled), "turn_ended", 0)
 		c.emit(EventAskResolved, turnID, ask)
 	}
@@ -2260,7 +2321,7 @@ func (c *Chat) handleToolResult(x *toolResultCmd) {
 				st.Status = TaskDone
 			}
 			st.UpdatedAt = c.a.cfg.Now()
-			c.tasks[tid] = st
+			c.putTask(st)
 			if taskFrom != st.Status {
 				c.emitState("task", tid, string(taskFrom), string(st.Status), "tool_result", 0)
 			}
@@ -2419,7 +2480,7 @@ func (c *Chat) handleTaskPollDone(x *taskPollDoneCmd) {
 		task.Status = TaskError
 		task.Error = "task_lost"
 		task.UpdatedAt = now
-		c.tasks[task.ID] = task
+		c.putTask(task)
 		c.emitState("task", task.ID, string(from), string(TaskError), "task_lost", 0)
 		c.emit(EventTaskUpdated, task.TurnID, task)
 		c.deliverTaskOutcome(task, `{"ok":false,"error":"TASK_LOST"}`, true, ToolError, "task_lost")
@@ -2430,7 +2491,7 @@ func (c *Chat) handleTaskPollDone(x *taskPollDoneCmd) {
 			task.Error = res.Content
 		}
 		task.UpdatedAt = now
-		c.tasks[task.ID] = task
+		c.putTask(task)
 		c.emitState("task", task.ID, string(from), string(res.Status), "task_poll", 0)
 		c.emit(EventTaskUpdated, task.TurnID, task)
 		content := res.Content
@@ -2464,7 +2525,7 @@ func (c *Chat) handleTaskPollDone(x *taskPollDoneCmd) {
 		} else {
 			task.Wait = WaitSpec{Kind: WaitTask, Ref: task.ID} // 无轮询：只留 task_done 唤醒
 		}
-		c.tasks[task.ID] = task
+		c.putTask(task)
 		if from != task.Status {
 			c.emitState("task", task.ID, string(from), string(task.Status), "task_poll", 0)
 		}
@@ -2591,7 +2652,7 @@ func (c *Chat) handleMember(x *memberCmd) {
 				if len(c.members) == 0 {
 					c.appendSystemMessage("会话已无成员")
 					chatFrom := c.status
-					c.status = ChatEmpty
+					c.transitionChat(ChatEmpty)
 					if chatFrom != ChatEmpty && chatFrom.CanTransition(ChatEmpty) {
 						c.emitState("chat", c.id, string(chatFrom), string(ChatEmpty), "last_member_removed", 0)
 					}
@@ -2702,7 +2763,7 @@ func (c *Chat) handleLifecycle(x *lifecycleCmd) {
 		c.stopAllTaskPolls()
 		c.stopAllAskTimers()
 		chatFrom := c.status
-		c.status = ChatArchived
+		c.transitionChat(ChatArchived)
 		c.accept(x)
 		c.emit(EventChatArchived, "", nil)
 		if chatFrom.CanTransition(ChatArchived) {
@@ -2730,7 +2791,7 @@ func (c *Chat) handleLifecycle(x *lifecycleCmd) {
 			})
 		}
 		chatFrom := c.status
-		c.status = ChatDeleted
+		c.transitionChat(ChatDeleted)
 		c.closedFlag.Store(true)
 		c.accept(x)
 		c.emit(EventChatDeleted, "", nil)
@@ -2764,7 +2825,7 @@ func (c *Chat) handleArtifact(x *artifactCmd) {
 	if c.artifacts == nil {
 		c.artifacts = make(map[string]ArtifactState)
 	}
-	c.artifacts[x.name] = ArtifactState{
+	c.putArtifact(ArtifactState{
 		Name:      x.name,
 		Version:   version,
 		URI:       x.uri,
@@ -2772,7 +2833,7 @@ func (c *Chat) handleArtifact(x *artifactCmd) {
 		SHA256:    x.sha256,
 		Meta:      stCopyStringMap(x.meta),
 		UpdatedAt: c.a.cfg.Now(),
-	}
+	})
 	c.emit(EventArtifactDelta, "", ArtifactDelta{
 		Name:    x.name,
 		Version: version,
@@ -2792,9 +2853,22 @@ func (c *Chat) emit(t EventType, turnID string, data any) error {
 	ev := c.hub.build(t, data)
 	ev.ChatID = c.id
 	ev.TurnID = turnID
+	c.revision = ev.Seq
+
+	// loop 内（batch 非 nil）：只缓冲，由 commitBatch 在命令末尾统一落盘。
+	// 启动/恢复阶段（batch 为 nil）：立即落盘，一次 build 同时用于持久化与发布。
+	if c.batch != nil {
+		payload, _ := json.Marshal(data)
+		c.batch.add(ev, StoredEvent{Seq: ev.Seq, Type: t, TurnID: turnID, Payload: payload, At: ev.Time})
+		return nil
+	}
+
 	var persistErr error
+	var snap *Snapshot
 	if c.store != nil {
 		payload, _ := json.Marshal(data)
+		s := c.buildSnapshot(ev.Seq)
+		snap = &s
 		persistErr = c.store.Tx(c.ctx, c.scope, c.id, func(tx Tx) error {
 			if tx.Revision()+1 != ev.Seq {
 				return ErrRevisionConflict
@@ -2802,16 +2876,311 @@ func (c *Chat) emit(t EventType, turnID string, data any) error {
 			if err := tx.AppendEvents(StoredEvent{Seq: ev.Seq, Type: t, TurnID: turnID, Payload: payload, At: ev.Time}); err != nil {
 				return err
 			}
-			return tx.SaveSnapshot(c.buildSnapshot(ev.Seq))
+			return tx.SaveSnapshot(s)
 		})
 		if persistErr != nil {
-			c.a.logger.Warn("agent: persist event failed", "chat", c.id, "type", t, "seq", ev.Seq, "err", persistErr)
+			c.markPersistFailure(persistErr)
 		}
 	}
-	c.revision = ev.Seq
+	// 与 commitBatch 相同的可见性顺序：先发布快照，再投递事件。
+	if snap != nil {
+		c.snap.Store(snap)
+	} else {
+		c.publishSnapshot(ev.Seq)
+	}
 	c.hub.deliver(ev)
-	c.publishSnapshot(ev.Seq)
 	return persistErr
+}
+
+// eventBatch 收集一条命令处理期间产生的全部事件：持久化（一次事务 + 一次
+// 快照）推迟到命令末尾，事件仍按 Seq 即时投递。保证：
+//   - 单条命令的事件原子落盘（不再每事件一个事务/一次全量快照）；
+//   - 快照只在落盘后发布，且先于事件投递：外部看到的状态一定已持久化，
+//     订阅者收到事件时快照已包含其对应状态。
+type eventBatch struct {
+	firstSeq uint64
+	lastSeq  uint64
+	stored   []StoredEvent
+	out      []Event
+}
+
+func (b *eventBatch) add(ev Event, se StoredEvent) {
+	if len(b.out) == 0 {
+		b.firstSeq = se.Seq
+	}
+	b.lastSeq = se.Seq
+	b.stored = append(b.stored, se)
+	b.out = append(b.out, ev)
+}
+
+// beginBatch 在 loop 处理每条命令前开启事件批次；无 Store（纯内存）时不缓冲。
+// 脏集合按需分配：没有变化的命令不产生额外分配。
+func (c *Chat) beginBatch() {
+	if c.store == nil {
+		c.batch = nil
+		return
+	}
+	c.batch = &eventBatch{}
+	c.snapDirty = false
+	c.batchActiveBefore = c.active
+	c.dirtyTurns = nil
+	c.dirtySteps = nil
+	c.dirtyRequests = nil
+	c.dirtyAsks = nil
+	c.dirtyTasks = nil
+	c.dirtyArtifacts = nil
+}
+
+// commitBatch 结束当前批次：一次事务写全部事件 + 一次快照，然后按序投递。
+// 持久化失败不影响投递（内存态即对外真相），但会 markPersistFailure。
+func (c *Chat) commitBatch() error {
+	b := c.batch
+	if b == nil {
+		return nil
+	}
+	dirty := c.snapDirty
+	full := c.forceFullSave
+	c.snapDirty = false
+	if len(b.out) == 0 && !dirty && !full {
+		c.batch = nil
+		c.resetDirty()
+		return nil
+	}
+
+	var persistErr error
+	// 已降级时不再尝试写存储（避免每条内部命令都撞一次失败路径）。
+	if c.store != nil && c.degraded.Load() == nil {
+		persistErr = c.store.Tx(c.ctx, c.scope, c.id, func(tx Tx) error {
+			if tx.Revision()+1 != b.firstSeq {
+				return fmt.Errorf("%w: chat %s batch starts at seq %d, store revision %d",
+					ErrRevisionConflict, c.id, b.firstSeq, tx.Revision())
+			}
+			if err := tx.AppendEvents(b.stored...); err != nil {
+				return err
+			}
+			// 启动/建会话期一次全量 checkpoint；稳态走增量，外部 Store 回退整快照。
+			if full {
+				return tx.SaveSnapshot(c.buildSnapshot(b.lastSeq))
+			}
+			if dt, ok := tx.(DeltaTx); ok {
+				return dt.CommitSnapshotDelta(c.buildDelta(b.lastSeq))
+			}
+			return tx.SaveSnapshot(c.buildSnapshot(b.lastSeq))
+		})
+		if persistErr != nil {
+			c.markPersistFailure(persistErr)
+		}
+	}
+	if persistErr == nil {
+		c.persistedMessages = len(c.messages)
+		c.forceFullSave = false
+	}
+
+	// 可见性顺序：快照先于事件。发布必须在清脏之前——snapshotTurns 依赖
+	// dirtyTurns 只重 clone 变更的轮。用 publishSnapshotNow 绕过 batch 延迟。
+	if c.batchActiveBefore >= 0 {
+		c.markTurnDirty(c.batchActiveBefore)
+	}
+	c.markTurnDirty(c.active)
+	if len(b.out) > 0 || dirty || full {
+		c.publishSnapshotNow(c.revision)
+	}
+	c.batch = nil
+	c.resetDirty()
+	for _, ev := range b.out {
+		c.hub.deliver(ev)
+	}
+	return persistErr
+}
+
+// ── 增量持久化标记（loop-only）──────────────────────────────────────
+
+// resetDirty 清空增量标记；提交成功后调用。
+func (c *Chat) resetDirty() {
+	c.dirtyTurns = nil
+	c.dirtySteps = nil
+	c.dirtyRequests = nil
+	c.dirtyAsks = nil
+	c.dirtyTasks = nil
+	c.dirtyArtifacts = nil
+}
+
+func (c *Chat) markTurnDirty(idx int) {
+	if c.batch == nil || idx < 0 {
+		return
+	}
+	if c.dirtyTurns == nil {
+		c.dirtyTurns = make(map[int]struct{})
+	}
+	c.dirtyTurns[idx] = struct{}{}
+}
+
+// markTurnDirtyPtr 按指针定位 turn 下标并标脏（transitionTurn 的入口）。
+func (c *Chat) markTurnDirtyPtr(t *TurnState) {
+	if t == nil {
+		return
+	}
+	for i := range c.turns {
+		if &c.turns[i] == t {
+			c.markTurnDirty(i)
+			return
+		}
+	}
+}
+
+func (c *Chat) markStepDirty(turnIdx int, st StepState) {
+	if c.batch == nil || turnIdx < 0 {
+		return
+	}
+	if c.dirtySteps == nil {
+		c.dirtySteps = make(map[int]map[int]StepState)
+	}
+	m := c.dirtySteps[turnIdx]
+	if m == nil {
+		m = make(map[int]StepState)
+		c.dirtySteps[turnIdx] = m
+	}
+	m[st.Index] = st
+}
+
+func (c *Chat) markRequestDirty(idx int, req *RequestEnvelope) {
+	if c.batch == nil || idx < 0 || req == nil {
+		return
+	}
+	if c.dirtyRequests == nil {
+		c.dirtyRequests = make(map[int]*RequestEnvelope)
+	}
+	c.dirtyRequests[idx] = req
+}
+
+// buildDelta 组装本命令的持久化增量。
+//
+// turn 行覆盖三类：显式标脏（transitionTurn）、命令开始时的活动轮
+// （batchActiveBefore，覆盖"命令内结束旧轮"）、命令结束时的活动轮
+// （覆盖轮内 inflight/wait/retry 的原地修改）。turn 行不含 Steps/Request。
+func (c *Chat) buildDelta(rev uint64) SnapshotDelta {
+	d := SnapshotDelta{
+		Revision:      rev,
+		Meta:          c.buildMetaSnapshot(rev),
+		MessagesCount: len(c.messages),
+		TurnsCount:    len(c.turns),
+	}
+	if c.persistedMessages < len(c.messages) {
+		d.Messages = c.messages[c.persistedMessages:]
+	}
+
+	idxs := make(map[int]struct{}, len(c.dirtyTurns)+2)
+	for idx := range c.dirtyTurns {
+		idxs[idx] = struct{}{}
+	}
+	if c.batchActiveBefore >= 0 {
+		idxs[c.batchActiveBefore] = struct{}{}
+	}
+	if c.active >= 0 {
+		idxs[c.active] = struct{}{}
+	}
+	for idx := range idxs {
+		if idx < 0 || idx >= len(c.turns) {
+			continue
+		}
+		t := c.turns[idx]
+		td := TurnDelta{Index: idx, Turn: t, Request: c.dirtyRequests[idx]}
+		td.Turn.Steps = nil
+		td.Turn.Request = nil
+		if steps := c.dirtySteps[idx]; len(steps) > 0 {
+			td.Steps = make([]StepState, 0, len(steps))
+			for _, st := range steps {
+				td.Steps = append(td.Steps, st)
+			}
+			sort.Slice(td.Steps, func(a, b int) bool { return td.Steps[a].Index < td.Steps[b].Index })
+		}
+		d.Turns = append(d.Turns, td)
+	}
+	sort.Slice(d.Turns, func(i, j int) bool { return d.Turns[i].Index < d.Turns[j].Index })
+	for _, a := range c.dirtyAsks {
+		d.Asks = append(d.Asks, a)
+	}
+	for _, x := range c.dirtyTasks {
+		d.Tasks = append(d.Tasks, x)
+	}
+	for _, a := range c.dirtyArtifacts {
+		d.Artifacts = append(d.Artifacts, a)
+	}
+	sort.Slice(d.Asks, func(i, j int) bool { return d.Asks[i].ID < d.Asks[j].ID })
+	sort.Slice(d.Tasks, func(i, j int) bool { return d.Tasks[i].ID < d.Tasks[j].ID })
+	sort.Slice(d.Artifacts, func(i, j int) bool { return d.Artifacts[i].Name < d.Artifacts[j].Name })
+	return d
+}
+
+// putAsk/putTask/putArtifact 是实体 map 的唯一写入口：batch 期间同步记录脏值。
+// 后续对同一实体的修改会覆盖脏值，提交时以最终状态为准。
+func (c *Chat) putAsk(a AskState) {
+	c.asks[a.ID] = a
+	if c.batch == nil {
+		return
+	}
+	if c.dirtyAsks == nil {
+		c.dirtyAsks = make(map[string]AskState)
+	}
+	c.dirtyAsks[a.ID] = a
+}
+
+func (c *Chat) putTask(x TaskState) {
+	c.tasks[x.ID] = x
+	if c.batch == nil {
+		return
+	}
+	if c.dirtyTasks == nil {
+		c.dirtyTasks = make(map[string]TaskState)
+	}
+	c.dirtyTasks[x.ID] = x
+}
+
+func (c *Chat) putArtifact(a ArtifactState) {
+	c.artifacts[a.Name] = a
+	if c.batch == nil {
+		return
+	}
+	if c.dirtyArtifacts == nil {
+		c.dirtyArtifacts = make(map[string]ArtifactState)
+	}
+	c.dirtyArtifacts[a.Name] = a
+}
+
+// markPersistFailure 在首次持久化失败时把会话切到 degraded（只读）：
+//   - 记录错误并打一条 Error 日志（后续失败静默，避免刷日志）；
+//   - 取消在飞轮，避免继续消耗 LLM/工具却无法落盘；
+//   - 变更类命令由 handle/enqueue 以 CodeStoreFailure 拒绝。
+//
+// 不尝试就地恢复：此时内存 revision 可能已领先 Store，后续写只会持续
+// ErrRevisionConflict；正确恢复路径是重启进程后按命令日志重放。
+func (c *Chat) markPersistFailure(err error) {
+	if err == nil {
+		return
+	}
+	// 停机取消导致的写失败不是数据损坏：c.ctx 已结束，会话正在收口，
+	// 不进入 degraded（否则正常 Shutdown 会刷 ERROR 并误标只读）。
+	if c.ctx != nil && c.ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		c.a.logger.Debug("agent: persist skipped during shutdown", "chat", c.id, "err", err)
+		return
+	}
+	if c.degraded.CompareAndSwap(nil, &persistFailure{message: err.Error()}) {
+		c.a.stats.persistFail.Add(1)
+		c.a.logger.Error("agent: persistence failed; chat degraded to read-only",
+			"chat", c.id, "err", err)
+		if c.activeCancel != nil {
+			c.activeCancel()
+		}
+	}
+}
+
+// Degraded 返回会话的持久化失败原因；nil 表示正常。
+// 失败后该会话只读（变更类命令返回 CodeStoreFailure），重启恢复。
+func (c *Chat) Degraded() error {
+	if p := c.degraded.Load(); p != nil {
+		return errors.New(p.message)
+	}
+	return nil
 }
 
 // emitState 是显式状态转移的唯一事件出口（G19）：只在 from != to 时发一条
@@ -2850,11 +3219,30 @@ func (c *Chat) transitionTurn(t *TurnState, to TurnStatus, reason string, attemp
 		return false
 	}
 	if err := t.Transition(to, reason); err != nil {
+		c.a.stats.illegalTrans.Add(1)
 		c.a.logger.Warn("agent: illegal turn transition", "turn", t.TurnID, "from", from, "to", to, "err", err)
 		return false
 	}
+	c.markTurnDirtyPtr(t)
 	c.emitState("turn", t.TurnID, string(from), string(to), reason, attempt)
 	c.finalizeRetryOnTerminal(t, to)
+	return true
+}
+
+// transitionChat 把 Chat 推进到 to：转移表允许才改状态，非法转移记日志并
+// 保持原状态（fail-closed）。只改字段、不发事件——事件仍由调用点在既有位置
+// 补发，保持既有事件顺序契约（例如 chat_idle 必须是可见终态的最后一个事件）。
+func (c *Chat) transitionChat(to ChatStatus) bool {
+	from := c.status
+	if from == to {
+		return false
+	}
+	if !from.CanTransition(to) {
+		c.a.stats.illegalTrans.Add(1)
+		c.a.logger.Warn("agent: illegal chat transition", "chat", c.id, "from", from, "to", to)
+		return false
+	}
+	c.status = to
 	return true
 }
 
@@ -3028,66 +3416,62 @@ func (c *Chat) RequestEnvelope(turnID string) (RequestEnvelope, bool) {
 	return RequestEnvelope{}, false
 }
 
+// publishSnapshotNow 立即构建并发布快照（忽略 batch 延迟）。仅用于明确的
+// 可见性契约点（如 runner 启动前），其余场景一律走 publishSnapshot。
+func (c *Chat) publishSnapshotNow(rev uint64) {
+	s := c.buildSnapshotForPublish(rev)
+	c.snap.Store(&s)
+}
+
 func (c *Chat) publishSnapshot(rev uint64) {
+	// batch 期间不发布中间态：命令级原子可见（且保证"可见即已持久化"）。
+	if c.batch != nil {
+		c.snapDirty = true
+		return
+	}
 	s := c.buildSnapshot(rev)
 	c.snap.Store(&s)
 }
 
-func (c *Chat) buildSnapshot(rev uint64) Snapshot {
-	turns := make([]TurnState, len(c.turns))
-	for i := range c.turns {
-		turns[i] = cloneTurn(c.turns[i])
-		turns[i].RefreshInterruptibility()
-	}
+// snapshotHeader 构造快照的公共头部（ChatState/Targets/Inflight/Inbox/Pending）。
+// 不包含 Messages/Turns/Tasks/Asks/Artifacts 列表，供完整快照与 meta-only 快照复用。
+func (c *Chat) snapshotHeader(rev uint64) Snapshot {
 	var inflight []ToolCallState
 	active := ""
 	if c.active >= 0 {
 		active = c.turns[c.active].TurnID
 		inflight = append([]ToolCallState(nil), c.turns[c.active].Inflight...)
 	}
-	st := c.status
 	pending := 0
 	for _, it := range c.inbox {
 		if it.Status == InboxQueued || it.Status == InboxBlocked {
 			pending++
 		}
 	}
-	tasks := make([]TaskState, 0, len(c.tasks))
-	for _, task := range c.tasks {
-		tasks = append(tasks, task)
-	}
-	asks := make([]AskState, 0, len(c.asks))
 	pendingAsks := 0
 	for _, ask := range c.asks {
-		asks = append(asks, ask)
 		if ask.Status == AskPending {
 			pendingAsks++
 		}
 	}
-	sort.Slice(asks, func(i, j int) bool { return asks[i].ID < asks[j].ID })
-	// 产物投影按 Name 排序（map 遍历顺序不稳定，快照须逐字节一致）；Meta 深拷贝。
-	var artifacts []ArtifactState
-	if len(c.artifacts) > 0 {
-		artifacts = make([]ArtifactState, 0, len(c.artifacts))
-		for _, art := range c.artifacts {
-			artifacts = append(artifacts, stCopyArtifactState(art))
-		}
-		sort.Slice(artifacts, func(i, j int) bool { return artifacts[i].Name < artifacts[j].Name })
-	}
 	cs := ChatState{
 		ChatID:     c.id,
-		Status:     st,
+		Status:     c.status,
 		Mode:       c.mode,
 		Round:      c.round,
 		Inbox:      pending,
 		ActiveTurn: active,
 		Turns:      len(c.turns),
-		Tasks:      len(tasks),
+		Tasks:      len(c.tasks),
 		Asks:       pendingAsks,
-		Artifacts:  len(artifacts),
+		Artifacts:  len(c.artifacts),
 		Members:    append([]ParticipantState(nil), c.members...),
 		Revision:   rev,
-		Idle:       c.active < 0 && pending == 0 && st != ChatBusy,
+		Idle:       c.active < 0 && pending == 0 && c.status != ChatBusy,
+	}
+	if deg := c.degraded.Load(); deg != nil {
+		cs.Degraded = true
+		cs.DegradedReason = deg.message
 	}
 	return Snapshot{
 		ChatID:        c.id,
@@ -3096,17 +3480,105 @@ func (c *Chat) buildSnapshot(rev uint64) Snapshot {
 		Chat:          cs,
 		// Targets 与 Members 同序持久化：resume/fork 后 @mention 与 LLM/Thinking/
 		// Tools 路由据此重建，不依赖进程内 meta.targets。
-		Targets:   stCopyTargets(c.targets),
-		Messages:  append([]Message(nil), c.messages...),
-		Turns:     turns,
-		Tasks:     tasks,
-		Asks:      asks,
-		Inflight:  inflight,
-		Inbox:     append([]InboxItem(nil), c.inbox...),
-		Pending:   c.projectPending(),
-		Artifacts: artifacts,
-		Idle:      cs.Idle,
+		Targets:  stCopyTargets(c.targets),
+		Inflight: inflight,
+		Inbox:    append([]InboxItem(nil), c.inbox...),
+		Pending:  c.projectPending(),
+		Idle:     cs.Idle,
 	}
+}
+
+// snapshotTurns 返回本轮要发布的 turns 切片：命令批次内复用缓存，只重新
+// clone 变更的轮；无批次（启动/纯内存）时全量 clone。返回值每次都是新切片
+// 头，元素在未变更时与上次发布共享（TurnState 值与其副本切片均视为不可变）。
+func (c *Chat) snapshotTurns() []TurnState {
+	n := len(c.turns)
+	if c.batch == nil || c.snapTurns == nil || len(c.snapTurns) > n {
+		out := make([]TurnState, n)
+		for i := range c.turns {
+			out[i] = c.cloneTurnForSnapshot(i)
+		}
+		c.snapTurns = out
+		return out
+	}
+	out := make([]TurnState, n)
+	copy(out, c.snapTurns)
+	for i := len(c.snapTurns); i < n; i++ {
+		out[i] = c.cloneTurnForSnapshot(i)
+	}
+	for idx := range c.dirtyTurns {
+		if idx >= 0 && idx < n {
+			out[idx] = c.cloneTurnForSnapshot(idx)
+		}
+	}
+	// 活跃轮即使未被显式标脏也刷新一次（轮内原地修改的兜底）。
+	if c.active >= 0 && c.active < n {
+		out[c.active] = c.cloneTurnForSnapshot(c.active)
+	}
+	c.snapTurns = out
+	return out
+}
+
+func (c *Chat) cloneTurnForSnapshot(i int) TurnState {
+	t := cloneTurn(c.turns[i])
+	t.RefreshInterruptibility()
+	return t
+}
+
+// buildMetaSnapshot 构造 meta-only 快照（组件化持久化的 Meta 分量）。
+func (c *Chat) buildMetaSnapshot(rev uint64) Snapshot { return c.snapshotHeader(rev) }
+
+// buildSnapshot 构造完整快照（只读：不写 turn 缓存，可从任意 goroutine 调用）。
+func (c *Chat) buildSnapshot(rev uint64) Snapshot {
+	return c.buildSnapshotWith(rev, false)
+}
+
+// buildSnapshotForPublish 是 loop 内的发布路径：复用 turn 缓存、只重新 clone
+// 变更的轮。仅限 loop 线程调用（会写 c.snapTurns）。
+func (c *Chat) buildSnapshotForPublish(rev uint64) Snapshot {
+	return c.buildSnapshotWith(rev, true)
+}
+
+func (c *Chat) buildSnapshotWith(rev uint64, useTurnCache bool) Snapshot {
+	snap := c.snapshotHeader(rev)
+	// 消息严格 append-only 且元素从不就地修改 → 快照可与 c.messages 共享底层
+	// 数组（旧快照的 len 固定，不会看到后续 append）；公共 Snapshot() 仍深拷贝。
+	snap.Messages = c.messages
+	if useTurnCache {
+		snap.Turns = c.snapshotTurns()
+	} else {
+		turns := make([]TurnState, len(c.turns))
+		for i := range c.turns {
+			turns[i] = c.cloneTurnForSnapshot(i)
+		}
+		snap.Turns = turns
+	}
+
+	// tasks 按 ID 排序：map 遍历顺序不稳定，快照须可复现（字节级往返的前提）。
+	tasks := make([]TaskState, 0, len(c.tasks))
+	for _, task := range c.tasks {
+		tasks = append(tasks, task)
+	}
+	sort.Slice(tasks, func(i, j int) bool { return tasks[i].ID < tasks[j].ID })
+	snap.Tasks = tasks
+
+	asks := make([]AskState, 0, len(c.asks))
+	for _, ask := range c.asks {
+		asks = append(asks, ask)
+	}
+	sort.Slice(asks, func(i, j int) bool { return asks[i].ID < asks[j].ID })
+	snap.Asks = asks
+
+	var artifacts []ArtifactState
+	if len(c.artifacts) > 0 {
+		artifacts = make([]ArtifactState, 0, len(c.artifacts))
+		for _, art := range c.artifacts {
+			artifacts = append(artifacts, stCopyArtifactState(art))
+		}
+		sort.Slice(artifacts, func(i, j int) bool { return artifacts[i].Name < artifacts[j].Name })
+	}
+	snap.Artifacts = artifacts
+	return snap
 }
 
 // ── pending writes 投影 ─────────────────────────────────────────────
@@ -3254,8 +3726,7 @@ func cloneSnapshot(s Snapshot) Snapshot {
 }
 
 func (c *Chat) chatData(rev uint64) map[string]any {
-	s := c.buildSnapshot(rev)
-	return map[string]any{"chat": s.Chat}
+	return map[string]any{"chat": c.snapshotHeader(rev).Chat}
 }
 
 // ── 内部工具 ─────────────────────────────────────────────────────────
@@ -3265,32 +3736,18 @@ func (c *Chat) base(kind commandKind) commandBase {
 }
 
 // changeCommand 判断命令是否属于“变更类对外命令”：归档后必须在 loop 入口
-// 拒绝。内部命令（turn_done/turn_update/task_poll/task_poll_done）与 ask 超时
-// 定时器命令没有 Receipt，不在此列。
+// 拒绝。语义由 commandSpecs 的 change 字段声明（唯一真相）；未登记的 kind
+// 视为非变更类（与旧实现的 default 分支一致）。
 func changeCommand(cmd command) bool {
-	switch cmd.(type) {
-	case *sendCmd, *stopCmd, *retryCmd, *resumeTurnCmd, *inboxCmd,
-		*toolCmd, *taskCmd, *memberCmd, *artifactCmd, *toolResultCmd:
-		return true
-	case *askCmd:
-		return cmd.kind() != cmdAskTimeout
-	}
-	return false
+	spec, ok := lookupCommandSpec(cmd)
+	return ok && spec.change
 }
 
 // archivedAllowedCommand 判断命令在归档状态下是否仍可入队/执行：只有 lifecycle
-// 的 Archive（幂等 accept）与 Delete 放行。
+// 的 Archive（幂等 accept）与 Delete 放行（commandSpecs 的 archived 字段）。
 func archivedAllowedCommand(cmd command) bool {
-	lc, ok := cmd.(*lifecycleCmd)
-	if !ok {
-		return false
-	}
-	switch lc.kind() {
-	case cmdArchive, cmdDelete:
-		return true
-	default:
-		return false
-	}
+	spec, ok := lookupCommandSpec(cmd)
+	return ok && spec.archived
 }
 
 func (c *Chat) enqueue(cmd command) (Receipt, error) {
@@ -3308,6 +3765,14 @@ func (c *Chat) enqueue(cmd command) (Receipt, error) {
 		case ChatArchived:
 			archived = !archivedAllowedCommand(cmd)
 		}
+	}
+	// 持久化失败后 fail-closed：不再接受变更类命令，也不写命令日志
+	// （写进去也无法在恢复时与状态对齐）。内部命令不走 enqueue。
+	if changeCommand(cmd) && c.degraded.Load() != nil {
+		return Receipt{
+			CommandID: cmd.commandID(), Accepted: false, Code: CodeStoreFailure,
+			Reason: "persistence failed; chat is read-only until restart",
+		}, nil
 	}
 	r := Receipt{CommandID: cmd.commandID(), Accepted: true}
 
@@ -3349,6 +3814,7 @@ func (c *Chat) enqueue(cmd command) (Receipt, error) {
 	if err := c.mb.enqueue(cmd); err != nil {
 		r.Accepted = false
 		r.Code = CodeQueueFull
+		c.a.stats.queueFull.Add(1)
 		if durableID != "" {
 			// 未被接受：撤销 splice 行，避免 resume 重放一个已拒绝的命令。
 			if rmErr := c.cmdStore.RemoveCommand(c.opCtx(), c.scope, c.id, durableID); rmErr != nil {
@@ -3384,6 +3850,13 @@ func (c *Chat) clearDurable(cmd command) {
 	if id == "" {
 		return
 	}
+	// 批量能力存在时只入队：loop 不做存储 I/O。删除失败/进程崩溃导致行残留
+	// → 下次 resume 重放（at-least-once，命令幂等）。
+	if c.cmdBatch != nil {
+		c.clearQ.push(id)
+		return
+	}
+	// 回退：Store 未实现批量能力时逐条删除（旧行为）。
 	if err := c.cmdStore.RemoveCommand(c.opCtx(), c.scope, c.id, id); err != nil {
 		c.a.logger.Warn("agent: durable mailbox remove failed",
 			"chat", c.id, "command", id, "err", err)
@@ -3396,6 +3869,13 @@ func (c *Chat) clearCommandLog() {
 		return
 	}
 	ctx := c.opCtx()
+	if c.cmdBatch != nil {
+		if err := c.cmdBatch.ClearCommands(ctx, c.scope, c.id); err != nil {
+			c.a.logger.Warn("agent: durable mailbox clear failed", "chat", c.id, "err", err)
+		}
+		return
+	}
+	// 回退：先读全量再逐条删（旧行为；Store 未实现批量能力时才会走到）。
 	recs, err := c.cmdStore.LoadCommands(ctx, c.scope, c.id)
 	if err != nil {
 		c.a.logger.Warn("agent: durable mailbox load failed", "chat", c.id, "err", err)
@@ -3538,7 +4018,7 @@ func (c *Chat) reassignTasks(removedID string, policy ReassignPolicy) {
 			st.Status = TaskDetached
 			st.Error = ""
 			st.UpdatedAt = c.a.cfg.Now()
-			c.tasks[id] = st
+			c.putTask(st)
 			c.emitState("task", id, string(taskFrom), string(TaskDetached), "member_removed", 0)
 			c.emit(EventTaskUpdated, st.TurnID, st)
 		case policy == ReassignCancel || len(c.members) == 0:
@@ -3546,14 +4026,14 @@ func (c *Chat) reassignTasks(removedID string, policy ReassignPolicy) {
 			st.Status = TaskCancelled
 			st.Error = "member_removed"
 			st.UpdatedAt = c.a.cfg.Now()
-			c.tasks[id] = st
+			c.putTask(st)
 			c.emitState("task", id, string(taskFrom), string(TaskCancelled), "member_removed", 0)
 			c.emit(EventTaskUpdated, st.TurnID, st)
 		default: // transfer（含未知策略回落）且仍有成员
 			to := c.members[0].ID
 			st.Participant = to
 			st.UpdatedAt = c.a.cfg.Now()
-			c.tasks[id] = st
+			c.putTask(st)
 			// 状态不变（仅归属转移）：显式事件是 task_reassigned，不再补 state_changed。
 			c.emit(EventTaskReassigned, st.TurnID, TaskReassigned{TaskID: st.ID, From: removedID, To: to})
 			c.emit(EventTaskUpdated, st.TurnID, st)

@@ -674,6 +674,10 @@ type ChatState struct {
 	Members    []ParticipantState `json:"members,omitempty"`
 	Revision   uint64             `json:"revision"`
 	Idle       bool               `json:"idle"`
+	// Degraded 表示持久化失败后会话已降级为只读（变更类命令被 CodeStoreFailure
+	// 拒绝，需重启恢复）。仅降级时下发，前端据此提示并禁用输入。
+	Degraded       bool   `json:"degraded,omitempty"`
+	DegradedReason string `json:"degraded_reason,omitempty"`
 }
 
 // InboxItem 是 Chat 级用户可见队列条目。
@@ -735,7 +739,11 @@ type ArtifactDelta struct {
 
 // SnapshotSchemaVersion 是当前快照 schema 版本。Store 写入 0 时归一为该版本
 // （兼容旧快照/测试），高于该版本的快照被拒绝（ErrSchemaUnsupported）。
-const SnapshotSchemaVersion = 1
+//
+// v2：落库布局从"每命令一个全量 snapshot blob"升级为组件行（见
+// persisted_state.go）。快照 wire 字段不变，因此迁移函数无字段改写；版本号
+// 的作用是让旧二进制读新库时**显式拒绝**，而不是静默得到空历史。
+const SnapshotSchemaVersion = 2
 
 // PendingKind 是 pending write 的类别：未提交副作用 / 工具等待 / 任务等待 / 用户询问。
 type PendingKind string
@@ -1034,6 +1042,22 @@ type CommandStore interface {
 	AppendCommand(ctx context.Context, scope Scope, chatID string, rec CommandRecord) error
 	LoadCommands(ctx context.Context, scope Scope, chatID string) ([]CommandRecord, error)
 	RemoveCommand(ctx context.Context, scope Scope, chatID, id string) error
+}
+
+// CommandBatchStore 是 CommandStore 的可选批量扩展。
+//
+// 目的：loop 每处理一条命令都要删掉它的命令日志行；逐条 RemoveCommand 在
+// bbolt 实现里是"一次全桶扫描 + 一次事务"，队列深时会退化成 O(n²)。批量
+// 接口允许 loop 把删除交给独立的清除 goroutine，按批提交。
+//
+// 实现可选：未实现时 Chat 回退到逐条 RemoveCommand，语义不变（at-least-once，
+// 删失败的行保留到下次 resume 重放）。两个方法都必须幂等。
+type CommandBatchStore interface {
+	CommandStore
+	// RemoveCommands 批量删除给定 ID 的命令行；不存在的 ID 忽略。
+	RemoveCommands(ctx context.Context, scope Scope, chatID string, ids []string) error
+	// ClearCommands 清空该会话的全部命令日志（Delete 路径）。
+	ClearCommands(ctx context.Context, scope Scope, chatID string) error
 }
 
 // ── Runner 端口 ──────────────────────────────────────────────────────

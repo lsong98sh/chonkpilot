@@ -34,6 +34,8 @@ type Agent struct {
 	closed bool
 
 	seq atomic.Uint64
+	// stats 是 loop 运行期指标（见 metrics.go）。
+	stats metricCounters
 }
 
 type chatMeta struct {

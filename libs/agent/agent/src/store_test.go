@@ -28,7 +28,7 @@ func msTestTurn(t *testing.T, st *MemoryStore, scope Scope, chatID, turnID strin
 	if rec == nil {
 		return TurnRow{}, false
 	}
-	row, ok := rec.turns[turnID]
+	row, ok := rec.turnRows[turnID]
 	return row, ok
 }
 
