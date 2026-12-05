@@ -316,7 +316,12 @@ func (st *sessionStore) facadeReq(action string, data map[string]any) (map[strin
 		}
 		return jsonMap(wire.OKResult())
 	case "cleanup-stale":
-		resp, err := api.TurnCleanupStale(facade.TurnCleanupStaleRequest{InstanceID: st.instanceID, Scope: st.scope})
+		// turn_id 非空 = 定向单轮修复（恢复预演前置）：只收敛该轮 + 本轮遗留 tool_pair。
+		resp, err := api.TurnCleanupStale(facade.TurnCleanupStaleRequest{
+			InstanceID: st.instanceID, Scope: st.scope,
+			DialogID: str(data["dialog_id"]), TurnID: str(data["turn_id"]),
+			ExcludeTurnIDs: strList(data["exclude_turn_ids"]),
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -568,6 +573,60 @@ func (st *sessionStore) ReopenTurn(turnID string) error {
 	return err
 }
 
+// LatestTurn 取会话最近一轮的轮次行（不含消息正文；status / finish_reason 为恢复判定依据）。
+// 经 data-session-history（target_messages=1）只选中末轮 → 单轮消息装载有界（≤500）。
+// 无轮次 / 读取失败 → ok=false。
+func (st *sessionStore) LatestTurn(sessionID string) (facade.Turn, bool) {
+	res, err := st.req("history", map[string]any{
+		"session_id": sessionID, "target_messages": 1, "target_bytes": 1,
+	})
+	if err != nil {
+		logf("[chonkpilot-server] LatestTurn(%s): %v\n", sessionID, err)
+		return facade.Turn{}, false
+	}
+	msgs, _ := res["messages"].(map[string]any)
+	turns, _ := msgs["turns"].([]any)
+	if len(turns) == 0 {
+		return facade.Turn{}, false
+	}
+	last, _ := turns[len(turns)-1].(map[string]any)
+	if last == nil {
+		return facade.Turn{}, false
+	}
+	var t facade.Turn
+	if b, err := json.Marshal(last); err == nil {
+		_ = json.Unmarshal(b, &t)
+	}
+	if t.ID == "" {
+		t.ID = str(last["turn_id"])
+	}
+	return t, t.ID != ""
+}
+
+// LoadMsgRows 读该 turn 的全部消息行（含 `tool_call_status` / tool_calls；恢复预演用）。
+// 与 LoadMessages 共用同一 data 面，但**保留**行级工具状态（chat 消息形态丢弃该列）。
+func (st *sessionStore) LoadMsgRows(turnID string) []data.ChatMsg {
+	res, err := st.req("load-messages", map[string]any{"turn_id": turnID})
+	if err != nil {
+		logf("[chonkpilot-server] LoadMsgRows(%s): %v\n", turnID, err)
+		return nil
+	}
+	var rows []data.ChatMsg
+	if raw, ok := res["messages"].([]any); ok {
+		if b, err := json.Marshal(raw); err == nil {
+			_ = json.Unmarshal(b, &rows)
+		}
+	}
+	return rows
+}
+
+// RepairStaleTurn 定向收敛**单轮**（恢复预演前置修复）：running → interrupted，
+// 本轮遗留非终态 tool_pair → interrupted（不扫其它轮次 / inbox TTL）。
+func (st *sessionStore) RepairStaleTurn(sessionID, turnID string) error {
+	_, err := st.req("cleanup-stale", map[string]any{"session_id": sessionID, "turn_id": turnID})
+	return err
+}
+
 // LatestTurnID 取会话最近一轮 turn id（同轮次继续未带 turn 时的后端回退）：
 // 经 data-session-history 的 turns 列表（created_at 升序）末项。无轮次返回 ""。
 func (st *sessionStore) LatestTurnID(sessionID string) string {
@@ -716,7 +775,17 @@ func (st *sessionStore) CompleteTurnInDialog(turnID, dialogID, status, finishRea
 // CleanupStaleTurns 启动/首次使用清理：遗留 running 的 turn 标 interrupted
 // （进程崩溃/重启后防同 session 双开）。
 func (st *sessionStore) CleanupStaleTurns() error {
-	_, err := st.req("cleanup-stale", map[string]any{})
+	return st.CleanupStaleTurnsExcept(nil)
+}
+
+// CleanupStaleTurnsExcept 启动/首次使用清理，并**跳过本进程正在运行的轮次**（轮次行与 tool_pair）：
+// 防止「首轮 llm-start 触发的全库清理」误伤同进程并发会话 / 恢复中的轮次。
+func (st *sessionStore) CleanupStaleTurnsExcept(excludeTurnIDs []string) error {
+	data := map[string]any{}
+	if len(excludeTurnIDs) > 0 {
+		data["exclude_turn_ids"] = excludeTurnIDs
+	}
+	_, err := st.req("cleanup-stale", data)
 	return err
 }
 

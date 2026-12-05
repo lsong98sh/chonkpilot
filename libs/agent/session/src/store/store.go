@@ -127,13 +127,17 @@ type Tx interface {
 
 // ChatMsg 是 chat 消息（对齐 OpenAI 协议；快照格式）。
 type ChatMsg struct {
-	Role       string         `json:"role"`
-	Kind       string         `json:"kind,omitempty"`
-	Content    string         `json:"content"`
-	ToolCallID string         `json:"tool_call_id,omitempty"`
-	ToolCalls  []ToolCall     `json:"tool_calls,omitempty"`
-	Reasoning  string         `json:"reasoning,omitempty"`
-	Meta       map[string]any `json:"_meta,omitempty"`
+	Role       string `json:"role"`
+	Kind       string `json:"kind,omitempty"`
+	Content    string `json:"content"`
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	// ToolCallStatus 是 messages 行的工具生命周期状态（pending/running/interrupted/completed/…）。
+	// 仅**读取投影**（data-session-load-messages 等）回带；空 = 无该状态（普通消息 / 旧快照），
+	// 不进 LLM 请求、不改变快照形状（omitempty）。
+	ToolCallStatus string         `json:"tool_call_status,omitempty"`
+	ToolCalls      []ToolCall     `json:"tool_calls,omitempty"`
+	Reasoning      string         `json:"reasoning,omitempty"`
+	Meta           map[string]any `json:"_meta,omitempty"`
 }
 
 // ToolCall 是 LLM 请求的工具调用（快照格式）。

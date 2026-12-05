@@ -1,5 +1,5 @@
 // 流式增量（瞬态 delta 通道）的语义测试：顺序/补齐字段、不落 Store、慢订阅者丢帧、
-// 订阅关闭、internal/run 转发。事件日志与快照不因 delta 改变（无 Seq/Revision 抖动）。
+// 订阅关闭、执行器转发。事件日志与快照不因 delta 改变（无 Seq/Revision 抖动）。
 package agent
 
 import (

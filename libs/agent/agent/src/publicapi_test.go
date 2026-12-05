@@ -10,7 +10,7 @@ package agent
 //	UPDATE_PUBLIC_API=1 go test -run TestPublicAPISurface ./...
 //
 // 然后人工 review testdata/public_api.txt 的 diff，确认是**有意**的 API 变更。
-// internal/run 与 runpub 是独立包，不在本白名单内（runpub 的公开面见其包文档）。
+// runpub 是独立方言包，不在本白名单内（其公开面见包文档）。
 
 import (
 	"go/ast"

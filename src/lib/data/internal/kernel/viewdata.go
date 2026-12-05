@@ -280,20 +280,21 @@ func MessageContentsByKey(prj *data.DB, sessionID string, keys []string) map[str
 		}
 	}
 	// R8-A-4：改「整会话一次性全量读入内存后再按 tool_call_id 过滤」（峰值内存 = 全会话消息）
-	// 为**按需按 tool_call_id 逐 id 查询**：Where{session_id, tool_call_id} 经 messages_by_session
-	// 索引前缀路由（OrderBy 命中其 created_at），matchWhere 在回表后即过滤 → 每次仅物化该 id 的
-	// 命中行（通常 1 行），峰值内存由「全会话」收敛为「命中行」。逐 id 查询不改变结果：每个 id 的
-	// 命中集仍按 created_at 升序，取首个 / 首个 role=tool 的选取口径不变（调用方一次通常仅 1 个 key）。
+	// 为**按需批量 IN 查询**：Where{session_id} + tool_call_id IN (...) 一次取回全部命中行，
+	// 每个 id 的命中集仍按 created_at 升序；不再逐 id 发起 Query（SQL backend 下即 N+1）。
 	byCall := map[string][]data.Record{}
-	for id := range need {
-		recs, _, err := prj.Table("messages").Query(data.Query{
-			Where:   data.Record{"session_id": sessionID, "tool_call_id": id},
-			OrderBy: "created_at",
-		})
-		if err != nil || len(recs) == 0 {
-			continue
+	if len(need) > 0 {
+		ids := make([]string, 0, len(need))
+		for id := range need {
+			ids = append(ids, id)
 		}
-		byCall[id] = recs
+		recs, err := prj.Table("messages").QueryIn("tool_call_id", ids, data.Record{"session_id": sessionID}, "created_at", 0)
+		if err == nil {
+			for _, rec := range recs {
+				id := Sval(rec["tool_call_id"])
+				byCall[id] = append(byCall[id], rec)
+			}
+		}
 	}
 	for _, k := range keys {
 		switch {
@@ -483,6 +484,8 @@ func MsgRowToChat(rec data.Record) (data.ChatMsg, bool) {
 	}
 	m.Kind = Sval(rec["kind"])
 	m.ToolCallID = Sval(rec["tool_call_id"])
+	// 行级工具状态随投影回带（恢复预演据此区分「已完成 / 已中断」；普通消息空串省略）。
+	m.ToolCallStatus = Sval(rec["tool_call_status"])
 	m.Reasoning = Sval(rec["reasoning"])
 	m.Meta = MetaOfRecord(rec) // 工具 meta 子集（若落库）随 ChatMsg 回带（load-messages/context）
 	if tc := rec["tool_calls"]; tc != nil {

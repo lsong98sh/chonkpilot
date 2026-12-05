@@ -4,6 +4,7 @@ use (
 	./libs/agent
 	./libs/agent/agent/src
 	./libs/agent/chat/src
+	./libs/agent/flow
 	./libs/agent/gateway/src
 	./libs/agent/policies
 	./libs/agent/router/src

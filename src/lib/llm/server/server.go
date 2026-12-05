@@ -108,6 +108,18 @@ func (s *Server) exitInstance(instanceID string) {
 		delete(s.busy, s.runKey(instanceID, sess.SessionID()))
 		delete(s.continuePending, key)
 	}
+	// 恢复预演（尚无 turnCtx）：按实例取消（窗口退出 → 预演不得继续写库）。
+	for key, g := range s.resumeCancels {
+		if g.instanceID != instanceID {
+			continue
+		}
+		g.aborted.Store(true)
+		g.cancel()
+		delete(s.resumeCancels, key)
+		if s.busy[s.runKey(instanceID, g.sessionID)] != "" {
+			delete(s.busy, s.runKey(instanceID, g.sessionID))
+		}
+	}
 	// 实例退出 → 摘除该实例的**全部** ask 等待登记（E2-1：其轮次可能已被移出 s.turns，
 	// 按 instance 归属整体清，不依赖 turn 存活）。
 	removedAsks = s.clearAsksByInstanceLocked(instanceID)

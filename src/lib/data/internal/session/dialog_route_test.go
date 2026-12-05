@@ -173,8 +173,10 @@ func TestDeleteInDialog(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Delete(main): %v", err)
 	}
-	if _, err := os.Stat(data.DialogDBPath(prjUsr, dlgID)); !os.IsNotExist(err) {
-		t.Fatalf("对话库应删除: %v", err)
+	if !data.IsSQLMerged() {
+		if _, err := os.Stat(data.DialogDBPath(prjUsr, dlgID)); !os.IsNotExist(err) {
+			t.Fatalf("对话库应删除: %v", err)
+		}
 	}
 	if ok, _ := prj.Table("dialogs").Get(dlgID, &rec); ok {
 		t.Fatal("dialogs 行应删除")

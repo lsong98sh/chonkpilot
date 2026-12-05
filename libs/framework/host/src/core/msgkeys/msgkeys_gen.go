@@ -182,6 +182,8 @@ const (
 	TopicLlmInboxPromote                  = "llm-inbox-promote"
 	TopicLlmInboxRevert                   = "llm-inbox-revert"
 	TopicLlmCancel                        = "llm-cancel"
+	TopicLlmResumeStatus                  = "llm-resume-status"
+	TopicLlmResume                        = "llm-resume"
 	TopicAskUserReply                     = "ask-user-reply"
 	TopicAskResolve                       = "ask-resolve"
 	TopicToolRetry                        = "tool-retry"
@@ -198,6 +200,7 @@ const (
 	TopicSessionComplete                  = "session-complete"
 	TopicSessionUsage                     = "session-usage"
 	TopicSessionRetry                     = "session-retry"
+	TopicSessionResumeProgress            = "session-resume-progress"
 	TopicSessionInterrupted               = "session-interrupted"
 	TopicSessionAsk                       = "session-ask"
 	TopicSessionCost                      = "session-cost"
@@ -1168,6 +1171,11 @@ const (
 	// data-session-complete-turn · result
 	DataSessionCompleteTurnResultOk = "ok"
 
+	// data-session-cleanup-stale · payload
+	DataSessionCleanupStalePayloadDialogId       = "dialog_id"
+	DataSessionCleanupStalePayloadExcludeTurnIds = "exclude_turn_ids"
+	DataSessionCleanupStalePayloadTurnId         = "turn_id"
+
 	// data-session-cleanup-stale · result
 	DataSessionCleanupStaleResultCount = "count"
 	DataSessionCleanupStaleResultOk    = "ok"
@@ -1572,6 +1580,35 @@ const (
 	LlmCancelResultCancelled = "cancelled"
 	LlmCancelResultTurn      = "turn"
 
+	// llm-resume-status · payload
+	LlmResumeStatusPayloadDataDir    = "data_dir"
+	LlmResumeStatusPayloadDialogId   = "dialog_id"
+	LlmResumeStatusPayloadInstanceId = "instance_id"
+	LlmResumeStatusPayloadSession    = "session"
+	LlmResumeStatusPayloadWorkDir    = "work_dir"
+
+	// llm-resume-status · result
+	LlmResumeStatusResultOk        = "ok"
+	LlmResumeStatusResultReason    = "reason"
+	LlmResumeStatusResultRepaired  = "repaired"
+	LlmResumeStatusResultResumable = "resumable"
+	LlmResumeStatusResultRunning   = "running"
+	LlmResumeStatusResultToolCount = "tool_count"
+	LlmResumeStatusResultTurn      = "turn"
+
+	// llm-resume · payload
+	LlmResumePayloadDataDir    = "data_dir"
+	LlmResumePayloadDialogId   = "dialog_id"
+	LlmResumePayloadInstanceId = "instance_id"
+	LlmResumePayloadSession    = "session"
+	LlmResumePayloadTurn       = "turn"
+	LlmResumePayloadWorkDir    = "work_dir"
+
+	// llm-resume · result
+	LlmResumeResultAccepted = "accepted"
+	LlmResumeResultError    = "error"
+	LlmResumeResultTurn     = "turn"
+
 	// ask-user-reply · payload
 	AskUserReplyPayloadAnswer        = "answer"
 	AskUserReplyPayloadAskId         = "ask_id"
@@ -1745,6 +1782,15 @@ const (
 	SessionRetryEventRetryable    = "retryable"
 	SessionRetryEventSession      = "session"
 	SessionRetryEventTurn         = "turn"
+
+	// session-resume-progress · event
+	SessionResumeProgressEventError       = "error"
+	SessionResumeProgressEventInstanceId  = "instance_id"
+	SessionResumeProgressEventProcessed   = "processed"
+	SessionResumeProgressEventResumePhase = "resume_phase"
+	SessionResumeProgressEventSession     = "session"
+	SessionResumeProgressEventTotal       = "total"
+	SessionResumeProgressEventTurn        = "turn"
 
 	// session-interrupted · event
 	SessionInterruptedEventAutoContinueDelayMs = "auto_continue_delay_ms"
@@ -2226,6 +2272,7 @@ const (
 	LayoutTabActivatePayloadInstanceKey = "instance_key"
 	LayoutTabActivatePayloadLayoutId    = "layout_id"
 	LayoutTabActivatePayloadLeafId      = "leaf_id"
+	LayoutTabActivatePayloadTabId       = "tab_id"
 	LayoutTabActivatePayloadTabKey      = "tab_key"
 	LayoutTabActivatePayloadViewKey     = "view_key"
 
@@ -2245,6 +2292,7 @@ const (
 	// layout-tab-close · payload
 	LayoutTabClosePayloadLeafId = "leaf_id"
 	LayoutTabClosePayloadMode   = "mode"
+	LayoutTabClosePayloadTabId  = "tab_id"
 	LayoutTabClosePayloadTabKey = "tab_key"
 
 	// layout-tab-close · result
@@ -2294,6 +2342,7 @@ const (
 	LayoutStatePayloadLeafId      = "leaf_id"
 	LayoutStatePayloadNodeId      = "node_id"
 	LayoutStatePayloadOpen        = "open"
+	LayoutStatePayloadTabId       = "tab_id"
 	LayoutStatePayloadTabKey      = "tab_key"
 	LayoutStatePayloadViewKey     = "view_key"
 	LayoutStatePayloadVisible     = "visible"
@@ -2378,6 +2427,7 @@ const (
 	FieldErrors              = "errors"
 	FieldEstPromptTokens     = "est_prompt_tokens"
 	FieldExcludeTurn         = "exclude_turn"
+	FieldExcludeTurnIds      = "exclude_turn_ids"
 	FieldExecJson            = "exec_json"
 	FieldExpandedKeys        = "expandedKeys"
 	FieldExpiresAt           = "expires_at"
@@ -2493,6 +2543,7 @@ const (
 	FieldPlugins             = "plugins"
 	FieldPreHookSubject      = "pre_hook_subject"
 	FieldProbe               = "probe"
+	FieldProcessed           = "processed"
 	FieldProgress            = "progress"
 	FieldProject             = "project"
 	FieldProjectSpec         = "project_spec"
@@ -2517,6 +2568,7 @@ const (
 	FieldRemove              = "remove"
 	FieldRemoved             = "removed"
 	FieldRemovedTools        = "removed_tools"
+	FieldRepaired            = "repaired"
 	FieldResource            = "resource"
 	FieldResources           = "resources"
 	FieldResult              = "result"
@@ -2524,6 +2576,8 @@ const (
 	FieldResultSummary       = "result_summary"
 	FieldResultType          = "resultType"
 	FieldResults             = "results"
+	FieldResumable           = "resumable"
+	FieldResumePhase         = "resume_phase"
 	FieldRetentionDays       = "retention_days"
 	FieldRetryAttempt        = "retry_attempt"
 	FieldRetryCount          = "retry_count"
@@ -2533,6 +2587,7 @@ const (
 	FieldRound               = "round"
 	FieldRows                = "rows"
 	FieldRules               = "rules"
+	FieldRunning             = "running"
 	FieldScenarioId          = "scenario_id"
 	FieldSceneName           = "scene_name"
 	FieldSchema              = "schema"
@@ -2561,6 +2616,7 @@ const (
 	FieldSvn                 = "svn"
 	FieldSystem              = "system"
 	FieldTab                 = "tab"
+	FieldTabId               = "tab_id"
 	FieldTabKey              = "tab_key"
 	FieldTargetBytes         = "target_bytes"
 	FieldTargetLeafId        = "target_leaf_id"
@@ -2575,6 +2631,7 @@ const (
 	FieldTool                = "tool"
 	FieldToolCallId          = "tool_call_id"
 	FieldToolCallStatus      = "tool_call_status"
+	FieldToolCount           = "tool_count"
 	FieldTools               = "tools"
 	FieldTopSession          = "top_session"
 	FieldTopSessionId        = "top_session_id"

@@ -41,13 +41,27 @@ func OpenExistingDialog(prjUsrDBPath, dialogID string) (*DB, func(), error) {
 		return nil, nil, fmt.Errorf("data: dialog_id required")
 	}
 	path := DialogDBPath(prjUsrDBPath, dialogID)
+	if sqlDriverEnabled() && sqlMode() == "merged" {
+		// 合库模式：对话行与 prjusr 同文件；文件存在即可打开，具体行缺失由读路径返回 not found。
+		path = prjUsrDBPath
+	}
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil, fmt.Errorf("data: 对话库不存在（dialog_id=%s）", dialogID)
 		}
 		return nil, nil, err
 	}
-	return OpenSharedLayer(path, LayerDialog)
+	db, release, err := openSharedLayer(path, LayerDialog, Scope{Layer: LayerDialog, DialogID: dialogID})
+	if err != nil {
+		return nil, nil, err
+	}
+	if IsSQLMerged() && db.sql != nil {
+		if !db.sql.dialogExists(Scope{DialogID: dialogID}.Key(), dialogID) {
+			release()
+			return nil, nil, fmt.Errorf("data: 对话库不存在（dialog_id=%s）", dialogID)
+		}
+	}
+	return db, release, nil
 }
 
 // NewDialogID 生成新的对话 id（UUID v4 文本；与 session_id 无关）。

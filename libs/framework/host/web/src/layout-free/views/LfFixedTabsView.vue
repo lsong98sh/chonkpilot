@@ -11,11 +11,14 @@
     :allow-menu="tabsMenu"
     :adaptive-labels="compactLabels"
     :label-mode="tabLabelMode"
+    :bar-commands="barCommands"
     @activate="onActivate"
     @close="onClose"
     @move-front="onMoveFront"
     @toggle-pin="onTogglePin"
     @close-mode="onCloseMode"
+    @tab-command="onTabCommand"
+    @bar-command="onBarCommand"
   >
     <!-- 保活（§3.11）：**已激活过的标签页都保持挂载**，仅用 v-show 控制可见 —— 切标签不卸载，
          区块身份（会话 / 流式 / 页签集合）不因切换而丢失。
@@ -59,6 +62,8 @@ import { useConfigStore } from '../stores/config'
 import { useRuntimeStore } from '../stores/runtime'
 import { closeTab, closeTabsMode, moveTabFront, setFixedTab, toggleTabPin } from '../stores/actions'
 import { tabKeyOf } from '../utils/regions'
+import { findLeafInDoc } from '../utils/layout'
+import { runCommand } from '../utils/commands'
 import { useLayoutRefRoot } from '../composables/layout-ref'
 import { tr } from '../deps.js'
 
@@ -83,6 +88,8 @@ const props = defineProps({
   tabLabelMode: { type: String, default: 'both' },
   /** 已进入的 layoutId 链（子布局引用防环） */
   layoutChain: { type: Array, default: () => [] },
+  /** 标签栏末端常驻命令（区域配置；2026-11-30） */
+  barCommands: { type: Array, default: () => [] },
 })
 
 const runtime = useRuntimeStore()
@@ -158,7 +165,8 @@ function layoutName(layoutId) {
 /** 运行时记录的激活 key（老配置里可能是数字下标 → 兜底解析成稳定 key） */
 const activeKeyStored = computed(() => {
   const raw = runtime.activeFixedTab[props.nodeId]
-  if (typeof raw === 'string' && (raw.includes('|') || raw.startsWith('layout:'))) return raw
+  // 稳定 key 三种前缀：`viewKey|instance` / `layout:<id>` / `tab:<tabId>`（2026-11-30）
+  if (typeof raw === 'string' && (raw.includes('|') || raw.startsWith('layout:') || raw.startsWith('tab:'))) return raw
   const i = Number(raw)
   if (Number.isInteger(i) && i >= 0) return props.tabs[i] ? tabKey(props.tabs[i]) : ''
   return ''
@@ -180,20 +188,28 @@ const activeIndex = computed(() => {
 const tabModels = computed(() =>
   props.tabs.map((t) => ({
     key: tabKey(t),
+    tabId: t.tabId || '',
     label: labelOf(t),
     icon: iconOf(t),
     instanceKey: t.instanceKey,
     viewKey: t.viewKey,
     layoutId: t.layoutId,
+    commands: Array.isArray(t.commands) ? t.commands : [],
     pinned: t.pinned === true,
     title: `${labelOf(t)}${t.instanceKey ? ` · ${t.instanceKey}` : ''}`,
     closable: props.tabsClosable !== false && t.pinned !== true,
   })),
 )
 
+/** 当前活动页签模型（常驻命令上下文） */
+const activeTabModel = computed(() => tabModels.value[activeIndex.value] ?? null)
+
+/** 命令上下文里的区域节点（live / 设计草稿） */
+const leafDoc = computed(() => findLeafInDoc(props.design ? config.draft : config.live, props.nodeId))
+
 /* ── 内联动作（G-89：同进程交互不走 mq）── */
 function onActivate(tab) {
-  setFixedTab(props.nodeId, tab.key)
+  setFixedTab(props.nodeId, tab.key, tab)
   if (props.lazyTabs) {
     const next = new Set(activated.value)
     next.add(tab.key)
@@ -204,13 +220,27 @@ function onClose(tab) {
   closeTab({ scope: 'fixed', ownerId: props.nodeId, key: tab.key })
 }
 function onMoveFront(tab) {
-  moveTabFront({ scope: 'fixed', ownerId: props.nodeId, key: tab.key })
+  moveTabFront({ scope: 'fixed', ownerId: props.nodeId, key: tab.key, tab })
 }
 function onTogglePin(tab) {
   toggleTabPin({ scope: 'fixed', ownerId: props.nodeId, key: tab.key })
 }
 function onCloseMode(mode, payload) {
   closeTabsMode(mode, payload)
+}
+
+/** 页签内命令：上下文绑定该页签（active_* 仍是当前活动页签） */
+function onTabCommand({ entry, tab } = {}) {
+  runCommand(entry?.command, { leaf: leafDoc.value, tab, activeTab: activeTabModel.value })
+}
+
+/** 标签栏常驻命令：上下文绑定当前活动页签 */
+function onBarCommand({ entry } = {}) {
+  runCommand(entry?.command, {
+    leaf: leafDoc.value,
+    tab: activeTabModel.value,
+    activeTab: activeTabModel.value,
+  })
 }
 
 const activeKey = computed(() => {

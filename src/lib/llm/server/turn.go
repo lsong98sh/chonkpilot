@@ -1095,6 +1095,16 @@ func (tc *turnCtx) FeedContinue(content string) {
 	tc.feed(ChatMsg{Role: "user", Kind: assembleContinueKind, Content: content})
 }
 
+// FeedResume 恢复续轮（resume ≠ continue，2026-12-01）：注入一条 Kind=resume 的 user 消息
+// （非新轮边界，落库保留，UI 不当作真实提问）。用于「异常中断（断网/强制退出）→ 恢复」：
+// 预演已重跑只读工具 / 把非只读中断改写为可重试结果，随后由本消息驱动 LLM 续跑同一 turn。
+func (tc *turnCtx) FeedResume(content string) {
+	if strings.TrimSpace(content) == "" {
+		content = assembleResumeText
+	}
+	tc.feed(ChatMsg{Role: "user", Kind: assembleResumeKind, Content: content})
+}
+
 // FeedNotify 异步工具通知进入会话（text-notify；kind=notify 供压缩排除，不当作用户提问）。
 func (tc *turnCtx) FeedNotify(content string) {
 	tc.feed(ChatMsg{Role: "user", Kind: "notify", Content: "[工具通知] " + content})

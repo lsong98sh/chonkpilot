@@ -102,8 +102,13 @@ func TestReconcileDialogs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if res.Removed != 1 {
-		t.Fatalf("应删 1 行，实际 %+v", res)
+	wantRemoved := 1
+	if data.IsSQLMerged() {
+		// 合库 DeleteDialog 已同时删除目录行，Reconcile 没有可清理的失效行。
+		wantRemoved = 0
+	}
+	if res.Removed != wantRemoved {
+		t.Fatalf("应删 %d 行，实际 %+v", wantRemoved, res)
 	}
 	if _, ok, _ := GetDialog(cat, d1); ok {
 		t.Fatal("失效行应已删除")

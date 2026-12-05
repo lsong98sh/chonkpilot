@@ -59,8 +59,8 @@ def _set_chat_input(client, text):
 
 
 def _click_send(client):
-    return _eval(client, "(()=>{const b=[...document.querySelectorAll('button')].find(b=>"
-                         "['Send','发送'].includes((b.textContent||'').trim()));"
+    return _eval(client, "(()=>{const b=[...document.querySelectorAll('.input-actions-right [data-chat-action=\"send\"]')]"
+                         ".find(x=>x.getBoundingClientRect().width>0);"
                          "if(!b)return 'no-btn';if(b.disabled)return 'disabled';b.click();return 'ok';})()")
 
 

@@ -30,13 +30,17 @@ const {
   createSplit,
 } = await import(`${FW}/utils/layout.js`)
 const { normalize } = await import(`${FW}/config/config-normalize.js`)
-const { defaultLayoutDoc, migrateDoc, parseFreeDoc, EXTENSION_LAYOUT_ID } = await import(
+const { defaultLayoutDoc, migrateDoc, parseFreeDoc, EXTENSION_LAYOUT_ID, DOC_VERSION } = await import(
   '../../../libs/framework/host/web/src/layout/persist.js'
 )
 const { EventNames } = await import('../../../src/frontend/src/events/event-names.js')
 const { FrameworkEventNames } = await import(
   '../../../libs/framework/host/web/src/events/event-names.js'
 )
+const { tabKeyOf, contentKeyOf, isExplicitTabKey, regionKind } = await import(
+  `${FW}/utils/regions.js`
+)
+const { commandVars, resolveCommandPayload } = await import(`${FW}/utils/commandTemplate.js`)
 
 /* ── 尺寸表达式 ───────────────────────────────────────── */
 
@@ -211,7 +215,7 @@ test('normalize v10：栏 size、image / separator 条目、页签 layoutId 保�
   assert.equal(sep.margin, 1)
 })
 
-test('migrateDoc v10：旧文档补命名布局库 + 扩展区子布局；幂等', () => {
+test('migrateDoc v10/v11：旧文档补命名布局库 + 扩展区子布局；默认标签栏左侧；幂等', () => {
   const old = {
     version: 9,
     layout: {
@@ -229,14 +233,26 @@ test('migrateDoc v10：旧文档补命名布局库 + 扩展区子布局；幂等
     drawers: [],
   }
   const doc = migrateDoc(old)
-  assert.equal(doc.version, 10)
+  assert.equal(doc.version, DOC_VERSION)
   assert.equal(doc.mainLayoutId, 'main-layout')
   assert.ok(doc.layouts[EXTENSION_LAYOUT_ID], '补扩展区子布局')
+  assert.equal(doc.layouts[EXTENSION_LAYOUT_ID].root.tabPosition, 'left', '扩展区默认标签栏在左侧')
   const ext = doc.layout.tabs.find((t) => t.viewKey === 'extensions')
   assert.equal(ext.layoutId, EXTENSION_LAYOUT_ID)
   assert.equal(ext.viewKey, 'extensions', '页签身份保留（导航 tab 图标/文案）')
   const again = migrateDoc(doc)
   assert.deepEqual(again.layouts, doc.layouts, '再次迁移幂等')
+
+  // v11 迁移：仍是 v10 默认形状（right）→ 改 left；用户改过顺序 → 不动
+  const v10 = defaultLayoutDoc()
+  v10.version = 10
+  v10.layouts[EXTENSION_LAYOUT_ID].root.tabPosition = 'right'
+  assert.equal(migrateDoc(v10).layouts[EXTENSION_LAYOUT_ID].root.tabPosition, 'left', 'v10 默认形状迁移到左侧')
+  const custom = defaultLayoutDoc()
+  custom.version = 10
+  custom.layouts[EXTENSION_LAYOUT_ID].root.tabPosition = 'right'
+  custom.layouts[EXTENSION_LAYOUT_ID].root.tabs.reverse()
+  assert.equal(migrateDoc(custom).layouts[EXTENSION_LAYOUT_ID].root.tabPosition, 'right', '用户自定义形状不覆盖')
 })
 
 test('parseFreeDoc：非法布局图（悬空引用）拒绝采用', () => {
@@ -250,7 +266,7 @@ test('parseFreeDoc：非法布局图（悬空引用）拒绝采用', () => {
 
 /* ── 源码守卫（宿主接线 / 交互面） ────────────────────── */
 
-test('扩展区：5 个独立视图已注册，默认子布局右侧排列 + 仅图标', () => {
+test('扩展区：5 个独立视图已注册，默认子布局左侧排列 + 仅图标', () => {
   const defs = readSrc('layout/view-definitions.js')
   for (const key of ['ext-resource', 'ext-skill', 'ext-tool', 'ext-prompt', 'ext-agent']) {
     assert.ok(defs.includes(`key: '${key}'`), `视图定义缺 ${key}`)
@@ -263,7 +279,7 @@ test('扩展区：5 个独立视图已注册，默认子布局右侧排列 + 仅
     join(HERE, '../../../libs/framework/host/web/src/layout/persist.js'),
     'utf8',
   )
-  assert.match(ext, /tabPosition: 'right'/)
+  assert.match(ext, /tabPosition: 'left'/)
   assert.match(ext, /tabLabelMode: 'icon'/)
 })
 
@@ -329,7 +345,191 @@ test('预览：第一行有文件名；PrimitivePanel 不再有第二行类型�
   const code = readSrc('views/codeview/CodeView.vue')
   assert.match(code, /class="file-name"/)
   assert.match(code, /class="file-type-tag">\{\{ tab\.renderType \}\}/)
-  const prim = readSrc('views/knowledge/PrimitivePanel.vue')
+const prim = readSrc('views/knowledge/PrimitivePanel.vue')
   assert.doesNotMatch(prim, /class="prim-head"/)
   assert.doesNotMatch(prim, /prim-type-tag/)
+})
+
+/* ── 标签栏图标命令 / 可读页签 id / MQ 载荷模板（2026-11-30） ───────────── */
+
+const fwFile = (rel) =>
+  readFileSync(join(HERE, `../../../libs/framework/host/web/src/layout-free/${rel}`), 'utf8')
+
+test('可读页签 id：normalize 保留合法 id / 清空非法 id / 同叶重复回落旧身份', () => {
+  const cfg = normalize({
+    version: 10,
+    mainLayoutId: 'main-layout',
+    layouts: {},
+    layout: {
+      id: 'root',
+      type: 'leaf',
+      kind: 'fixed-tabs',
+      tabs: [
+        { viewKey: 'file-browser', tabId: 'project-view' },
+        { viewKey: 'extensions', tabId: 'bad id!' },
+        { viewKey: 'workspace', tabId: 'project-view' }, // 重复 → 后者清空
+      ],
+    },
+    topToolbar: { items: [] },
+    statusbar: [],
+    toolbars: [],
+    drawers: [],
+  })
+  const [a, b, c] = cfg.layout.tabs
+  assert.equal(a.tabId, 'project-view')
+  assert.equal(b.tabId, undefined, '非法字符 → 清空（回落旧身份）')
+  assert.equal(c.tabId, undefined, '重复 id 载入期先让位（编辑器/保存会明确报错）')
+})
+
+test('图标命令 normalize：页签命令 / 标签栏常驻命令（id/icon/visible/command）', () => {
+  const cfg = normalize({
+    version: 10,
+    mainLayoutId: 'main-layout',
+    layouts: {},
+    layout: {
+      id: 'root',
+      type: 'leaf',
+      kind: 'fixed-tabs',
+      tabs: [
+        {
+          viewKey: 'workspace',
+          tabId: 'workspace-view',
+          commands: [
+            {
+              id: 'run',
+              icon: 'play',
+              title: '运行',
+              command: { type: 'publish-mq', topic: 'preview-tab-open', payload: {} },
+            },
+            { icon: '', visible: false }, // 缺 id/icon → 兜底；visible=false 保留
+          ],
+        },
+      ],
+      tabBarCommands: [
+        { id: 'bar1', icon: 'refresh', command: { type: 'toggle-area-visible', nodeId: 'x' } },
+      ],
+    },
+    topToolbar: { items: [] },
+    statusbar: [],
+    toolbars: [],
+    drawers: [
+      {
+        id: 'd1',
+        label: 'D',
+        position: 'right',
+        tabs: [
+          {
+            viewKey: 'file-browser',
+            tabId: 'files',
+            commands: [{ id: 'c1', icon: 'eye', command: { type: 'toggle-drawer', drawerId: 'd1' } }],
+          },
+        ],
+        tabBarCommands: [{ id: 'b1', icon: 'x', command: { type: 'toggle-drawer', drawerId: 'd1' } }],
+      },
+    ],
+  })
+  const tab = cfg.layout.tabs[0]
+  assert.equal(tab.commands.length, 2)
+  assert.equal(tab.commands[0].visible, true, 'visible 缺省为 true')
+  assert.equal(tab.commands[1].visible, false)
+  assert.ok(tab.commands[1].id, '缺 id 自动补')
+  assert.equal(tab.commands[1].icon, 'play', '缺图标回落 play')
+  assert.equal(cfg.layout.tabBarCommands[0].id, 'bar1')
+  const drawer = cfg.drawers[0]
+  assert.equal(drawer.tabs[0].tabId, 'files')
+  assert.equal(drawer.tabs[0].commands[0].id, 'c1')
+  assert.equal(drawer.tabBarCommands[0].id, 'b1')
+})
+
+test('页签身份：tabId 优先 → viewKey|instanceKey → layout:<id>；内容 key 不受 tabId 影响', () => {
+  const withId = { tabId: 'project-view', viewKey: 'workspace', instanceKey: null }
+  assert.equal(tabKeyOf(withId), 'tab:project-view')
+  assert.equal(isExplicitTabKey(tabKeyOf(withId)), true)
+  assert.equal(tabKeyOf({ viewKey: 'workspace', instanceKey: 'k1' }), 'workspace|k1')
+  assert.equal(tabKeyOf({ viewKey: 'extensions', layoutId: 'ext-layout' }), 'extensions|', 'viewKey 仍是身份')
+  assert.equal(tabKeyOf({ layoutId: 'ext-layout' }), 'layout:ext-layout')
+  // 自由容器去重：同一内容带不同 tabId 仍视为同一页签
+  assert.equal(contentKeyOf({ tabId: 'a', viewKey: 'workspace' }), 'workspace|')
+  assert.equal(contentKeyOf({ tabId: 'b', viewKey: 'workspace' }), 'workspace|')
+  assert.equal(contentKeyOf({ tabId: 'a', layoutId: 'L' }), 'layout:L')
+})
+
+test('publish-mq 载荷模板：页签 / 活动页签 / 区域变量，嵌套对象数组递归求值', () => {
+  const leaf = { id: 'leaf_1', title: '主区', kind: 'fixed-tabs' }
+  const tab = { tabId: 'project-view', viewKey: 'workspace', label: '项目' }
+  const active = { tabId: 'files', viewKey: 'file-browser', instanceKey: 'k1', label: '文件' }
+  const vars = commandVars({ leaf, tab, activeTab: active })
+  assert.equal(vars.tab_id, 'project-view')
+  assert.equal(vars.tab_key, 'tab:project-view')
+  assert.equal(vars.tab_label, '项目')
+  assert.equal(vars.active_tab_id, 'files')
+  assert.equal(vars.active_tab_key, 'tab:files')
+  assert.equal(vars.active_instance_key, 'k1')
+  assert.equal(vars.leaf_id, 'leaf_1')
+  assert.equal(vars.leaf_kind, regionKind(leaf))
+
+  const out = resolveCommandPayload(
+    {
+      tab: '{{tab_id}}',
+      key: '{{ tab_key }}',
+      label: '{{tab_label}}/{{active_tab_label}}',
+      nested: { ids: ['{{tab_id}}', '{{leaf_id}}', '{{nope}}'], n: 3 },
+      untouched: true,
+    },
+    { leaf, tab, activeTab: active },
+  )
+  assert.deepEqual(out, {
+    tab: 'project-view',
+    key: 'tab:project-view',
+    label: '项目/文件',
+    nested: { ids: ['project-view', 'leaf_1', ''], n: 3 },
+    untouched: true,
+  })
+  // 无上下文 → 空串，不抛
+  assert.equal(resolveCommandPayload({ a: '{{tab_id}}' }).a, '')
+})
+
+test('图标命令渲染与编辑器接线：页签命令（活动常显 + hover）/ 标签栏常驻 / 抽屉', () => {
+  const container = fwFile('components/tabs/LfTabbedContainer.vue')
+  assert.match(container, /:data-tab-id="tab\.tabId \|\| undefined"/)
+  assert.match(container, /visibleTabCommands\(tab\)/, 'visible=false 的命令不渲染')
+  assert.match(container, /emit\('tabCommand'/, '页签命令点击不激活页签')
+  assert.match(container, /emit\('barCommand'/, '标签栏常驻命令 = 活动页签上下文')
+  assert.match(container, /\.tab\.active \.tab-cmd[\s\S]{0,80}opacity: 0\.85/, '活动页签常显')
+  assert.match(container, /\.tab:hover \.tab-cmd/, 'hover 显示')
+
+  const drawer = fwFile('components/drawer/LfDrawerHost.vue')
+  assert.match(drawer, /function tabCommands\(/, '抽屉页签命令过滤 visible')
+  assert.match(drawer, /drawerBarCommands\(item\)/, '抽屉标签栏常驻命令')
+  assert.match(drawer, /runDrawerTabCmd/, '抽屉页签命令执行')
+
+  const editor = fwFile('components/settings/LfTabsEditor.vue')
+  assert.match(editor, /页签 id/)
+  assert.match(editor, /LfIconCommandsEditor/)
+  assert.match(editor, /showBarCommands/)
+  assert.match(editor, /barCommandsChange/)
+})
+
+test('图标命令模型/执行接线：归一化 / 保存校验 / 去重 / MQ tab_id 定位', () => {
+  const norm = fwFile('config/config-normalize.js')
+  assert.match(norm, /function normIconCommands/)
+  assert.match(norm, /t\.commands = normIconCommands\(t\.commands\)/)
+  assert.match(norm, /node\.tabBarCommands = normIconCommands/)
+  assert.match(norm, /tabBarCommands: normIconCommands\(d\.tabBarCommands\)/)
+
+  const store = fwFile('stores/config.js')
+  assert.match(store, /tabIdChecks/, '页签 id 全文档唯一校验')
+  assert.match(store, /validateTabIdDup/)
+  assert.match(store, /hint\.validateTabIdBad/)
+  assert.match(store, /scanIconCommands/, '图标命令占用单例名额')
+
+  const rt = fwFile('stores/runtime.js')
+  assert.match(rt, /contentKeyOf/, '自由容器去重按内容（忽略生成 tabId）')
+  assert.match(rt, /payload\.tab_id = tab\.tabId/)
+
+  const mq = readSrc('layout/layoutMq.js')
+  assert.match(mq, /p\.tab_id/, 'MQ 控制面按可读 id 反查承载容器')
+  assert.match(mq, /runtime\.tabsOf\(l\.id\)\.some\(match\)/, '运行期装入的页签也能按 id 定位')
+
+  assert.match(fwFile('utils/commands.js'), /resolveCommandPayload\(cmd\.payload/, '发布载荷走模板解析')
 })

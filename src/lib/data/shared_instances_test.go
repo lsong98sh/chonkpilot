@@ -7,9 +7,16 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// dbUsable 判断连接是否仍可用（已 Close 的 bbolt 句柄返回错误）。
+// dbUsable 判断连接是否仍可用（已 Close 的句柄返回错误）。
 func dbUsable(db *DB) bool {
-	if db == nil || db.b == nil {
+	if db == nil {
+		return false
+	}
+	if db.sql != nil {
+		_, err := db.Table("config").ListKeys()
+		return err == nil
+	}
+	if db.b == nil {
 		return false
 	}
 	return db.b.View(func(tx *bolt.Tx) error { return nil }) == nil

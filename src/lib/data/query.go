@@ -50,6 +50,9 @@ const earlyProbeMax = 512
 // 索引就绪防线（Phase 3a）：二级索引桶只在**建桶之后由写入口写入**，故命中索引前先探测
 // 索引桶是否整桶为空；为空则视为「索引未就绪」，回落全表扫描（见函数内注释）。
 func (t *Table) Query(q Query) ([]Record, string, error) {
+	if t.db.sql != nil {
+		return t.db.sql.query(t.name, t.db.scopeKey(), q)
+	}
 	// ── 游标解码（前移到扫描之前）────────────────────────────────
 	// 提前退出（skipSort + Limit）需要在**流式遍历中**判定「本行是否已越过游标」，故游标必须先解码。
 	// 游标同时编码 (排序值, 主键)，同值 tie 组因此可按主键切分：越过游标后同值行按主键续接，

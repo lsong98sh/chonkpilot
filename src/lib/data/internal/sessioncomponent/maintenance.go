@@ -42,6 +42,12 @@ const staleScanCap = 500
 // CleanupStaleCmd 启动清理（`DialogID` 空 = 目录库）。
 type CleanupStaleCmd struct {
 	DialogID string
+	// TurnID 非空 = **定向清理单轮**（恢复预演前置修复，2026-12-01）：只收敛该轮行
+	// （running → interrupted）与本轮的遗留非终态 tool_pair，不扫其它轮次 / inbox TTL。
+	TurnID string
+	// ExcludeTurnIDs = 本进程正在运行的轮次（启动清理跳过其轮次行与 tool_pair，
+	// 防止同进程并发会话/恢复中的轮次被误标 interrupted）。
+	ExcludeTurnIDs []string
 }
 
 // CleanupStale 收敛一本库内的遗留状态，返回被标记 interrupted 的轮次数。
@@ -59,6 +65,48 @@ func (c *Component) CleanupStale(cmd CleanupStaleCmd) (int, error) {
 	}
 	defer release()
 
+	// 定向单轮：只修该轮（恢复预演前置修复）——全库启动清理另有入口，互不替代。
+	skip := make(map[string]bool, len(cmd.ExcludeTurnIDs))
+	for _, id := range cmd.ExcludeTurnIDs {
+		if id != "" {
+			skip[id] = true
+		}
+	}
+	if cmd.TurnID != "" {
+		if skip[cmd.TurnID] {
+			return 0, nil
+		}
+		n := 0
+		var rec store.Record
+		ok, err := db.Table("turns").Get(cmd.TurnID, &rec)
+		if err != nil {
+			return 0, Err(CodeBackend, "读取轮次 %s: %v", cmd.TurnID, err)
+		}
+		if ok && sval(rec["status"]) == TurnRunning {
+			now := c.nowStr()
+			found := false
+			if err := db.Table("turns").UpdateIn(cmd.TurnID, func(cur store.Record) store.Record {
+				if len(cur) == 0 {
+					return nil
+				}
+				found = true
+				cur["status"] = string(llmtypes.TurnStatusInterrupted)
+				cur["finish_reason"] = string(llmtypes.TurnStatusInterrupted)
+				cur["updated_at"] = now
+				return cur
+			}); err != nil {
+				return 0, Err(CodeBackend, "收敛轮次 %s: %v", cmd.TurnID, err)
+			}
+			if found {
+				n++
+			}
+		}
+		if err := c.cleanupStaleToolPairsOfTurn(db, cmd.TurnID); err != nil {
+			return n, Err(CodeBackend, "清理工具对: %v", err)
+		}
+		return n, nil
+	}
+
 	n := 0
 	recs, _, err := db.Table("turns").Query(store.Query{
 		Where: store.Record{"status": TurnRunning}, Limit: staleScanCap,
@@ -68,7 +116,7 @@ func (c *Component) CleanupStale(cmd CleanupStaleCmd) (int, error) {
 	}
 	for _, r := range recs {
 		id := turnIDOf(r)
-		if id == "" {
+		if id == "" || skip[id] {
 			continue
 		}
 		now := c.nowStr()
@@ -90,7 +138,7 @@ func (c *Component) CleanupStale(cmd CleanupStaleCmd) (int, error) {
 			n++
 		}
 	}
-	if err := c.cleanupStaleToolPairs(db); err != nil {
+	if err := c.cleanupStaleToolPairs(db, skip); err != nil {
 		return n, Err(CodeBackend, "清理工具对: %v", err)
 	}
 	if err := c.cleanupInboxTTL(db); err != nil {
@@ -100,7 +148,7 @@ func (c *Component) CleanupStale(cmd CleanupStaleCmd) (int, error) {
 }
 
 // cleanupStaleToolPairs 把残留的非终态 tool_pair 标 `interrupted`（每状态上限 500）。
-func (c *Component) cleanupStaleToolPairs(db store.DB) error {
+func (c *Component) cleanupStaleToolPairs(db store.DB, skip map[string]bool) error {
 	stale := []string{toolStatusPending, toolStatusRunning, toolStatusProvisional}
 	isStale := map[string]bool{}
 	for _, st := range stale {
@@ -110,6 +158,9 @@ func (c *Component) cleanupStaleToolPairs(db store.DB) error {
 	targets := map[string][]store.Record{}
 	stop := errors.New("cleanup: all statuses capped")
 	if err := db.Table("messages").ForEach(func(_ string, rec store.Record) error {
+		if skip[sval(rec["turn_id"])] {
+			return nil // 本进程运行中的轮次：其非终态工具对是正常的
+		}
 		if st := sval(rec["tool_call_status"]); isStale[st] && counts[st] < staleScanCap {
 			counts[st]++
 			targets[st] = append(targets[st], rec)
@@ -123,27 +174,53 @@ func (c *Component) cleanupStaleToolPairs(db store.DB) error {
 	}); err != nil && !errors.Is(err, stop) {
 		return fmt.Errorf("扫描 messages: %w", err)
 	}
+	all := make([]store.Record, 0, len(targets))
 	for _, st := range stale {
-		for _, rec := range targets[st] {
-			key := sval(rec[store.KeyField])
-			if key == "" {
-				continue
+		all = append(all, targets[st]...)
+	}
+	return c.markToolPairsInterrupted(db, all)
+}
+
+// cleanupStaleToolPairsOfTurn 定向清理**单轮**的遗留非终态 tool_pair（恢复预演前置修复）：
+// 只按 turn_id 索引读该轮消息（≤ staleScanCap），不扫整库。
+func (c *Component) cleanupStaleToolPairsOfTurn(db store.DB, turnID string) error {
+	recs, _, err := db.Table("messages").Query(store.Query{
+		Where: store.Record{"turn_id": turnID}, Limit: staleScanCap,
+	})
+	if err != nil {
+		return fmt.Errorf("扫描本轮 messages: %w", err)
+	}
+	targets := make([]store.Record, 0, len(recs))
+	for _, rec := range recs {
+		switch sval(rec["tool_call_status"]) {
+		case toolStatusPending, toolStatusRunning, toolStatusProvisional:
+			targets = append(targets, rec)
+		}
+	}
+	return c.markToolPairsInterrupted(db, targets)
+}
+
+// markToolPairsInterrupted 把给定 tool_pair 行标 `interrupted`（行级状态 + content.result.status）。
+func (c *Component) markToolPairsInterrupted(db store.DB, recs []store.Record) error {
+	for _, rec := range recs {
+		key := sval(rec[store.KeyField])
+		if key == "" {
+			continue
+		}
+		if err := db.Table("messages").UpdateIn(key, func(cur store.Record) store.Record {
+			if len(cur) == 0 {
+				return nil
 			}
-			if err := db.Table("messages").UpdateIn(key, func(cur store.Record) store.Record {
-				if len(cur) == 0 {
-					return nil
+			cur["tool_call_status"] = toolStatusInterrupted
+			if tc, ok := parseToolContent(sval(cur["content"])); ok && tc.Result != nil {
+				tc.Result.Status = toolStatusInterrupted
+				if b, err := json.Marshal(tc); err == nil {
+					cur["content"] = string(b)
 				}
-				cur["tool_call_status"] = toolStatusInterrupted
-				if tc, ok := parseToolContent(sval(cur["content"])); ok && tc.Result != nil {
-					tc.Result.Status = toolStatusInterrupted
-					if b, err := json.Marshal(tc); err == nil {
-						cur["content"] = string(b)
-					}
-				}
-				return cur
-			}); err != nil {
-				return fmt.Errorf("收敛工具对 %s: %w", key, err)
 			}
+			return cur
+		}); err != nil {
+			return fmt.Errorf("收敛工具对 %s: %w", key, err)
 		}
 	}
 	return nil

@@ -348,4 +348,3 @@ def s_llm_fields_01(env):
     errs = [e.get("text") for e in ((env.client.console() or {}).get("entries") or [])
             if e.get("level") == "error" and "method not implemented" not in (e.get("text") or "")]
     env.check("LLM 字段组无前端错误", len(errs) == 0, errs[:3])
-

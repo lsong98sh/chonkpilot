@@ -70,6 +70,11 @@ func invalidateConfigValues(path string) {
 // cachedConfigValues 读 db 的 config 表平铺值（mtime+size 失效的进程内缓存）。
 // stat 失败（文件刚删/重建中）→ 直读且不入缓存（下次读自然重建）。
 func cachedConfigValues(db *data.DB) map[string]string {
+	// SQL WAL 模式下主库文件的 mtime/size 不随每次写变化（变更在 -wal），
+	// stat 失效不可靠 → SQL backend 直接读表（SQLite 页缓存足够快，且不会读旧值）。
+	if db.IsSQL() {
+		return readConfigTable(db)
+	}
 	path := db.Path()
 	if st, err := os.Stat(path); err == nil {
 		stamp := dbStamp{modTime: st.ModTime(), size: st.Size()}

@@ -700,6 +700,30 @@ func readSessionHistory(ctx context.Context, db *data.DB, sessionID, beforeTurnI
 		return historyResult{}, nil
 	}
 
+	// 一次 IN 批量装载本会话全部轮次的消息（SQL backend 一条查询；避免逐轮 Query 的 N+1）。
+	// 每条消息按 created_at,id 升序返回；分组后各轮内顺序与逐轮 Query 一致。
+	turnIDs := make([]string, 0, len(recs))
+	for _, rec := range recs {
+		id := sval(rec, "turn_id")
+		if id == "" {
+			id = sval(rec, "_key")
+		}
+		if id != "" {
+			turnIDs = append(turnIDs, id)
+		}
+	}
+	msgsByTurn := map[string][]data.Record{}
+	if turnIDs != nil {
+		batch, err := db.Table(tableMessages).QueryIn("turn_id", turnIDs, nil, "created_at", 0)
+		if err != nil {
+			return historyResult{}, err
+		}
+		for _, m := range batch {
+			id := sval(m, "turn_id")
+			msgsByTurn[id] = append(msgsByTurn[id], m)
+		}
+	}
+
 	end := len(recs)
 	if beforeTurnID != "" {
 		end = -1
@@ -726,13 +750,11 @@ func readSessionHistory(ctx context.Context, db *data.DB, sessionID, beforeTurnI
 			break
 		}
 		rec := recs[i]
-		msgs, _, merr := db.Table(tableMessages).Query(data.Query{
-			Where:   map[string]any{"turn_id": sval(rec, "turn_id")},
-			OrderBy: "created_at",
-		})
-		if merr != nil {
-			return historyResult{}, merr
+		tid := sval(rec, "turn_id")
+		if tid == "" {
+			tid = sval(rec, "_key")
 		}
+		msgs := msgsByTurn[tid]
 		turnBytes := 0
 		for _, m := range msgs {
 			c := sval(m, "content")
@@ -762,13 +784,7 @@ func readSessionHistory(ctx context.Context, db *data.DB, sessionID, beforeTurnI
 		if turnID == "" {
 			turnID = sval(rec, "_key")
 		}
-		msgs, _, merr := db.Table(tableMessages).Query(data.Query{
-			Where:   map[string]any{"turn_id": turnID},
-			OrderBy: "created_at",
-		})
-		if merr != nil {
-			return historyResult{}, merr
-		}
+		msgs := append([]data.Record(nil), msgsByTurn[turnID]...)
 		sort.SliceStable(msgs, func(i, j int) bool {
 			if sval(msgs[i], "created_at") != sval(msgs[j], "created_at") {
 				return sval(msgs[i], "created_at") < sval(msgs[j], "created_at")

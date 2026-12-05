@@ -161,7 +161,10 @@
               :slot="{ prefix: `drawer:${current.id}`, label: `抽屉「${current.label}」` }"
               title="抽屉内容"
               empty-text="抽屉至少需要一个内容 view。"
+              :bar-commands="current.tabBarCommands ?? []"
+              show-bar-commands
               @change="(tabs) => setTabs(tabs)"
+              @bar-commands-change="(next) => patch({ tabBarCommands: next })"
             />
           </template>
         </template>

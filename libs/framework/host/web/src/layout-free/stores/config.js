@@ -8,6 +8,7 @@ import { regionKind, regionViews, TOOLBAR_POSITIONS } from '../utils/regions'
 import {
   BAR_ZONES,
   STORAGE_KEY,
+  TAB_ID_RE,
   barLabelOf,
   collectToolbarRefs,
   customBarKey,
@@ -204,6 +205,20 @@ export const useConfigStore = defineStore('config', {
         ;(tabs ?? []).forEach((t, i) => add(t.viewKey, slotOf(i), `${where} · 标签页 ${i + 1}`))
       }
 
+      /** 图标命令（页签内 / 标签栏常驻）里打开 view 的条目也占用单例名额（2026-11-30） */
+      const scanIconCommands = (cmds, slotOf, where) => {
+        ;(cmds ?? []).forEach((c, j) => {
+          const cmd = c?.command
+          if (!cmd || (cmd.type !== 'open-dialog' && cmd.type !== 'open-tabs')) return
+          add(cmd.viewKey, slotOf(c, j), `${where} · 图标命令「${c.title || c.id || j + 1}」`)
+        })
+      }
+      const scanTabCommands = (tabs, tabSlotOf, where) => {
+        ;(tabs ?? []).forEach((t, i) => {
+          scanIconCommands(t.commands, (c, j) => `${tabSlotOf(i)}#cmd#${c.id || j}`, where)
+        })
+      }
+
       collectDocLeaves(state.draft).forEach((leaf) => {
         const kind = regionKind(leaf)
         const where = `区域「${leaf.title || kind}」`
@@ -211,10 +226,17 @@ export const useConfigStore = defineStore('config', {
           if (leaf.view) add(leaf.view.viewKey, `area:${leaf.id}`, where)
         } else if (kind === 'fixed-tabs') {
           scanTabs(leaf.tabs, (i) => `area:${leaf.id}#${i}`, where)
+          scanTabCommands(leaf.tabs, (i) => `area:${leaf.id}#${i}`, where)
+          scanIconCommands(leaf.tabBarCommands, (c, j) => `area:${leaf.id}#bar#cmd#${c.id || j}`, where)
         }
       })
 
-      state.draft.drawers.forEach((d) => scanTabs(d.tabs, (i) => `drawer:${d.id}#${i}`, `抽屉「${d.label}」`))
+      state.draft.drawers.forEach((d) => {
+        const where = `抽屉「${d.label}」`
+        scanTabs(d.tabs, (i) => `drawer:${d.id}#${i}`, where)
+        scanTabCommands(d.tabs, (i) => `drawer:${d.id}#${i}`, where)
+        scanIconCommands(d.tabBarCommands, (c, j) => `drawer:${d.id}#bar#cmd#${c.id || j}`, where)
+      })
 
       const scanNodes = (nodes, bar, item, barLabel) => {
         ;(nodes ?? []).forEach((n) => {
@@ -297,6 +319,8 @@ export const useConfigStore = defineStore('config', {
       const errors = []
       const drawerIds = new Set(this.draft.drawers.map((d) => d.id))
       const toolbarIds = new Set(this.draft.toolbars.map((t) => t.id))
+      /** 页签命令 / 标签栏常驻命令的校验延后（validateCommand 定义在叶子遍历之后） */
+      const tabCommandChecks = []
 
       const checkView = (ref, where) => {
         const def = getView(ref.viewKey)
@@ -316,6 +340,12 @@ export const useConfigStore = defineStore('config', {
           errors.push(tr('hint.validateToolbarDeleted', { where }))
         }
       }
+
+      /**
+       * 可读页签 id（2026-11-30）：格式合法 + **整个布局文档内唯一**（跨叶 / 跨抽屉）。
+       * MQ 控制面按 `tab_id` 单独定位时不能有歧义；遍历时先收集，最后统一一趟计数校验。
+       */
+      const tabIdChecks = []
 
       // v10：命名布局图（悬空/环/重复引用/重复节点 id）先做结构校验收敛
       const graph = validateLayoutGraph(this.draft)
@@ -359,6 +389,10 @@ export const useConfigStore = defineStore('config', {
         }
         ;(leaf.tabs ?? []).forEach((t, i) => {
           const tw = `${where} 第 ${i + 1} 个标签页`
+          if (t?.tabId) tabIdChecks.push({ tabId: t.tabId, where: tw })
+          for (const c of (t?.commands ?? [])) {
+            tabCommandChecks.push({ cmd: c?.command, where: `${tw}命令「${c?.title || c?.id || ''}」` })
+          }
           if (t && t.layoutId) {
             if (!layoutRootOf(this.draft, t.layoutId)) {
               errors.push(tr('hint.validateLayoutRefMissing', { where: tw, layoutId: t.layoutId }))
@@ -367,6 +401,9 @@ export const useConfigStore = defineStore('config', {
           }
           checkView(t, tw)
         })
+        for (const c of (leaf.tabBarCommands ?? [])) {
+          tabCommandChecks.push({ cmd: c?.command, where: `${where}标签栏命令「${c?.title || c?.id || ''}」` })
+        }
       })
 
       // 区域显隐（WIN-025 / UILAYOUT-2）：至少保留一个「有效可见」叶子（含子布局）
@@ -386,10 +423,31 @@ export const useConfigStore = defineStore('config', {
         }
         if (d.toolbarId && !toolbarIds.has(d.toolbarId)) errors.push(tr('hint.validateToolbarDeleted', { where }))
         ;(d.tabs ?? []).forEach((t, i) => {
+          const tw = `${where} 第 ${i + 1} 个内容`
+          if (t?.tabId) tabIdChecks.push({ tabId: t.tabId, where: tw })
+          for (const c of (t?.commands ?? [])) {
+            tabCommandChecks.push({ cmd: c?.command, where: `${tw}命令「${c?.title || c?.id || ''}」` })
+          }
           if (t && t.layoutId) return
-          checkView(t, `${where} 第 ${i + 1} 个内容`)
+          checkView(t, tw)
         })
+        for (const c of (d.tabBarCommands ?? [])) {
+          tabCommandChecks.push({ cmd: c?.command, where: `${where}标签栏命令「${c?.title || c?.id || ''}」` })
+        }
       })
+
+      // 可读页签 id：格式合法 + 全文档唯一（先计数，再逐条报错；O(n)）
+      const tabIdCounts = new Map()
+      for (const e of tabIdChecks) {
+        if (TAB_ID_RE.test(String(e.tabId))) tabIdCounts.set(e.tabId, (tabIdCounts.get(e.tabId) ?? 0) + 1)
+      }
+      for (const e of tabIdChecks) {
+        if (!TAB_ID_RE.test(String(e.tabId))) {
+          errors.push(tr('hint.validateTabIdBad', { where: e.where, tabId: e.tabId }))
+        } else if (tabIdCounts.get(e.tabId) > 1) {
+          errors.push(tr('hint.validateTabIdDup', { where: e.where, tabId: e.tabId }))
+        }
+      }
 
       const validateCommand = (cmd, where) => {
         if (!cmd || !cmd.type) {
@@ -454,6 +512,9 @@ export const useConfigStore = defineStore('config', {
           }
         }
       }
+
+      // 页签命令 / 标签栏常驻命令：命令必须完整（与栏条目同一校验口径）
+      for (const c of tabCommandChecks) validateCommand(c.cmd, c.where)
 
       const checkItems = (items, barLabel) => {
         items.forEach((item) => {

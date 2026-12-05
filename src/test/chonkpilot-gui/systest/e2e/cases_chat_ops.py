@@ -181,9 +181,26 @@ def s_chat_queue_01(env):
         _send(env, sid, "hang turn", llm=HANG_LLM)
         env.wait(lambda: True if _running(env, sid) else None,
                  "忙碌 turn 已在跑", timeout=25)
-        env.check("忙碌态出现入队按钮", env.js(
-            "(()=>{const bs=[...document.querySelectorAll('.input-actions-right button')];"
-            "return bs.some(b=>['Queue','入队'].includes((b.textContent||'').trim()))})()") is True)
+        # 动作按钮按「输入框是否有内容」互斥：先清空草稿（文本/附件/prompt），再断言取消态
+        env.js("(()=>{"
+               "document.querySelectorAll('.attach-chip .attach-remove, .prompt-tag-remove').forEach(b=>b.click());"
+               "document.querySelectorAll('[contenteditable][data-drop-target=\"chat-input\"]').forEach(el=>{"
+               "el.innerHTML='';el.dispatchEvent(new Event('input',{bubbles:true}));});return 'ok'})()")
+        time.sleep(0.3)
+        env.check("忙碌 + 空输入 → 显示取消图标（红底白方块）", env.js(
+            "(()=>{const b=[...document.querySelectorAll('.input-actions-right [data-chat-action=\"cancel\"]')]"
+            ".find(x=>x.getBoundingClientRect().width>0);return !!b})()") is True)
+        # 有内容 → 同一按钮切回发送（忙碌时点击 = 入队；此处只验状态互斥）
+        env.js("(()=>{const el=document.querySelector('[contenteditable][data-drop-target=\"chat-input\"]');"
+               "el.innerHTML='';el.appendChild(document.createTextNode('状态互斥探针'));"
+               "el.dispatchEvent(new Event('input',{bubbles:true}));return 'ok'})()")
+        time.sleep(0.2)
+        env.check("忙碌 + 有内容 → 显示发送图标（可用）", env.js(
+            "(()=>{const b=[...document.querySelectorAll('.input-actions-right [data-chat-action=\"send\"]')]"
+            ".find(x=>x.getBoundingClientRect().width>0);return !!b && !b.disabled})()") is True)
+        env.js("(()=>{const el=document.querySelector('[contenteditable][data-drop-target=\"chat-input\"]');"
+               "el.innerHTML='';el.dispatchEvent(new Event('input',{bubbles:true}));return 'ok'})()")
+        time.sleep(0.2)
 
         _queue_send(env, sid, "排队消息甲", HANG_LLM)
         env.wait(lambda: True if str(env.js(

@@ -95,9 +95,9 @@ test('① 发送链路守卫：注入点唯一且零契约变更（llm-start 不
   assert.match(inputBox, /import \{ composeUserText, promptTagOf \} from '\.\.\/\.\.\/utils\/chatPrompt'/)
   // 注入点：序列化末尾并入已选 prompt（唯一注入处）
   assert.match(inputBox, /return composeUserText\(parts\.join\('\\n'\), selectedPrompt\.value\)/)
-  // 发送 / 入队均出自同一 serialize（两条路径都被注入覆盖）
+  // 发送（忙碌时自动入队，2026-12-01 起不再有独立「入队」按钮）
   assert.match(inputBox, /emit\('send', serialize\(\)\)/)
-  assert.match(inputBox, /emit\('queue', serialize\(\)\)/)
+  assert.doesNotMatch(inputBox, /emit\('queue'/)
 
   const chatPanel = read('views/chat/ChatPanel.vue')
   // ChatPanel 只透传文本（不带 prompt 字段）

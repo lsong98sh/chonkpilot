@@ -357,7 +357,10 @@ func (s *Service) handleSession(action string, payload []byte) {
 		}
 		okf(wire.OKResult())
 	case "cleanup-stale":
-		resp, err := s.TurnCleanupStale(facade.TurnCleanupStaleRequest{InstanceID: p.InstanceID, Scope: p.scope()})
+		resp, err := s.TurnCleanupStale(facade.TurnCleanupStaleRequest{
+			InstanceID: p.InstanceID, Scope: p.scope(), DialogID: f.DialogID, TurnID: f.TurnID,
+			ExcludeTurnIDs: f.ExcludeTurnIDs,
+		})
 		if err != nil {
 			failf("%v", err)
 			return

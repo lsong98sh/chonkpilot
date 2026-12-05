@@ -54,7 +54,7 @@ export function activateLeftView(viewKey) {
   if (!leaf) return false
   const tab = (leaf.tabs || []).find((t) => t && t.viewKey === viewKey)
   if (!tab) return false
-  setFixedTab(leaf.id, tabKeyOf(tab))
+  setFixedTab(leaf.id, tabKeyOf(tab), tab)
   return true
 }
 

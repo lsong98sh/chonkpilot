@@ -36,7 +36,7 @@ func (s *Service) AskPending(req facade.AskPendingRequest) (facade.AskPendingRes
 	}
 	items := make([]facade.AskPendingItem, 0, 4)
 	// 跨对话库枚举（打不开的库跳过、不阻断其它对话，与既有 forEachDialogDB 同口径）。
-	files, err := sessionstore.ListDialogFiles(prj.Path())
+	files, err := sessionstore.ListDialogFiles(prj)
 	if err != nil {
 		return facade.AskPendingResponse{}, err
 	}

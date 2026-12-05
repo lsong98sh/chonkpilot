@@ -305,8 +305,8 @@ export function activateTab(leafId, tabId) {
   useRuntimeStore().activateTab(leafId, tabId)
 }
 
-export function setFixedTab(nodeId, key) {
-  useRuntimeStore().setFixedTab(nodeId, key)
+export function setFixedTab(nodeId, key, tab = null) {
+  useRuntimeStore().setFixedTab(nodeId, key, tab)
 }
 
 /** 关闭一个标签页；`scope = 'fixed'` 时按固定容器配置删除，否则走运行时标签数组 */
@@ -346,7 +346,7 @@ export function closeTabsMode(mode, d) {
 export function moveTabFront(d) {
   const runtime = useRuntimeStore()
   if (d?.scope === 'fixed') {
-    runtime.setFixedTab(d.ownerId, d.key)
+    runtime.setFixedTab(d.ownerId, d.key, d.tab ?? null)
     return
   }
   runtime.moveTabToFront(d.ownerId, d.key)
@@ -659,6 +659,10 @@ export function setAreaLazyTabs(nodeId, lazy) {
 
 export function setAreaTabLabelMode(nodeId, mode) {
   useConfigStore().setAreaTabLabelMode(nodeId, mode)
+}
+
+export function setAreaTabBarCommands(nodeId, commands) {
+  useConfigStore().setLeafTabBarCommands(nodeId, commands)
 }
 
 export function addMenuNode(bar, itemId, parentId, sub) {

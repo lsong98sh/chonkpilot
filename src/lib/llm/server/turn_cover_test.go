@@ -349,6 +349,10 @@ func TestTurnCancelInterrupted(t *testing.T) {
 	if c == nil || c["status"] != "interrupted" {
 		t.Fatalf("want interrupted complete, got: %+v", evs)
 	}
+	// 停止原因（2026-12-01）：用户主动取消 finish_reason=cancelled → 恢复入口不提供。
+	if str(c["finish_reason"]) != finishReasonUserCancel {
+		t.Fatalf("用户取消应落 finish_reason=%q，got %+v", finishReasonUserCancel, c)
+	}
 	// busy 释放：同 session 可再次 start
 	startTurn(t, s, "s-cov3", "t-cov3b")
 }

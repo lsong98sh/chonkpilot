@@ -2,7 +2,7 @@
 //
 // P4.2（2026-11-26，用户批准立即执行）：执行内核 Engine/Runtime/TurnState/Lifecycle
 // （原 engine.go / turnstate.go / lifecycle.go）已删除 —— 生产唯一执行器是
-// `github.com/lsong98sh/chonkpilot-agent/agent`（Chat + internal/run），主仓经
+// `github.com/lsong98sh/chonkpilot-agent/agent`（Chat）+ 主仓 flowrun），主仓经
 // `llm/server.runAgentLoop` → `agentTurn` 接入。迁移对照见 parity-matrix P4.2。
 //
 // 现保留：

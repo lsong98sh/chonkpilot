@@ -31,9 +31,10 @@ func MessageToFacade(m ChatMsg) facade.Message {
 		Role:       m.Role,
 		Kind:       m.Kind,
 		Content:    m.Content,
-		ToolCallID: m.ToolCallID,
-		Reasoning:  m.Reasoning,
-		Meta:       m.Meta,
+		ToolCallID:     m.ToolCallID,
+		ToolCallStatus: m.ToolCallStatus,
+		Reasoning:      m.Reasoning,
+		Meta:           m.Meta,
 	}
 	for _, tc := range m.ToolCalls {
 		out.ToolCalls = append(out.ToolCalls, ToolCallToFacade(tc))
@@ -47,9 +48,10 @@ func MessageFromFacade(m facade.Message) ChatMsg {
 		Role:       m.Role,
 		Kind:       m.Kind,
 		Content:    m.Content,
-		ToolCallID: m.ToolCallID,
-		Reasoning:  m.Reasoning,
-		Meta:       m.Meta,
+		ToolCallID:     m.ToolCallID,
+		ToolCallStatus: m.ToolCallStatus,
+		Reasoning:      m.Reasoning,
+		Meta:           m.Meta,
 	}
 	for _, tc := range m.ToolCalls {
 		out.ToolCalls = append(out.ToolCalls, ToolCallFromFacade(tc))

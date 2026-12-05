@@ -1807,7 +1807,7 @@ func (c *Chat) flushInsertIntents() {
 // trySendInsert 把一条 inbox 项投给当前 Turn；成功则标记 inserted 并通知。
 func (c *Chat) trySendInsert(it *InboxItem, t *TurnState) bool {
 	select {
-	case c.activeInput <- TurnInput{Kind: TurnInputMessage, InboxID: it.ID, Message: it.Message}:
+	case c.activeInput <- TurnInput{Kind: TurnInputMessage, InboxID: it.ID, Message: it.Message, InsertMode: it.Message.InsertMode}:
 		it.Status = InboxInserted
 		it.BlockedFor = ""
 		if hasWaiting(t.Inflight) {

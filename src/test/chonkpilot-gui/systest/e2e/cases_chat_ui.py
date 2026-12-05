@@ -27,13 +27,23 @@ def _set_text(env, text):
            % (INPUT, json.dumps(text)))
 
 
+def _reset_input(env):
+    """清空输入区（文本 + 附件 + 已选 prompt）：动作按钮状态按「是否有内容」互斥，断言取消态前必须清干净。"""
+    env.js("(()=>{"
+           "document.querySelectorAll('.attach-chip .attach-remove, .prompt-tag-remove').forEach(b=>b.click());"
+           "document.querySelectorAll('[contenteditable][data-drop-target=\"chat-input\"]').forEach(el=>{"
+           "el.innerHTML='';el.dispatchEvent(new Event('input',{bubbles:true}));});"
+           "return 'ok'})()")
+    time.sleep(0.3)
+
+
 def _text(env):
     return str(env.js("(%s).innerText || ''" % INPUT) or "")
 
 
 def _send_button():
-    return ("[...document.querySelectorAll('button')].find(b=>"
-            "['Send','发送'].includes((b.textContent||'').trim()))")
+    return ("[...document.querySelectorAll('.input-actions-right [data-chat-action=\"send\"]')]"
+            ".find(b=>b.getBoundingClientRect().width>0)")
 
 
 def _click_send(env):
@@ -79,9 +89,8 @@ def s_chat_ui_01(env):
 
     h6 = env.jsj("""JSON.stringify((()=>{
       const ta=document.querySelector('[contenteditable][data-drop-target="chat-input"]');
-      const btns=[...document.querySelectorAll('.input-actions-right button')];
       return {ta:!!ta,
-              send:btns.some(b=>['Send','发送'].includes((b.textContent||'').trim())),
+              send:!!document.querySelector('.input-actions-right [data-chat-action="send"]'),
               think:document.querySelectorAll('.input-actions-left .icon-btn').length>=2}})())""")
     env.check("输入区富文本 + 发送 + 思考/努力度",
               bool(h6.get("ta")) and bool(h6.get("send")) and bool(h6.get("think")), h6)
@@ -247,13 +256,13 @@ def _last_user(env):
 
 
 def _cancel_visible(env):
-    return env.js("(()=>[...document.querySelectorAll('.input-actions-right button')]"
-                  ".some(b=>['Cancel','取消'].includes((b.textContent||'').trim())))()") is True
+    return env.js("(()=>[...document.querySelectorAll('.input-actions-right [data-chat-action=\"cancel\"]')]"
+                  ".some(b=>b.getBoundingClientRect().width>0))()") is True
 
 
 def _send_visible(env):
-    return env.js("(()=>[...document.querySelectorAll('.input-actions-right button')]"
-                  ".some(b=>['Send','发送'].includes((b.textContent||'').trim())))()") is True
+    return env.js("(()=>[...document.querySelectorAll('.input-actions-right [data-chat-action=\"send\"]')]"
+                  ".some(b=>b.getBoundingClientRect().width>0))()") is True
 
 
 @case("S-CHAT-FLOW-01", "会话消息", "消息流：user 气泡/忙碌/思考折叠/markdown/空回复/错误提示/自动滚底",
@@ -280,6 +289,9 @@ def s_chat_flow_01(env):
                           else None, "turn-start 回填", timeout=15)
         env.check("发送后 user 气泡 + turn-start",
                   _last_user(env) == "帮我写一个排序函数" and sid in str(starts), starts)
+        # 2026-12-01：动作按钮按「输入框是否有内容」切换——断言取消态前清空文本/附件/prompt
+        # （同一 InputBox 实例可能保留上一测试点的草稿）。
+        _reset_input(env)
         env.wait(lambda: True if _cancel_visible(env) else None, "忙碌 Cancel 按钮", timeout=15)
         env.check("忙碌态显示 Cancel", _cancel_visible(env))
 

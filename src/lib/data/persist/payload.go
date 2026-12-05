@@ -303,6 +303,7 @@ type SessionData struct {
 	Kind           string   `json:"kind,omitempty"`
 	Origin         string   `json:"origin,omitempty"`
 	Keys           []string `json:"keys,omitempty"`
+	ExcludeTurnIDs []string `json:"exclude_turn_ids,omitempty"`
 	Mentions       []string `json:"mentions,omitempty"`
 	Agents         []string `json:"agents,omitempty"`
 	Round          IntValue `json:"round,omitempty"`

@@ -32,6 +32,8 @@ var domainTopics = map[string]string{
 	msgkeys.TopicLlmInboxPromote: "inbox-promote",
 	msgkeys.TopicLlmInboxRevert:  "inbox-revert",
 	msgkeys.TopicLlmCancel:       "session-cancel",
+	msgkeys.TopicLlmResumeStatus: "session-resume-status",
+	msgkeys.TopicLlmResume:       "session-resume",
 	msgkeys.TopicAskUserReply:    "session-ask-reply",
 	msgkeys.TopicTaskStop:        msgkeys.TopicTaskStop,
 	msgkeys.TopicTaskBackground:  msgkeys.TopicTaskBackground,

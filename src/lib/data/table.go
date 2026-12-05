@@ -45,6 +45,9 @@ func (t *Table) Name() string { return t.name }
 
 // Insert 插入（已存在 → ErrExists）；同事务维护索引。
 func (t *Table) Insert(key string, rec Record) error {
+	if t.db.sql != nil {
+		return t.db.sql.insert(t.name, t.db.scopeKey(), key, rec)
+	}
 	return t.db.b.Update(func(tx *bolt.Tx) error {
 		return writeRow(tx, t.name, key, rec, writeInsert)
 	})
@@ -52,6 +55,9 @@ func (t *Table) Insert(key string, rec Record) error {
 
 // Update 覆盖更新（不存在 → ErrNotFound）；同事务迁移索引（删旧键、插新键）。
 func (t *Table) Update(key string, rec Record) error {
+	if t.db.sql != nil {
+		return t.db.sql.update(t.name, t.db.scopeKey(), key, rec)
+	}
 	return t.db.b.Update(func(tx *bolt.Tx) error {
 		return writeRow(tx, t.name, key, rec, writeUpdate)
 	})
@@ -75,6 +81,9 @@ func (t *Table) Upsert(key string, rec Record) error {
 		cp["updated_at"] = time.Now().UTC().Format(RFC3339FixedNano)
 		rec = cp
 	}
+	if t.db.sql != nil {
+		return t.db.sql.upsert(t.name, t.db.scopeKey(), key, rec)
+	}
 	return t.db.b.Update(func(tx *bolt.Tx) error {
 		return writeRow(tx, t.name, key, rec, writeUpsert)
 	})
@@ -90,6 +99,9 @@ func (t *Table) Upsert(key string, rec Record) error {
 // 「不存在即插入」一致；updated_at **由 fn 自行设置**（本原语不隐式写入，调用方按需写
 // RFC3339FixedNano）。
 func (t *Table) UpdateIn(key string, fn func(rec Record) Record) error {
+	if t.db.sql != nil {
+		return t.db.sql.updateIn(t.name, t.db.scopeKey(), key, fn)
+	}
 	return t.db.b.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(t.name))
 		if err != nil {
@@ -126,6 +138,9 @@ func (t *Table) UpdateIn(key string, fn func(rec Record) Record) error {
 
 // Get 按主键读（不存在 → ok=false）。
 func (t *Table) Get(key string, out *Record) (bool, error) {
+	if t.db.sql != nil {
+		return t.db.sql.get(t.name, t.db.scopeKey(), key, out)
+	}
 	var found bool
 	err := t.db.b.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(t.name))
@@ -153,6 +168,9 @@ func (t *Table) Get(key string, out *Record) (bool, error) {
 
 // Delete 删除（不存在 → ErrNotFound）；同事务清理索引键。
 func (t *Table) Delete(key string) error {
+	if t.db.sql != nil {
+		return t.db.sql.delete(t.name, t.db.scopeKey(), key)
+	}
 	return t.db.b.Update(func(tx *bolt.Tx) error {
 		return delRow(tx, t.name, key)
 	})
@@ -160,6 +178,9 @@ func (t *Table) Delete(key string) error {
 
 // ListKeys 返回主键列表。
 func (t *Table) ListKeys() ([]string, error) {
+	if t.db.sql != nil {
+		return t.db.sql.listKeys(t.name, t.db.scopeKey(), "")
+	}
 	var keys []string
 	err := t.db.b.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(t.name))
@@ -178,6 +199,9 @@ func (t *Table) ListKeys() ([]string, error) {
 // 供「主键本身即复合键」的表（memory_extract / config）做前缀读；仅返回键，值由调用方按需 Get。
 // prefix 为空 → 等价 ListKeys（全部主键）。
 func (t *Table) ListPrefix(prefix string) ([]string, error) {
+	if t.db.sql != nil {
+		return t.db.sql.listKeys(t.name, t.db.scopeKey(), prefix)
+	}
 	var keys []string
 	p := []byte(prefix)
 	err := t.db.b.View(func(tx *bolt.Tx) error {
@@ -199,6 +223,9 @@ func (t *Table) ListPrefix(prefix string) ([]string, error) {
 // 口径一致。用于把「ListKeys + 逐键 Get」（每键一个独立 View 事务，万级行 = 万次事务且
 // 非一致性快照，A-20）收敛为单事务扫描。
 func (t *Table) ForEach(fn func(key string, rec Record) error) error {
+	if t.db.sql != nil {
+		return t.db.sql.forEach(t.name, t.db.scopeKey(), "", fn)
+	}
 	return t.db.b.View(func(tx *bolt.Tx) error {
 		return scanBucket(tx, t.name, "", fn)
 	})
@@ -209,6 +236,9 @@ func (t *Table) ForEach(fn func(key string, rec Record) error) error {
 // 用于把「ListPrefix + 逐键 Get」（每键一个独立 View 事务，A-33）收敛为单事务前缀扫描，
 // 既不增加事务数也不劣化扫描量（仅扫本前缀，非全桶）。
 func (t *Table) ForEachPrefix(prefix string, fn func(key string, rec Record) error) error {
+	if t.db.sql != nil {
+		return t.db.sql.forEach(t.name, t.db.scopeKey(), prefix, fn)
+	}
 	return t.db.b.View(func(tx *bolt.Tx) error {
 		return scanBucket(tx, t.name, prefix, fn)
 	})
@@ -218,6 +248,9 @@ func (t *Table) ForEachPrefix(prefix string, fn func(key string, rec Record) err
 // 物理删除），再写入 recs（键 = 主键；同事务建索引）。用于集合表的「清 + 写」原子化（A-22）：
 // 中途失败整体回滚不残缺，清与写之间不存在空表窗口（并发读要么见旧集、要么见新集）。
 func (t *Table) ReplaceAll(recs map[string]Record) error {
+	if t.db.sql != nil {
+		return t.db.sql.replaceAll(t.name, t.db.scopeKey(), recs)
+	}
 	return t.db.b.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(t.name))
 		if err != nil {

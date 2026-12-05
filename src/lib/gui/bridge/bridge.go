@@ -582,6 +582,9 @@ func (b *Bridge) emitTopicEvent(typ string, payload map[string]any) {
 var frontMethodSubjects = map[string]string{
 	msgkeys.TopicLlmSend:   "session-send",
 	msgkeys.TopicLlmCancel: "session-cancel",
+	// 恢复（resume ≠ continue，2026-12-01）：状态查询 + 恢复受理 → llm-server 同名处理器。
+	msgkeys.TopicLlmResumeStatus: "session-resume-status",
+	msgkeys.TopicLlmResume:       "session-resume",
 	// INBOX（2026-10-18，中途插话 / 等下一轮）：客户端方法面 → llm-server 同名处理器。
 	// 2026-11-04：补 revert（取消插话）——server 侧 onInboxRevert（subscribe.go）已注册、
 	// 前端 MessageList 已调用，但桥白名单漏登 → 上行被静默丢弃、功能端到端不通。

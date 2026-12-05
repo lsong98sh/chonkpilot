@@ -1,6 +1,6 @@
 // 单轮 `agentTurn` 桥：宿主（llm/server）把「一轮 turn」交给 agent 消息 loop 执行。
 //
-//   - Chat(StorageMemory, History=既有上下文) + internal/run（Step/Tool 经 agentexec 适配器）；
+//   - Chat(StorageMemory, History=既有上下文) + flowrun（Step/Tool 经 agentexec 适配器）；
 //   - Chat 事件经回调镜像到宿主的 UI 帧 / 落库（OnAssistant/OnEvent/OnDelta）；
 //   - 异步工具结果由宿主调用 SubmitToolResult 回投；中途插话调用 Insert。
 //
@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chonkpilot/chonkpilot-llm/server/flowrun"
 	"github.com/lsong98sh/chonkpilot-agent/agent"
 	"github.com/lsong98sh/chonkpilot-agent/agent/runpub"
 	"github.com/lsong98sh/chonkpilot-agent/chat"
@@ -69,6 +70,9 @@ type agentTurnConfig struct {
 	// OnDelta 接收流式增量（瞬态，不落库）。
 	OnDelta func(agent.MessageDelta)
 
+	// FlowInsertMode 是工具等待期的插话策略（safe_point 默认）。
+	FlowInsertMode string
+
 	Logger *slog.Logger
 }
 
@@ -87,7 +91,7 @@ type agentTurn struct {
 	closed   bool
 }
 
-// newAgentTurn 装配本轮运行时（History 注入 + internal/run + 适配器）。
+// newAgentTurn 装配本轮运行时（History 注入 + flowrun + 适配器）。
 func newAgentTurn(cfg agentTurnConfig) (*agentTurn, error) {
 	if cfg.Step == nil {
 		return nil, errors.New("agentturn: Step is required")
@@ -112,23 +116,35 @@ func newAgentTurn(cfg agentTurnConfig) (*agentTurn, error) {
 		return rep, err
 	}
 	tools := newAgentToolExecutor(cfg.Tools)
-	rt, err := agent.Init(agent.Config{
-		Logger:   lg,
-		Policies: policies.Default(),
-		RunnerFactory: runpub.Factory(func(req agent.TurnRequest) runpub.InternalRunnerConfig {
-			return runpub.InternalRunnerConfig{
-				Step:               step,
-				Tools:              tools,
-				MaxSteps:           cfg.MaxSteps,
-				ToolMeta:           cfg.ToolMeta,
-				Policies:           req.Policies,
-				AutoContinue:       cfg.AutoContinue,
-				AutoContinueMax:    cfg.AutoContinueMax,
-				AutoContinueDelay:  cfg.AutoContinueDelay,
-				ContinueText:       cfg.AutoContinueText,
-				PendingPlaceholder: cfg.PendingPlaceholder,
+	// 唯一执行器：flow 内核。每个 turn 一个 Driver，工具调用是独立子流程。
+	runnerFactory := func(req agent.TurnRequest) agent.TurnRunner {
+		fc := flowrun.Config{
+			Step: step, Tools: tools, InstanceID: cfg.InstanceID,
+			PendingPlaceholder: cfg.PendingPlaceholder,
+			MaxSteps:           cfg.MaxSteps,
+			ToolMeta:           cfg.ToolMeta,
+			Policies:           req.Policies,
+			AutoContinue:       cfg.AutoContinue, AutoContinueMax: cfg.AutoContinueMax,
+			AutoContinueDelay: cfg.AutoContinueDelay, ContinueText: cfg.AutoContinueText,
+			InsertMode: flowrun.InsertMode(cfg.FlowInsertMode),
+		}
+		if cfg.Tools != nil {
+			fc.CancelTool = func(ctx context.Context, callID string) (bool, error) {
+				return cfg.Tools.Cancel(ctx, cfg.InstanceID, callID)
 			}
-		}),
+			// 执行池当前没有独立 Kill 端口：Abort 显式指向同一 CancelExec，
+			// 但内核仍保留独立的 interrupted/context-cancel 语义；接入 Kill 时只换这里。
+			fc.AbortTool = fc.CancelTool
+			fc.DetachTool = func(ctx context.Context, callID string) (string, error) {
+				return cfg.Tools.Detach(ctx, cfg.InstanceID, callID)
+			}
+		}
+		return flowrun.New(fc)
+	}
+	rt, err := agent.Init(agent.Config{
+		Logger:        lg,
+		Policies:      policies.Default(),
+		RunnerFactory: runnerFactory,
 	}, nil)
 	if err != nil {
 		return nil, err

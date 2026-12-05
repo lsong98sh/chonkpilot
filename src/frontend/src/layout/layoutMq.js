@@ -30,12 +30,24 @@ import { runCommand } from '@ckfw/layout-free/utils/commands.js'
 import { collectDocLeaves } from '@ckfw/layout-free/utils/layout.js'
 import { regionKind, tabKeyOf } from '@ckfw/layout-free/utils/regions.js'
 
-/** 按 payload 定位目标区域（叶子）：leaf_id > layout_id > view_key > 当前激活区域 */
+/** 按 payload 定位目标区域（叶子）：leaf_id > tab_id/tab_key > layout_id > view_key > 当前激活区域 */
 function resolveLeaf(p) {
   const config = useConfigStore()
   const runtime = useRuntimeStore()
   const leaves = collectDocLeaves(config.live)
   if (p.leaf_id) return leaves.find((l) => l.id === p.leaf_id) ?? null
+  // 按页签可读 id / 稳定 key 反查承载容器（2026-11-30）：
+  // 先查配置里的页签（固定 / 自由容器预置 / 抽屉），再查自由容器运行期装入的页签。
+  if (p.tab_id || p.tab_key) {
+    const match = (t) => (p.tab_id ? t.tabId === p.tab_id : tabKeyOf(t) === p.tab_key)
+    const preset = leaves.find((l) => (l.tabs ?? []).some(match))
+    if (preset) return preset
+    for (const l of leaves) {
+      if (regionKind(l) !== 'free-tabs') continue
+      if (runtime.tabsOf(l.id).some(match)) return l
+    }
+    return null // 指定了页签但定位不到：fail-closed，不回落当前区域
+  }
   if (p.layout_id) {
     return (
       leaves.find(
@@ -59,9 +71,10 @@ function resolveLeaf(p) {
   )
 }
 
-/** 在固定容器的 tabs 里定位下标（tab_key > layout_id > view_key(+instance_key) > index） */
+/** 在固定容器的 tabs 里定位下标（tab_id > tab_key > layout_id > view_key(+instance_key) > index） */
 function fixedIndex(leaf, p) {
   const tabs = leaf?.tabs ?? []
+  if (p.tab_id) return tabs.findIndex((t) => t.tabId === p.tab_id)
   if (p.tab_key) return tabs.findIndex((t) => tabKeyOf(t) === p.tab_key)
   if (p.layout_id) return tabs.findIndex((t) => t.layoutId === p.layout_id)
   if (p.view_key) {
@@ -81,6 +94,7 @@ function onTabActivate(p = {}) {
   if (leaf.kind === 'free-tabs') {
     const list = useRuntimeStore().tabsOf(leaf.id)
     const hit = list.find((t) => {
+      if (p.tab_id) return t.tabId === p.tab_id
       if (p.tab_key) return tabKeyOf(t) === p.tab_key
       if (p.layout_id) return t.layoutId === p.layout_id
       if (p.view_key) {
@@ -96,7 +110,7 @@ function onTabActivate(p = {}) {
   }
   const idx = fixedIndex(leaf, p)
   const tab = leaf.tabs?.[idx]
-  if (tab) setFixedTab(leaf.id, tabKeyOf(tab))
+  if (tab) setFixedTab(leaf.id, tabKeyOf(tab), tab)
 }
 
 function onTabOpen(p = {}) {
@@ -117,11 +131,13 @@ function onTabClose(p = {}) {
   if (leaf.kind === 'free-tabs') {
     const runtime = useRuntimeStore()
     const list = runtime.tabsOf(leaf.id)
-    const tab = p.tab_key
-      ? list.find((t) => tabKeyOf(t) === p.tab_key)
-      : mode === 'this'
-        ? runtime.activeTabOf(leaf.id)
-        : null
+    const tab = p.tab_id
+      ? list.find((t) => t.tabId === p.tab_id)
+      : p.tab_key
+        ? list.find((t) => tabKeyOf(t) === p.tab_key)
+        : mode === 'this'
+          ? runtime.activeTabOf(leaf.id)
+          : null
     if (mode === 'all') {
       runtime.closeTabs(leaf.id, '', 'all')
     } else if (tab) {

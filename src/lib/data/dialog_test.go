@@ -11,6 +11,12 @@ import (
 // TestDialogDBPath 校验一树一库的路径规则（`<prjusr>/dialogs/dialog-<hex(id)>.db`）。
 func TestDialogDBPath(t *testing.T) {
 	prjUsr := filepath.Join(t.TempDir(), "users", "u1", "chonkpilot.db")
+	if IsSQLMerged() {
+		if got := DialogDBPath(prjUsr, "dlg-1"); got != prjUsr {
+			t.Fatalf("merged DialogDBPath = %q, want shared %q", got, prjUsr)
+		}
+		return
+	}
 	got := DialogDBPath(prjUsr, "dlg-1")
 	want := filepath.Join(filepath.Dir(prjUsr), "dialogs", "dialog-"+hex.EncodeToString([]byte("dlg-1"))+".db")
 	if got != want {
@@ -48,7 +54,11 @@ func TestOpenDeleteDialog(t *testing.T) {
 	if err := DeleteDialog(prjUsr, "d1"); err != nil {
 		t.Fatalf("DeleteDialog: %v", err)
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
+	if IsSQLMerged() {
+		if _, _, err := OpenExistingDialog(prjUsr, "d1"); err == nil {
+			t.Fatal("合库模式下删除对话后 OpenExistingDialog 应报缺失")
+		}
+	} else if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("库文件应已删除，stat err = %v", err)
 	}
 	// 幂等：再删一次不报错。

@@ -249,6 +249,21 @@ const (
 	DeliveryQueueOnly  Delivery = "queue_only"
 )
 
+// InsertMode 是插话到达工具等待点时，父流程对当前工具子流程的处理策略。
+// 空 = 跟随 Runner/宿主默认（flow runner 默认 safe_point）。
+type InsertMode string
+
+const (
+	// InsertSafePoint 是最常用策略：等工具自然结束的安全点再插入。
+	InsertSafePoint InsertMode = "safe_point"
+	// InsertDetach 强制工具转异步，父流程立即插入并继续。
+	InsertDetach InsertMode = "detach"
+	// InsertInterrupt 发工具内部终止协议，等工具正常返回后插入。
+	InsertInterrupt InsertMode = "interrupt"
+	// InsertCancel 发取消协议并立即按 cancelled 收口，然后插入。
+	InsertCancel InsertMode = "cancel"
+)
+
 type Role string
 
 const (
@@ -277,6 +292,7 @@ type Message struct {
 	Meta       map[string]any   `json:"_meta,omitempty"`
 	Delivery   Delivery         `json:"-"`
 	Strict     bool             `json:"-"`
+	InsertMode InsertMode       `json:"-"`
 	Request    ExecutionRequest `json:"-"`
 	Mentions   []string         `json:"mentions,omitempty"`
 	CreatedAt  time.Time        `json:"created_at"`
@@ -308,6 +324,12 @@ func StrictInsert() SendOption {
 
 // QueueOnly 明确排队到下一轮。
 func QueueOnly() SendOption { return func(m *Message) { m.Delivery = DeliveryQueueOnly } }
+
+// WithInsertMode 指定本条插话在工具等待点的处理策略（需配合 Insert()）。
+// 空值表示跟随 Runner/宿主默认。
+func WithInsertMode(mode InsertMode) SendOption {
+	return func(m *Message) { m.InsertMode = mode }
+}
 
 func WithLLM(model string) SendOption {
 	return func(m *Message) {
@@ -1146,6 +1168,8 @@ type TurnInput struct {
 	Message Message
 	Result  *ToolResult
 	Reason  string
+	// InsertMode 是逐条插话策略；空 = 宿主/Runner 默认。
+	InsertMode InsertMode
 }
 
 type Usage struct {
@@ -1172,7 +1196,7 @@ type TurnRunner interface {
 // RunnerFactory 每轮按 TurnRequest 构造执行器；nil 或返回 nil 时回退 Config.Runner。
 //
 // 它让宿主/适配层按本轮 Actor 与消息构造带闭包的工具执行器（例如把工具集合
-// 与审批上下文绑定到本轮），或者返回内部 runner（agent/runpub.NewInternalRunner）。
+// 与审批上下文绑定到本轮）。
 // Chat 在每轮开轮时调用一次，返回值**不缓存跨轮**：并发轮若共享同一实例会互相
 // 踩踏，factory 应返回每轮独立的新实例。
 //

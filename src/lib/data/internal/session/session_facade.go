@@ -743,6 +743,17 @@ func (s *Service) TurnCleanupStale(req facade.TurnCleanupStaleRequest) (facade.T
 	if err != nil {
 		return facade.TurnCleanupStaleResponse{}, err
 	}
+	// 定向单轮（恢复预演前置修复，2026-12-01）：只在该对话库内收敛该轮 + 本轮遗留 tool_pair。
+	if req.TurnID != "" {
+		if req.DialogID == "" {
+			return facade.TurnCleanupStaleResponse{}, kernel.ErrDialogRequired
+		}
+		cnt, cerr := s.componentCleanupStaleTurn(prj, req.DialogID, req.TurnID)
+		if cerr != nil {
+			return facade.TurnCleanupStaleResponse{}, cerr
+		}
+		return facade.TurnCleanupStaleResponse{OK: true, Count: cnt}, nil
+	}
 	return facade.TurnCleanupStaleResponse{OK: true, Count: s.componentCleanupStale(prj)}, nil
 }
 
@@ -1019,12 +1030,12 @@ func (s *Service) MessageContext(req facade.MessageContextRequest) (facade.Messa
 		if ok && len(snap.History) > 0 && snapshotBoundaryPresent(turnRecs, snap.SnapshotTurn, req.ExcludeTurn) {
 			msgs := append([]data.ChatMsg{}, snap.History...)
 			found := snap.SnapshotTurn == "" // 快照无覆盖轮 → 全部轮次都拼
-			cache := map[string][]data.ChatMsg{}
 			// G-79（2026-10-31）：边界之后被跳过的 interrupted 轮**同步从 turn_tokens 移除**，
 			// 保证「消息 ↔ 轮 token」尾部对齐不错位（否则更早轮的 turn id 会整体偏移一格，
 			// 压缩锚点 LastTurnID / 三段边界随之偏移）。边界之前的残留 interrupted 轮在尾部
 			// 对齐窗口之外，不影响结果。
 			var skippedTurns []string
+			var loadIDs []string
 			for _, r := range turnRecs {
 				id := kernel.TurnIDOf(r)
 				if id == "" || id == req.ExcludeTurn {
@@ -1038,11 +1049,14 @@ func (s *Service) MessageContext(req facade.MessageContextRequest) (facade.Messa
 					skippedTurns = append(skippedTurns, id)
 					continue // interrupted 轮不进上下文 → 其消息也不必装载（原实现装载后丢弃）
 				}
-				loaded, err := loadTurnMessages(db, cache, id)
-				if err != nil {
-					return facade.MessageContextResponse{}, fmt.Errorf("query messages: %v", err)
-				}
-				msgs = append(msgs, loaded...)
+				loadIDs = append(loadIDs, id)
+			}
+			batch, err := loadTurnMessagesBatch(db, loadIDs)
+			if err != nil {
+				return facade.MessageContextResponse{}, fmt.Errorf("query messages: %v", err)
+			}
+			for _, id := range loadIDs {
+				msgs = append(msgs, batch[id]...)
 			}
 			return facade.MessageContextResponse{Messages: messagesToFacade(msgs), TurnTokens: turnTokensExcept(turnTokens, skippedTurns)}, nil
 		}
@@ -1064,7 +1078,17 @@ func (s *Service) MessageContext(req facade.MessageContextRequest) (facade.Messa
 			break
 		}
 	}
-	cache := map[string][]data.ChatMsg{}
+	var loadIDs []string
+	for i := start; i < len(ids); i++ {
+		if i == start && kernel.Sval(turnByID[ids[i]]["summary"]) != "" {
+			continue
+		}
+		loadIDs = append(loadIDs, ids[i])
+	}
+	batch, err := loadTurnMessagesBatch(db, loadIDs)
+	if err != nil {
+		return facade.MessageContextResponse{}, fmt.Errorf("query messages: %v", err)
+	}
 	var msgs []data.ChatMsg
 	for i := start; i < len(ids); i++ {
 		t := turnByID[ids[i]]
@@ -1072,13 +1096,32 @@ func (s *Service) MessageContext(req facade.MessageContextRequest) (facade.Messa
 			msgs = append(msgs, data.ChatMsg{Role: "system", Content: "[历史摘要] " + kernel.Sval(t["summary"])})
 			continue
 		}
-		loaded, err := loadTurnMessages(db, cache, ids[i])
-		if err != nil {
-			return facade.MessageContextResponse{}, fmt.Errorf("query messages: %v", err)
-		}
-		msgs = append(msgs, loaded...)
+		msgs = append(msgs, batch[ids[i]]...)
 	}
 	return facade.MessageContextResponse{Messages: messagesToFacade(msgs), TurnTokens: turnTokens}, nil
+}
+
+// loadTurnMessagesBatch 一次 IN 查询装载多轮消息（SQL backend 一条 IN；bbolt 按轮索引查询），
+// 按 messagePerTurnCap 逐轮截断，返回 turnID → ChatMsg 列表（无消息的轮也有空切片）。
+func loadTurnMessagesBatch(db *data.DB, turnIDs []string) (map[string][]data.ChatMsg, error) {
+	out := make(map[string][]data.ChatMsg, len(turnIDs))
+	if len(turnIDs) == 0 {
+		return out, nil
+	}
+	recs, err := db.Table("messages").QueryIn("turn_id", turnIDs, nil, "created_at", 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range recs {
+		turnID := kernel.Sval(m["turn_id"])
+		if turnID == "" || len(out[turnID]) >= messagePerTurnCap {
+			continue
+		}
+		if cm, ok := kernel.MsgRowToChat(m); ok {
+			out[turnID] = append(out[turnID], cm)
+		}
+	}
+	return out, nil
 }
 
 // loadTurnMessages 读单轮消息并折算为 ChatMsg（`cache` 保证同一轮只读一次；轮 id 重复出现在

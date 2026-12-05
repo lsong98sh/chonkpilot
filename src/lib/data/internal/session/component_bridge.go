@@ -127,7 +127,7 @@ func (s *Service) componentCleanupStale(prj *data.DB) int {
 	} else {
 		n += cnt
 	}
-	files, err := sessionstore.ListDialogFiles(prj.Path())
+	files, err := sessionstore.ListDialogFiles(prj)
 	if err != nil {
 		if s.Warnf != nil {
 			s.Warnf("session: 枚举对话库失败（stale 清理仅覆盖部分库）: %v", err)
@@ -146,4 +146,18 @@ func (s *Service) componentCleanupStale(prj *data.DB) int {
 		n += cnt
 	}
 	return n
+}
+
+// componentCleanupStaleTurn 是 TurnCleanupStale 的**定向单轮**实现（恢复预演前置修复，
+// 2026-12-01）：只打开指定对话库，收敛该轮（running → interrupted）与本轮遗留非终态
+// tool_pair；不扫其它轮次 / inbox TTL。错误上抛（恢复预演必须看到修复失败）。
+func (s *Service) componentCleanupStaleTurn(prj *data.DB, dialogID, turnID string) (int, error) {
+	if dialogID == "" || turnID == "" {
+		return 0, kernel.ErrDialogRequired
+	}
+	comp, err := componentBridge(prj)
+	if err != nil {
+		return 0, err
+	}
+	return comp.CleanupStale(sessioncomponent.CleanupStaleCmd{DialogID: dialogID, TurnID: turnID})
 }

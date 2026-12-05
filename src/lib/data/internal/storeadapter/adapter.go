@@ -65,6 +65,16 @@ func (s *Store) ExistingDialog(dialogID string) (store.DB, func(), error) {
 
 // CloneDialog 复制源对话库为新对话库（bbolt 一致性快照；目标已存在 → ErrForkTargetExists）。
 func (s *Store) CloneDialog(srcDialogID, dstDialogID string) error {
+	if data.IsSQLMerged() {
+		err := data.CloneDialogScope(s.prjUsrPath, srcDialogID, dstDialogID)
+		if errors.Is(err, data.ErrExists) {
+			return fmt.Errorf("%w: %s", store.ErrForkTargetExists, dstDialogID)
+		}
+		if errors.Is(err, data.ErrNotFound) {
+			return fmt.Errorf("%w: %s", store.ErrForkNoSessions, srcDialogID)
+		}
+		return err
+	}
 	dstPath := data.DialogDBPath(s.prjUsrPath, dstDialogID)
 	if _, err := os.Stat(dstPath); err == nil {
 		return fmt.Errorf("%w: %s", store.ErrForkTargetExists, dstPath)

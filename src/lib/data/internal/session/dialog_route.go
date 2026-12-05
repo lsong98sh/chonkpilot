@@ -154,7 +154,7 @@ func (s *Service) sessionDeleteInDialog(prj *data.DB, req facade.SessionDeleteRe
 // forEachDialogDB 逐个短开对话库执行 fn（`fn` 返回 true = 命中，立即停止）。
 // 打不开的库（锁 / 损坏）跳过，不阻断其它对话。
 func (s *Service) forEachDialogDB(prj *data.DB, fn func(dialogID string, sdb *data.DB) (bool, error)) (bool, error) {
-	files, err := sessionstore.ListDialogFiles(prj.Path())
+	files, err := sessionstore.ListDialogFiles(prj)
 	if err != nil {
 		return false, err
 	}

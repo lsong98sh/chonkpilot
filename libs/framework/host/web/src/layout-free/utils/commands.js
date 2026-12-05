@@ -4,6 +4,7 @@ import { viewLabel } from '../config/views'
 import { regionKind } from '../utils/regions'
 import { getMq } from '../deps.js'
 import { tr } from '../deps.js'
+import { resolveCommandPayload } from '../utils/commandTemplate'
 import { openDialog, openTabs, openDrawer, toggleDrawer, closeActiveTabs, toggleAreaVisible } from '../stores/actions'
 
 /** 自由 tab 容器区域 → 展示名（targetLeafId 为空表示自动） */
@@ -31,9 +32,12 @@ export function describeTabsTarget(targetLeafId) {
  *   { type: 'close-tabs-active', targetLeafId? }
  *   { type: 'toggle-drawer', drawerId }
  *   { type: 'toggle-area-visible', nodeId? | viewKey? }   运行态显隐（WIN-025）
- *   { type: 'publish-mq', topic, payload? }
+ *   { type: 'publish-mq', topic, payload? }   载荷字符串支持 `{{tab_id}}` 等页签模板（见上方说明）
+ *
+ * `ctx`（2026-11-30）= 命令来源的页签上下文 `{ leaf?, tab?, activeTab? }`：
+ * 页签内命令的 `tab` 是自身；标签栏常驻命令的 `tab` 是当前活动页签。
  */
-export function runCommand(cmd) {
+export function runCommand(cmd, ctx = {}) {
   const runtime = useRuntimeStore()
   if (!cmd || !cmd.type) {
     runtime.setHint('该条目未配置命令')
@@ -71,7 +75,7 @@ export function runCommand(cmd) {
         runtime.setHint('该条目未配置命令')
         return { ok: false, message: '该条目未配置命令' }
       }
-      getMq().emit(cmd.topic, cmd.payload ?? {})
+      getMq().emit(cmd.topic, resolveCommandPayload(cmd.payload ?? {}, ctx))
       break
     default:
       runtime.setHint('该条目未配置命令')

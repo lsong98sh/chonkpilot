@@ -32,6 +32,10 @@ type Message struct {
 	Content string `json:"content"`
 	// ToolCallID 工具结果消息所属的调用 id（role=tool 时携带）。
 	ToolCallID string `json:"tool_call_id,omitempty"`
+	// ToolCallStatus 工具调用生命周期状态（**读投影**：data-session-load-messages 等回带行级
+	// `tool_call_status`；空 = 无该列/非工具行）。恢复预演据此区分已完成 / 已中断；
+	// 不进 LLM 请求、不改变快照形状（omitempty）。
+	ToolCallStatus string `json:"tool_call_status,omitempty"`
 	// ToolCalls 该消息发起的工具调用（role=assistant 时携带）。
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
 	// Reasoning 思维链（DeepSeek reasoning_content；落库保留、组装请求时按协议取舍）。

@@ -62,6 +62,7 @@ replace github.com/lsong98sh/chonkpilot-framework/host => ../../../libs/framewor
 replace github.com/chonkpilot/chonkpilot-workspace => ../workspace
 
 require (
+	github.com/lsong98sh/chonkpilot-agent/flow v0.0.0
 	github.com/chonkpilot/chonkpilot-workspace v0.0.0-00010101000000-000000000000
 	github.com/lsong98sh/chonkpilot-framework/host v0.0.0
 	github.com/lsong98sh/chonkpilot-util v0.0.0
@@ -71,6 +72,8 @@ replace github.com/lsong98sh/chonkpilot-agent => ../../../libs/agent
 
 // M-P2.1：新运行时（agent/src）作为 data/agentstore 的依赖，开发期本地 replace。
 replace github.com/lsong98sh/chonkpilot-agent/agent => ../../../libs/agent/agent/src
+
+replace github.com/lsong98sh/chonkpilot-agent/flow => ../../../libs/agent/flow
 
 replace github.com/lsong98sh/chonkpilot-agent/chat => ../../../libs/agent/chat/src
 

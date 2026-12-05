@@ -37,6 +37,8 @@ type DB struct {
 	path  string
 	layer Layer
 	b     *bolt.DB
+	sql   *sqlDB
+	scope Scope
 }
 
 // Open 打开/创建一层 chonkpilot.db（建桶）。
@@ -49,6 +51,13 @@ func Open(path string) (*DB, error) {
 func OpenLayer(path string, layer Layer) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
+	}
+	if sqlDriverEnabled() {
+		s, err := openSQL(path, layer)
+		if err != nil {
+			return nil, err
+		}
+		return &DB{path: path, layer: layer, sql: s, scope: Scope{Layer: layer}}, nil
 	}
 	b, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: BoltOpenTimeout})
 	if err != nil {
@@ -72,6 +81,9 @@ func (db *DB) Table(name string) *Table {
 
 // HasBucket 报告桶是否已存在（只读；诊断与测试用）。
 func (db *DB) HasBucket(name string) bool {
+	if db.sql != nil {
+		return db.sql.hasTable(name)
+	}
 	found := false
 	_ = db.b.View(func(tx *bolt.Tx) error {
 		found = tx.Bucket([]byte(name)) != nil
@@ -87,7 +99,37 @@ func (db *DB) Layer() Layer { return db.layer }
 func (db *DB) Path() string { return db.path }
 
 // Close 关闭 db。
-func (db *DB) Close() error { return db.b.Close() }
+func (db *DB) Close() error {
+	if db.sql != nil {
+		return db.sql.close()
+	}
+	return db.b.Close()
+}
+
+// scopeKey 返回本连接使用的 SQL scope_key。
+//
+// 分库模式（默认）：物理文件已是隔离单位，行统一用 "root"，使「复制库/fork」无需重写 scope；
+// 合库模式：按 Scope 区分（dialog/plugin/user/project）。bbolt 不使用。
+func (db *DB) scopeKey() string {
+	if db.sql != nil && sqlMode() != "merged" {
+		return "root"
+	}
+	return db.scope.Key()
+}
+
+// IsSQL 报告当前 DB 是否由 SQL backend 提供（供上层缓存/诊断分派）。
+func (db *DB) IsSQL() bool { return db != nil && db.sql != nil }
+
+// withScope 返回共享同一 backend、但绑定不同逻辑 scope 的轻量句柄（仅 SQL 合库模式需要）。
+// bbolt 的物理库本身就是隔离单位，直接返回原句柄。
+func (db *DB) withScope(s Scope) *DB {
+	if db.sql == nil || db.scope == s {
+		return db
+	}
+	cp := *db
+	cp.scope = s
+	return &cp
+}
 
 // ensureBucket 事务内确保桶存在。
 func ensureBucket(tx *bolt.Tx, name string) error {
@@ -172,6 +214,10 @@ func PrjUsrDBPath(workDir, dataDir string) string {
 //
 // 文件名（非子目录）承载 hex(dialog_id)，一库装整棵会话树（主 session + 全部子会话）。
 func DialogDBPath(prjUsrDBPath, dialogID string) string {
+	// SQL 合库模式：没有 per-dialog 文件；返回共享用户库路径（调用方 os.Stat/诊断不会误判缺失）。
+	if IsSQLMerged() {
+		return prjUsrDBPath
+	}
 	return filepath.Join(filepath.Dir(prjUsrDBPath), "dialogs", "dialog-"+hex.EncodeToString([]byte(dialogID))+".db")
 }
 

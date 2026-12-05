@@ -305,6 +305,34 @@
     }
   },
   "fieldDictionary": {
+    "exclude_turn_ids": {
+      "type": "array",
+      "desc": "排除的轮次 id 列表（启动清理跳过本进程正在运行的轮次及其非终态工具对，防止误伤并发会话/恢复中的轮次）"
+    },
+    "resumable": {
+      "type": "bool",
+      "desc": "会话末轮是否可恢复（异常中断且有被中断的工具；用户主动取消为 false）"
+    },
+    "running": {
+      "type": "bool",
+      "desc": "该会话当前是否有运行中的轮次（真=不可恢复/无需恢复）"
+    },
+    "repaired": {
+      "type": "bool",
+      "desc": "本次查询是否就地修复了崩溃遗留的 running 轮次与遗留 tool_pair"
+    },
+    "tool_count": {
+      "type": "int",
+      "desc": "可恢复轮次内被中断的工具数（恢复预演需处理的工具对数量）"
+    },
+    "resume_phase": {
+      "type": "string",
+      "desc": "恢复进度阶段（started/tools/llm/error）"
+    },
+    "processed": {
+      "type": "int",
+      "desc": "进度：已处理的项数（配合 total 表达 processed/total）"
+    },
     "accepted": {
       "type": "bool",
       "desc": "受理确认"
@@ -1694,7 +1722,11 @@
     },
     "tab_key": {
       "type": "string",
-      "desc": "页签稳定 key：视图页签 `viewKey|instanceKey`；子布局页签 `layout:<layoutId>`"
+      "desc": "页签稳定 key：可读 id 页签 `tab:<tabId>`；视图页签 `viewKey|instanceKey`；子布局页签 `layout:<layoutId>`"
+    },
+    "tab_id": {
+      "type": "string",
+      "desc": "页签身份 id：配置的可读 id（布局文档 tab.tabId，如 project-view；整个布局文档内唯一）；自由容器运行期装入的页签为运行时生成 id（tab_N）"
     },
     "view_key": {
       "type": "string",
@@ -4843,7 +4875,20 @@
       "topic": "data-session-cleanup-stale",
       "face": "data",
       "direction": "client->data",
-      "payload": {},
+      "payload": {
+        "dialog_id": {
+          "type": "string",
+          "required": false
+        },
+        "turn_id": {
+          "type": "string",
+          "required": false
+        },
+        "exclude_turn_ids": {
+          "type": "array",
+          "required": false
+        }
+      },
       "result": {
         "ok": {
           "type": "bool",
@@ -6213,6 +6258,112 @@
       }
     },
     {
+      "topic": "llm-resume-status",
+      "face": "server",
+      "direction": "client->server",
+      "busTopic": "session-resume-status",
+      "payload": {
+        "instance_id": {
+          "type": "string",
+          "required": false
+        },
+        "session": {
+          "type": "string",
+          "required": true
+        },
+        "dialog_id": {
+          "type": "string",
+          "required": false
+        },
+        "work_dir": {
+          "type": "string",
+          "required": false
+        },
+        "data_dir": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "result": {
+        "ok": {
+          "type": "bool",
+          "required": true
+        },
+        "resumable": {
+          "type": "bool",
+          "required": true
+        },
+        "running": {
+          "type": "bool",
+          "required": false
+        },
+        "turn": {
+          "type": "string",
+          "required": false
+        },
+        "reason": {
+          "type": "string",
+          "required": false
+        },
+        "tool_count": {
+          "type": "int",
+          "required": false
+        },
+        "repaired": {
+          "type": "bool",
+          "required": false
+        }
+      },
+      "notes": "**2026-12-01 新增**：恢复可用性查询（主会话打开会话/历史加载后由前端询问）。服务端权威判定：会话无运行轮次、末轮 `status=interrupted` 且 `finish_reason != cancelled`（用户主动取消不可恢复）、且该轮存在 >=1 个 `interrupted/pending/running/provisional` 工具对（纯推理中断走「继续」，不给恢复）。崩溃遗留 `running` 会**定向修复**该轮（running→interrupted + 本轮遗留 tool_pair→interrupted，不扫其它轮次），`repaired=true`。`reason` = not_main_session / user_cancelled / reasoning_only / no_turn。"
+    },
+    {
+      "topic": "llm-resume",
+      "face": "server",
+      "direction": "client->server",
+      "busTopic": "session-resume",
+      "payload": {
+        "instance_id": {
+          "type": "string",
+          "required": false
+        },
+        "session": {
+          "type": "string",
+          "required": true
+        },
+        "turn": {
+          "type": "string",
+          "required": false
+        },
+        "dialog_id": {
+          "type": "string",
+          "required": false
+        },
+        "work_dir": {
+          "type": "string",
+          "required": false
+        },
+        "data_dir": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "result": {
+        "accepted": {
+          "type": "bool",
+          "required": true
+        },
+        "turn": {
+          "type": "string",
+          "required": false
+        },
+        "error": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "notes": "**2026-12-01 新增**：恢复（resume ≠ continue）。仅主会话、异常中断（断网/强制退出/abort）、末轮 `finish_reason != cancelled`、且存在被中断工具时可受理；受理后**异步**预演：只读工具（gateway `_meta.read_only`）按原参数自动重跑并回填结果；非只读工具不重跑，结果改写为「已中断，结果未知，请按需重试」；随后复用原 turn（置 running）+ 注入 `Kind=resume` 用户消息驱动 LLM 续跑。多会话各自【恢复】，不批量。用户主动取消不可恢复（但可用「继续」）。"
+    },
+    {
       "topic": "ask-user-reply",
       "face": "server",
       "direction": "client->server",
@@ -6830,6 +6981,42 @@
           "required": true
         }
       }
+    },
+    {
+      "topic": "session-resume-progress",
+      "face": "server",
+      "direction": "server->client",
+      "event": {
+        "instance_id": {
+          "type": "string",
+          "required": true
+        },
+        "session": {
+          "type": "string",
+          "required": true
+        },
+        "turn": {
+          "type": "string",
+          "required": true
+        },
+        "resume_phase": {
+          "type": "string",
+          "required": true
+        },
+        "processed": {
+          "type": "int",
+          "required": false
+        },
+        "total": {
+          "type": "int",
+          "required": false
+        },
+        "error": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "notes": "**2026-12-01 新增**：恢复进度（前端横幅显示「正在恢复 n/N」；长工具预演不得静默等待）。`resume_phase` = started（预演开始）/ tools（工具逐项完成）/ llm（预演完成，LLM 续跑）/ error（恢复失败，横幅保留可重试）。"
     },
     {
       "topic": "session-interrupted",
@@ -8555,9 +8742,13 @@
       "topic": "layout-tab-activate",
       "face": "frontend-local",
       "direction": "frontend-local",
-      "notes": "layout v10：激活某个 tab 容器里的页签。leaf_id = 区域 id；定位方式三选一：tab_key（稳定 key）> view_key + instance_key / layout_id > index。作用域 = 同项目跨窗口（instance）。",
+      "notes": "layout v10：激活某个 tab 容器里的页签。leaf_id = 区域 id；定位方式四选一：tab_id（可读页签 id）> tab_key（稳定 key）> view_key + instance_key / layout_id > index。作用域 = 同项目跨窗口（instance）。",
       "payload": {
         "leaf_id": {
+          "type": "string",
+          "required": false
+        },
+        "tab_id": {
           "type": "string",
           "required": false
         },
@@ -8627,9 +8818,13 @@
       "topic": "layout-tab-close",
       "face": "frontend-local",
       "direction": "frontend-local",
-      "notes": "layout v10：关闭页签。mode = this|left|right|others|all（缺省 this）；tab_key 省略且 mode=this 时关闭当前激活页签。固定容器按配置删除，自由容器改运行时标签。",
+      "notes": "layout v10：关闭页签。mode = this|left|right|others|all（缺省 this）；tab_id（可读页签 id）/ tab_key 省略且 mode=this 时关闭当前激活页签。固定容器按配置删除，自由容器改运行时标签。",
       "payload": {
         "leaf_id": {
+          "type": "string",
+          "required": false
+        },
+        "tab_id": {
           "type": "string",
           "required": false
         },
@@ -8773,7 +8968,7 @@
       "topic": "layout-state",
       "face": "frontend-local",
       "direction": "frontend-local",
-      "notes": "layout v10：布局运行态变化事件（布局 → 外部观察者）。kind = active-tab|area-visible|drawer|layout-applied；其余字段随 kind。作用域 = 同项目跨窗口（instance）。",
+      "notes": "layout v10：布局运行态变化事件（布局 → 外部观察者）。kind = active-tab|area-visible|drawer|layout-applied；其余字段随 kind（active-tab 含 tab_id / tab_key 与内容身份 view_key + instance_key 或 layout_id）。作用域 = 同项目跨窗口（instance）。",
       "payload": {
         "kind": {
           "type": "string",
@@ -8784,6 +8979,10 @@
           "required": false
         },
         "leaf_id": {
+          "type": "string",
+          "required": false
+        },
+        "tab_id": {
           "type": "string",
           "required": false
         },

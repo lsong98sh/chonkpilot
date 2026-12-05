@@ -67,8 +67,9 @@ func (s *Service) sessionEnsureProvisionDialog(prj *data.DB, req facade.SessionE
 	}
 	release()
 
-	// 目录行（尽力双写；缺失才补，已存在不覆盖既有 title/kind）。
-	if _, exists, err := sessionstore.GetDialog(prj, dialogID); err == nil && !exists {
+	// 目录行（尽力双写；缺失才补；合库模式的 OpenDialog 会先写一条 main_session_id 为空的
+	// 标记行，此时必须用真实主会话元数据覆盖，否则列表/按 session_id 反查会缺主会话）。
+	if row, exists, err := sessionstore.GetDialog(prj, dialogID); err == nil && (!exists || row.MainSessionID == "") {
 		kind := req.Kind
 		if kind == "" {
 			kind = sessionstore.DialogKindMain

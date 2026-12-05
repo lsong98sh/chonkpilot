@@ -402,18 +402,26 @@ func OpenShared(path string) (*DB, func(), error) {
 }
 
 // OpenSharedLayer 同 OpenShared，但以指定层打开（层标识写入 DB 元信息，供诊断）。
+func OpenSharedLayer(path string, layer Layer) (*DB, func(), error) {
+	return openSharedLayer(path, layer, Scope{Layer: layer})
+}
+
+// openSharedLayer 在路径缓存之上绑定逻辑 Scope。
+//
+// 缓存键仍是**最终路径**：SQL 合库模式下多个 dialog 共享同一物理库/连接池，
+// 返回的只是共享同一 sqlDB 的轻量 DB 句柄（scope 不同）；bbolt 模式下 scope 不参与。
 //
 // 锁范围（性能）：storeMu 只覆盖 map 查/占位；`bbolt.Open`（含 3s 锁等待）在**锁外**执行，
 // 并以 per-path 单飞锁保证同路径并发只打开一次 —— 某层被外部进程占锁时，
 // 不会阻塞其他路径的打开/解析（原实现全程持 storeMu，会把整个进程内所有 instance 的
 // DB 打开串行化并阻塞至超时）。
-func OpenSharedLayer(path string, layer Layer) (*DB, func(), error) {
+func openSharedLayer(path string, layer Layer, scope Scope) (*DB, func(), error) {
 	// 快路径：已缓存 → 仅计数（lock-内极短）。
 	storeMu.Lock()
 	if s, ok := shared[path]; ok {
 		s.refs++
 		storeMu.Unlock()
-		return s.db, releaseOnce(path, s), nil
+		return s.db.withScope(scope), releaseOnce(path, s), nil
 	}
 	// 取该路径的单飞锁（不存在则建）并计入引用；refs>0 期间条目不会被回收。
 	pl := openLocks[path]
@@ -440,7 +448,7 @@ func OpenSharedLayer(path string, layer Layer) (*DB, func(), error) {
 	if s, ok := shared[path]; ok {
 		s.refs++
 		storeMu.Unlock()
-		return s.db, releaseOnce(path, s), nil
+		return s.db.withScope(scope), releaseOnce(path, s), nil
 	}
 	storeMu.Unlock()
 
@@ -452,7 +460,7 @@ func OpenSharedLayer(path string, layer Layer) (*DB, func(), error) {
 	storeMu.Lock()
 	shared[path] = s
 	storeMu.Unlock()
-	return db, releaseOnce(path, s), nil
+	return db.withScope(scope), releaseOnce(path, s), nil
 }
 
 // releaseOnce 返回幂等的 Release 闭包（计数归零 → Close + 移除缓存）。

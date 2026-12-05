@@ -148,30 +148,22 @@
         <slot name="controls" />
       </div>
       <div class="input-actions-right">
-        <template v-if="loading">
-          <Button
-            type="danger"
-            @click="$emit('cancel')"
-          >
-            {{ $t('common.cancel') }}
-          </Button>
-          <Button
-            type="primary"
-            :disabled="!canSend"
-            @click="handleQueue"
-          >
-            {{ $t('chat.queue') }}
-          </Button>
-        </template>
-        <template v-else>
-          <Button
-            type="primary"
-            :disabled="!canSend"
-            v-mq:[EventNames.chatSend].click
-          >
-            {{ $t('common.send') }}
-          </Button>
-        </template>
+        <!-- 发送 / 取消 = 同一个圆形图标按钮（位置重叠，不再并排两个按钮；2026-12-01）：
+             有内容 → 发送（忙碌时按发送 = 入队，MessageList 按 isLoading 路由）；
+             无内容 + 会话有任务 → 取消（红底白方块）；
+             无内容 + 无任务 → 发送（蓝灰底，禁用）。 -->
+        <button
+          type="button"
+          class="chat-action"
+          :class="chatAction === 'cancel' ? 'is-cancel' : canSend ? 'is-send' : 'is-send is-idle'"
+          :data-chat-action="chatAction"
+          :title="chatActionTitle"
+          :aria-label="chatActionTitle"
+          :disabled="chatAction === 'send' && !canSend"
+          @click="onChatAction"
+        >
+          <Icon :name="chatAction === 'cancel' ? 'stop' : 'arrow-up'" :size="18" />
+        </button>
       </div>
     </div>
   </div>
@@ -207,7 +199,7 @@ const props = defineProps({
   usage: { type: Object, default: null },
 })
 
-const emit = defineEmits(['send', 'cancel', 'queue', 'open-config'])
+const emit = defineEmits(['send', 'cancel', 'open-config'])
 
 // 富文本状态：text = 纯文本视图（innerText 同步）；attachments = 附件（图片/文件，含上传中）
 const text = ref('')
@@ -256,8 +248,24 @@ const hasPromptContent = computed(() => !!(selectedPrompt.value && String(select
 // INPUTVAL-1：单条消息上限（按 Unicode 码点，与后端 maxChatInputChars 同口径）。
 const overLimit = computed(() => charLen(text.value) > MAX_CHAT_CHARS)
 const limitText = computed(() => t('fieldRules.messageTooLong', { len: charLen(text.value), max: MAX_CHAT_CHARS }))
-const canSend = computed(() => !overLimit.value && !uploading.value &&
-  !!(text.value.trim() || attachments.value.length || hasPromptContent.value))
+/** 是否已有可发送内容（文本 / 附件 / 已选 prompt）——决定发送/取消图标互斥态 */
+const hasContent = computed(() => !!(text.value.trim() || attachments.value.length || hasPromptContent.value))
+const canSend = computed(() => !overLimit.value && !uploading.value && hasContent.value)
+
+/**
+ * 单一动作按钮（2026-12-01）：
+ *   有内容 → send（忙碌时发送 = 入队）；无内容 + 会话有任务 → cancel；无内容 + 空闲 → send（禁用态）。
+ */
+const chatAction = computed(() => (hasContent.value || !props.loading ? 'send' : 'cancel'))
+const chatActionTitle = computed(() => t(chatAction.value === 'cancel' ? 'common.cancel' : 'common.send'))
+
+function onChatAction() {
+  if (chatAction.value === 'cancel') {
+    emit('cancel')
+    return
+  }
+  handleSend()
+}
 
 // 摘要条展示**第一条** inbox 项（按服务端 created_at 升序，由 syncInbox 保序）。
 const firstInboxItem = computed(() => props.queueItems[0] || null)
@@ -329,24 +337,17 @@ function serialize() {
 }
 
 // 忙碌（loading）时不拦截：消息先入发送队列（MessageList onMessageSend → useSendQueue），
-// turn 结束后由 drainQueue 自动发送（§3.4.1 send 按钮始终有效）。
+// turn 结束后由 drainQueue 自动发送（§3.4.1 发送键在忙碌态仍可用 = 自动入队，2026-12-01）。
 function handleSend() {
   if (!canSend.value) return
   emit('send', serialize())
   clearEdit()
 }
 
-// 忙碌（loading）时显示【入队】：序列化内容 → 清空 → emit queue。
-function handleQueue() {
-  if (!canSend.value) return
-  emit('queue', serialize())
-  clearEdit()
-}
-
 function clearEdit() {
   text.value = ''
   attachments.value = []
-  removePrompt() // 已选 prompt 为**一次性注入**（内容已并入本次 user 消息）→ 发送/入队后清空
+  removePrompt() // 已选 prompt 为**一次性注入**（内容已并入本次 user 消息）→ 发送后清空
   if (editRef.value) editRef.value.innerHTML = ''
   nextTick(() => autoResize())
 }
@@ -860,6 +861,50 @@ onUnmounted(() => {
   /* 换行到第二行时仍靠右（左组占据首行）；且不因 flex 收缩而挤压发送键 */
   margin-left: auto;
   flex-shrink: 0;
+}
+
+/* 发送 / 取消：同一个圆形图标按钮（2026-12-01）。
+   发送 = 蓝底白色 ↑（箭头 + 竖线）；取消 = 红底白色方块（stop 为实心矩形）；
+   空闲空内容 = 蓝灰底（禁用观感）。 */
+.chat-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  color: #fff;
+  background: var(--accent, #409eff);
+  cursor: pointer;
+  flex: none;
+  transition: background 0.15s ease, filter 0.15s ease;
+}
+
+.chat-action.is-send:hover:not(:disabled) {
+  filter: brightness(1.07);
+}
+
+.chat-action.is-send.is-idle,
+.chat-action.is-send:disabled {
+  /* 蓝灰：避免「有内容可发」与「空内容」共用高饱和主色 */
+  background: color-mix(in srgb, var(--accent, #409eff) 34%, #8b98a5);
+  color: #fff;
+  cursor: default;
+  filter: none;
+}
+
+.chat-action.is-cancel {
+  background: var(--danger, #dc3545);
+}
+
+.chat-action.is-cancel:hover {
+  filter: brightness(1.08);
+}
+
+.chat-action :deep(svg) {
+  display: block;
 }
 
 /* INBOX 摘要条（输入框上方一行；点击向上弹出全量列表） */

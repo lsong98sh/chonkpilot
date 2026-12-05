@@ -351,7 +351,10 @@
             :empty-text="
               kind === 'fixed-tabs' ? '固定 tab 容器至少需要一个标签页。' : '（可留空：运行期由命令装入 view）'
             "
+            :bar-commands="node.tabBarCommands ?? []"
+            show-bar-commands
             @change="onTabs"
+            @bar-commands-change="onBarCommands"
           />
         </div>
 
@@ -496,6 +499,7 @@ import {
   setNodeLayoutRef,
   setAreaTabLabelMode,
   setAreaLazyTabs,
+  setAreaTabBarCommands,
 } from '../../stores/actions'
 
 const config = useConfigStore()
@@ -663,6 +667,10 @@ function onKey(e) {
 
 function onTabs(next) {
   if (node.value) setAreaTabs(node.value.id, next)
+}
+
+function onBarCommands(next) {
+  if (node.value) setAreaTabBarCommands(node.value.id, next)
 }
 </script>
 

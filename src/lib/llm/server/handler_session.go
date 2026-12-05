@@ -209,7 +209,7 @@ func (s *Server) serveLLMStart(v *mq.Value, req StartReq, resetNextRun bool) err
 		// interrupted，扫描只用于留痕 / 计数，失效应答由 ask_id 回查兜底）。
 		s.scanPendingAsks(req.InstanceID)
 		store := s.newSessionStore(req.InstanceID, scope)
-		if err := store.CleanupStaleTurns(); err != nil {
+		if err := store.CleanupStaleTurnsExcept(s.liveTurnIDs(req.InstanceID)); err != nil {
 			// B-41：失败须留痕且**撤销占位** → 下次使用重试（原先吞错 + 提前置位 → 永不重试）。
 			logf("[chonkpilot-server] CleanupStaleTurns failed (instance=%s): %v\n", req.InstanceID, err)
 			s.mu.Lock()
@@ -439,10 +439,23 @@ func (s *Server) onLLMCancel(_ context.Context, _ string, v *mq.Value) error {
 	if tc == nil && req.Turn == "" && req.Session != "" {
 		tc = s.turnBySessionLocked(req.InstanceID, req.Session)
 	}
+	// 恢复预演（llm-resume 已受理、turnCtx 尚未建立）：取消句柄与运行轮分开命中。
+	guard := s.resumeCancels[s.runKey(req.InstanceID, req.Session)]
 	matched := tc != nil && tc.req.Session == req.Session
 	busyTurns := len(s.turns)
 	s.mu.Unlock()
+	if guard != nil {
+		// 预演停 + 标记 aborted（过渡期二次确认见 runResume）；若已建轮则继续走下方常规取消。
+		guard.aborted.Store(true)
+		guard.cancel()
+	}
 	if !matched {
+		if guard != nil {
+			logf("[llm-cancel] preflight resume cancelled instance=%s session=%s turn=%s\n",
+				req.InstanceID, req.Session, req.Turn)
+			v.Result = map[string]any{"cancelled": true, "turn": req.Turn}
+			return nil
+		}
 		logf("[llm-cancel] no running turn for instance=%s session=%s turn=%s (busy turns=%d)\n",
 			req.InstanceID, req.Session, req.Turn, busyTurns)
 		v.Result = map[string]any{"cancelled": false, "turn": req.Turn}
@@ -520,7 +533,10 @@ func (s *Server) onLLMCancel(_ context.Context, _ string, v *mq.Value) error {
 	// 注意：这里**不**在终态落库前调用 gateway CancelTurn —— 终态写入（快照取消息）与
 	// 工具结果落库并发会交错；执行侧取消统一放到 tc.Close() 之后的后台清理，先 cancel ctx
 	// 阻断新结果，再按 turn 兜底取消（工具行终态由各自 worker 处理）。
-	s.complete(tc, "interrupted", "interrupted", "")
+	//
+	// 停止原因（2026-12-01）：用户主动取消落 `finish_reason=cancelled`（status 仍 interrupted，
+	// UI 文案不变）→ 恢复（llm-resume）只认非 cancelled 的中断：取消是用户意图，不提供恢复。
+	s.complete(tc, "interrupted", finishReasonUserCancel, "")
 	tc.Close()
 
 	// ④ 后台清理（执行侧 CancelTurn + 任务树状态 + 层回调）：总预算 5s，超时只留痕。

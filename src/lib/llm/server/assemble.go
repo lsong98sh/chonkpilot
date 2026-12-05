@@ -37,6 +37,14 @@ const (
 // assembleContinueText 自动续写注入的用户消息文本（配合 Kind=assembleContinueKind）。
 const assembleContinueText = session.ContinueText
 
+// assembleResumeText 是恢复续轮（Kind=assembleResumeKind）注入的 user 消息（2026-12-01）：
+// 预演已把只读工具重跑、非只读工具标记为中断；本消息只交代「发生了什么 + 如何继续」，
+// 不复述进度（进度在库内消息里），也不要求盲目重试不可逆操作。
+const assembleResumeText = "系统恢复：上一轮执行被异常中断（断网 / 进程退出），" +
+	"上下文与已完成的结果均已保留。只读工具已按原参数自动重跑；非只读工具的结果标记为" +
+	"「已中断，结果未知」。请核对当前进度后继续完成任务：需要时重试被中断的非只读工具" +
+	"（不可逆操作请先确认状态，不要盲目重复），不要重做已经完成的工作。"
+
 // compressTriggerTokensKey 是项目级「压缩触发阈值（tokens）」键：
 // 0 / 缺省 = 自动（最大上下文的 70%）；>0 = 显式阈值。
 const compressTriggerTokensKey = "compress_trigger_tokens"

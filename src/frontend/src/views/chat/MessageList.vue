@@ -113,6 +113,7 @@ import { sessionDialogOf } from '../../api/session'
 import {
   publishLLMContinue,
   publishInboxAdd, listInbox, discardInbox, promoteInbox, revertInbox,
+  getResumeStatus, publishResume,
 } from '../../api/chat'
 import { sendQueue } from '../../composables/useSendQueue'
 import { useTaskView } from '../../composables/useTaskView'
@@ -220,6 +221,19 @@ const notifyTurn = ref(false)
 // 最后一条可工具重试的 tool_pair（仅 interrupted；cancelled 走轮次级「继续」）：
 // 底部"重试"按钮的目标（重跑该工具）。通知轮整体不提供重试。
 const lastInterruptedPair = computed(() => findRetryableToolPair(messages.value, notifyTurn.value))
+
+// ── 恢复（resume ≠ continue，2026-12-01）──
+// 仅异常中断（断网/强制退出/abort）且有被中断工具的主会话提供「恢复」；用户主动取消不可恢复
+// （纯推理中断走「继续」）。判定由服务端权威给出（llm-resume-status），前端只展示与触发。
+const resumeAvailable = ref(false)   // 横幅可见（可点击）
+const resumeState = ref('idle')      // idle | running（预演/续跑中）
+const resumeTurnId = ref('')
+const resumeReason = ref('')
+const resumeProcessed = ref(0)
+const resumeTotal = ref(0)
+const resumePhase = ref('')      // started | tools | llm | error（进度文案用）
+let resumeStatusSeq = 0
+let unsubResumeProgress = null
 
 // ── 虚拟滚动 / 窗口化渲染（2026-10-11）──
 // 仅 messages.length > VIRTUALIZE_THRESHOLD 时启用（纯逻辑见 utils/virtualWindow.js）：
@@ -791,6 +805,98 @@ function assessContinueState() {
   showContinue.value = lastTurnIncomplete(messages.value)
 }
 
+// 恢复状态查询（仅主会话、非加载中）：服务端在查询时顺带定向修复崩溃遗留的 running 轮次。
+// 会话切换/历史加载后必查一次（重启后 running → interrupted 的就地修复）；轮次终态为
+// interrupted 时再查（恢复失败/再次中断 → 横幅恢复显示）。其余终态不查（省一次库读）。
+function resetResumeState() {
+  resumeAvailable.value = false
+  resumeState.value = 'idle'
+  resumeTurnId.value = ''
+  resumeReason.value = ''
+  resumeProcessed.value = 0
+  resumeTotal.value = 0
+  resumePhase.value = ''
+}
+
+async function refreshResumeStatus() {
+  if (props.viewer) return
+  const sid = activeSessionId.value || props.sessionId
+  if (!sid || isLoading.value || resumeState.value === 'running') return
+  const seq = ++resumeStatusSeq
+  let r = null
+  try {
+    r = await getResumeStatus(sid, resolveDialogId() || sessionDialogOf(sid), props.workDir, props.dataDir)
+  } catch (e) {
+    r = null
+  }
+  if (seq !== resumeStatusSeq) return
+  if (!r || (r.ok === false)) {
+    resumeAvailable.value = false
+    return
+  }
+  resumeReason.value = r.reason || ''
+  resumeTurnId.value = r.turn || ''
+  resumeAvailable.value = !!r.resumable
+}
+
+// 「恢复」点击：受理后服务端异步预演（进度经 session-resume-progress）+ 同 turn 续跑；
+// 本地进入 busy（可取消），终态仍由 llm-complete 收口。
+async function resumeSession() {
+  if (resumeState.value === 'running' || isLoading.value) return
+  const sid = activeSessionId.value || props.sessionId
+  if (!sid) return
+  resumeAvailable.value = false
+  resumeState.value = 'running'
+  resumeProcessed.value = 0
+  resumeTotal.value = 0
+  resumePhase.value = 'started'
+  currentTurnId.value = resumeTurnId.value || null
+  isLoading.value = true
+  lastTurnCanceled.value = false
+  userCanceled = false
+  turnOutcome.value = ''
+  resetTurnInterruptState(turnInterruptState)
+  interruptedLocally.value = false
+  showContinue.value = false
+  emptyReplyHint.value = false
+  showPending('processing')
+  let r = null
+  try {
+    r = await publishResume(sid, resumeTurnId.value, resolveDialogId() || sessionDialogOf(sid), props.workDir, props.dataDir)
+  } catch (e) {
+    r = null
+  }
+  if (!r || r.accepted === false) {
+    // 未受理（不可恢复 / 忙 / 后端不可达）：收起 busy + 提示；横幅状态以服务端为准重查。
+    resumeState.value = 'idle'
+    isLoading.value = false
+    hidePending()
+    handleError({ message: (r && r.error) || 'resume rejected' })
+    refreshResumeStatus()
+    return
+  }
+  if (r.turn) {
+    resumeTurnId.value = r.turn
+    currentTurnId.value = r.turn
+  }
+}
+
+// 恢复进度：预演逐项完成（processed/total）；error 阶段 → 交 llm-complete 收口。
+function onResumeProgress(d) {
+  if (props.viewer || !d) return
+  const sid = activeSessionId.value || props.sessionId
+  if (sid && d.session && d.session !== sid) return
+  if (resumeState.value !== 'running') return
+  if (d.resume_phase) resumePhase.value = d.resume_phase
+  if (typeof d.processed === 'number') resumeProcessed.value = d.processed
+  if (typeof d.total === 'number') resumeTotal.value = d.total
+  // 预演失败/取消：交 llm-complete 收口（清 busy）；非取消原因给出可见错误（不静默）。
+  if (d.resume_phase === 'error') {
+    resumeState.value = 'idle'
+    if (d.error && d.error !== 'cancelled') handleError({ message: d.error })
+  }
+}
+
 // 同轮次继续的目标 turn id：优先内存记录的最近一轮（实时 turn，doSend 写入），
 // 回退已加载 turns 列表末项（重启恢复后由 DB 历史带回）。为空 = 由后端按 session 解析。
 function continueTurnId() {
@@ -958,8 +1064,11 @@ async function onSessionChanged({ session_id }) {
     await refreshInbox() // 切会话：拉回该会话 pending inbox（重启/切换后队列可见）
     // 切换期间已收到当前会话终态 → 事件结论优先，不用历史覆盖（见 terminalSeq 注释）
     if (terminalSeq === seqAtSwitch) await assessContinueState()
+    resetResumeState()
+    refreshResumeStatus()
   } else {
     showContinue.value = false
+    resetResumeState()
   }
 }
 
@@ -1553,6 +1662,16 @@ function onLlmComplete(d) {
     // （Error 气泡带 content 会让 lastTurnIncomplete 启发式误判为"有输出"，需强制置位）。
     if (wasError && !autoRetry) showContinue.value = true
   }
+  // 恢复（resume）轮收口：预演/续跑结束 → 退出 running；再次中断（或仍是异常中断）→
+  // 重查横幅（完成 / 用户取消 → 服务端返回不可恢复，横幅不再出现）。
+  const wasResuming = resumeState.value === 'running'
+  if (wasResuming) {
+    resumeState.value = 'idle'
+    resumeProcessed.value = 0
+    resumeTotal.value = 0
+    resumePhase.value = ''
+  }
+  if (wasResuming || wasInterrupted) refreshResumeStatus()
 }
 
 // ── Lifecycle ──
@@ -1587,6 +1706,8 @@ onMounted(async () => {
   })
   // LLM 域事件（server 协议）：llm-complete 终结（drain）
   unsubLlmComplete = mq.on(EventNames.llmComplete, onLlmComplete)
+  // 恢复预演进度（session-resume-progress：started/tools/llm/error）
+  unsubResumeProgress = mq.on(EventNames.sessionResumeProgress, onResumeProgress)
   // llm-error：分类兜底（llm-complete.retryable 优先；此订阅承接旧载荷/手工注入事件）
   unsubLlmError = mq.on(EventNames.llmError, onLlmError)
   // 工具重试（interrupted → 直接重跑）+ tool-pair 终态更新
@@ -1634,6 +1755,7 @@ onMounted(async () => {
     pruneItemHeights() // 整体重载后淘汰旧 msg.id 高度缓存条目
     await refreshInbox() // 重启拉回：pending inbox（默认不自动发送，仅显示队列）
     await assessContinueState()
+    refreshResumeStatus() // 重启：定向修复崩溃遗留 running，并给出【恢复】横幅
   }
 
   // 窗口化：记录视口高度并随容器尺寸变化更新（ResizeObserver；不引入 watch）
@@ -1676,6 +1798,7 @@ onUnmounted(() => {
   if (unsubToolTimeout) unsubToolTimeout()
   if (unsubQueueAction) unsubQueueAction()
   if (unsubInboxChanged) unsubInboxChanged()
+  if (unsubResumeProgress) unsubResumeProgress()
   if (unsubChatContinue) unsubChatContinue()
   persistentUnsubs.forEach(fn => { try { fn() } catch (e) { console.error('[MessageList] persistentUnsubs cleanup error:', e) } })
   persistentUnsubs.length = 0
@@ -1687,7 +1810,7 @@ onUnmounted(() => {
   resetMessages()
 })
 
-defineExpose({ scrollTop, scrollBottom, isLoading, showContinue, turnOutcome, lastInterruptedPair, emptyReplyHint, onRetryToolClick, activeSessionId, currentTurnId, interruptedLocally, scrollToMessage, revealMessage })
+defineExpose({ scrollTop, scrollBottom, isLoading, showContinue, turnOutcome, lastInterruptedPair, emptyReplyHint, onRetryToolClick, activeSessionId, currentTurnId, interruptedLocally, scrollToMessage, revealMessage, resumeAvailable, resumeState, resumePhase, resumeProcessed, resumeTotal, resumeSession })
 </script>
 
 <style scoped>

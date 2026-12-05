@@ -205,6 +205,8 @@
     "validateToolbarDeleted": "{where} references a custom toolbar that has been deleted.",
     "validateMinGtMax": "{where}: minimum {axis} constraint exceeds maximum.",
     "validateFixedTabsEmpty": "{where} is a fixed tab container; at least one tab is required.",
+    "validateTabIdBad": "{where}: tab id \"{tabId}\" is invalid (letters, digits, underscore, dot, hyphen; max 64).",
+    "validateTabIdDup": "{where}: tab id \"{tabId}\" duplicates another tab (must be unique across the whole layout document).",
     "validateNeedVisible": "At least one area must remain visible (cannot save with all hidden).",
     "validateBadPopup": "{where}: invalid popup position.",
     "validatePanelEmpty": "{where} requires at least one content view.",

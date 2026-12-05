@@ -371,6 +371,11 @@ def s_cron_03(env):
 
         sid = "e2e-cron-main"
         c.req("data-session-ensure-session", {"data": {"session_id": sid}})
+        # 让 UI 当前活动会话**不是**通知目标：前端对「当前活动会话」的 cron-complete
+        # 会主动 active-set 清未读（用户已在看），若隔离实例自动选中唯一主会话，
+        # 未读点断言会变成时序 flake。切到空草稿（不触碰数据层）后再建任务。
+        c.mq_emit("session-changed", {"session_id": None})
+        time.sleep(0.3)
         c.mq_on_capture(["tool-notify"])
 
         prompt = "E2E-CRON-AGENT: reply with the marker only"

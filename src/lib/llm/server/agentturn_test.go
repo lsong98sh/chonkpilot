@@ -1,4 +1,4 @@
-// agentTurn 桥的单轮集成测试：Chat(History) + internal/run + chatest 脚本 LLM/工具。
+// agentTurn 桥的单轮集成测试：Chat(History) + flowrun + chatest 脚本 LLM/工具。
 package server
 
 import (
@@ -22,6 +22,65 @@ func newTestAgentTurn(t *testing.T, cfg agentTurnConfig) *agentTurn {
 	}
 	t.Cleanup(turn.Close)
 	return turn
+}
+
+func TestAgentTurnFlowRunnerText(t *testing.T) {
+	deps := chatest.NewDeps("i-flow", "s-flow", "", nil, chatest.Text("flow-reply", "stop"))
+	var assistant []string
+	turn := newTestAgentTurn(t, agentTurnConfig{
+		InstanceID: deps.InstanceID,
+		SessionID:  deps.SessionID,
+		Step:       deps.LLM,
+		Tools:      deps.Tools,
+		OnAssistant: func(m agent.Message) error {
+			assistant = append(assistant, m.Text)
+			return nil
+		},
+	})
+	snap, err := turn.Run(context.Background(), "flow hello")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(snap.Turns) != 1 || snap.Turns[0].Status != agent.TurnComplete {
+		t.Fatalf("turn = %+v", snap.Turns)
+	}
+	if len(assistant) != 1 || assistant[0] != "flow-reply" {
+		t.Fatalf("assistant = %v", assistant)
+	}
+	if len(snap.Messages) != 2 || snap.Messages[1].Text != "flow-reply" {
+		t.Fatalf("messages = %+v", snap.Messages)
+	}
+}
+
+func TestAgentTurnFlowRunnerSyncTool(t *testing.T) {
+	call := chat.ToolCall{ID: "call_flow", Name: "echo", Arguments: `{}`}
+	deps := chatest.NewDeps("i-flow-tool", "s-flow-tool", "", nil,
+		chatest.ToolStep(call), chatest.Text("flow-final", "stop"))
+	deps.Tools.OnCall(call.ID, chat.ToolOutcome{Result: chat.ToolResult{Content: "42"}})
+	var assistant []string
+	turn := newTestAgentTurn(t, agentTurnConfig{
+		InstanceID: deps.InstanceID,
+		SessionID:  deps.SessionID,
+		Step:       deps.LLM,
+		Tools:      deps.Tools,
+		OnAssistant: func(m agent.Message) error {
+			assistant = append(assistant, m.Text)
+			return nil
+		},
+	})
+	snap, err := turn.Run(context.Background(), "flow tool")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(snap.Turns) != 1 || snap.Turns[0].Status != agent.TurnComplete {
+		t.Fatalf("turn = %+v", snap.Turns)
+	}
+	if len(assistant) != 2 || assistant[0] != "" || assistant[1] != "flow-final" {
+		t.Fatalf("assistant = %v", assistant)
+	}
+	if idx := lateTextIndexIn(snap.Messages, "42"); idx < 0 || snap.Messages[idx].Role != agent.RoleTool || snap.Messages[idx].ToolCallID != call.ID {
+		t.Fatalf("tool message = %+v", snap.Messages)
+	}
 }
 
 func TestAgentTurnTextWithHistoryAndDeltas(t *testing.T) {
@@ -164,6 +223,53 @@ func TestAgentTurnToolLoopAndAsyncResult(t *testing.T) {
 			t.Fatalf("async tool message = %+v", res.snap.Messages)
 		}
 	})
+}
+
+func TestAgentTurnFlowRunnerAsyncTool(t *testing.T) {
+	call := chat.ToolCall{ID: "call_flow_async", Name: "slow", Arguments: `{}`}
+	deps := chatest.NewDeps("i-flow-async", "s-flow-async", "", nil,
+		chatest.ToolStep(call), chatest.Text("flow-done", "stop"))
+	deps.Tools.OnCall(call.ID, chat.ToolOutcome{Pending: true})
+	waiting := make(chan struct{})
+	var once sync.Once
+	turn := newTestAgentTurn(t, agentTurnConfig{
+		InstanceID: deps.InstanceID, SessionID: deps.SessionID,
+		Step: deps.LLM, Tools: deps.Tools,
+		OnEvent: func(ev agent.Event) {
+			if ev.Type == agent.EventToolWaiting {
+				once.Do(func() { close(waiting) })
+			}
+		},
+	})
+	done := make(chan struct {
+		snap agent.Snapshot
+		err  error
+	}, 1)
+	go func() {
+		snap, err := turn.Run(context.Background(), "go")
+		done <- struct {
+			snap agent.Snapshot
+			err  error
+		}{snap, err}
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flow turn never reached waiting")
+	}
+	if _, err := turn.SubmitToolResult(call.ID, "flow-late", false); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("Run: %v", res.err)
+	}
+	if got := res.snap.Turns[0].Status; got != agent.TurnComplete {
+		t.Fatalf("status = %s", got)
+	}
+	if idx := lateTextIndexIn(res.snap.Messages, "flow-late"); idx < 0 || res.snap.Messages[idx].ToolCallID != call.ID {
+		t.Fatalf("async tool message = %+v", res.snap.Messages)
+	}
 }
 
 func TestAgentTurnIncompleteAndAssistantPersistError(t *testing.T) {

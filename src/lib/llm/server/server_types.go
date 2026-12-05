@@ -28,6 +28,11 @@ type Options struct {
 	LLMBase  string // OpenAI 兼容 base URL
 	LLMModel string // 默认模型名
 
+	// FlowInsertMode 是工具等待期的插话策略：
+	// safe_point（默认）/ detach / interrupt / cancel。工具是否真正可中断由
+	// 执行池 CancelTool 能力决定，不在声明层伪装。
+	FlowInsertMode string
+
 	// UsrPath usr 层 chonkpilot.db 路径（user_config 用户配置；空 = data.UserPath()）。
 	// 会话/任务树等持久化经总线 persist 数据服务（本包内嵌，同样使用该路径）。
 	UsrPath string
@@ -163,6 +168,9 @@ type Server struct {
 	turnWG          sync.WaitGroup
 	busy            runner.Registry[string] // Key(instance, session) → running turn（同 instance 同 session 互斥）
 	continuePending map[string]bool         // instKey(instance, turn) → 下一个 text-user 以 Kind=continue 注入
+	// resumeCancels 是**恢复预演**（llm-resume 预演阶段，尚未建立 turnCtx）的取消句柄：
+	// 键 = runKey(instance, session)。用户取消命中时先 cancel 预演（不再建轮），随后清理。
+	resumeCancels map[string]*resumeGuard
 	// scopeBySession / scopeByTurn：显式项目作用域（一个窗口多个 workdir 时，运行态键必须带项目，
 	// 否则同名 session 跨项目互斥/串库）。空 map 项 = 未显式指定（沿用 instance 绑定）。
 	scopeMu        sync.RWMutex

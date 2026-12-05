@@ -205,6 +205,8 @@
     "validateToolbarDeleted": "{where}挂载的自定义工具栏已被删除。",
     "validateMinGtMax": "{where}的{axis}约束最小值大于最大值。",
     "validateFixedTabsEmpty": "{where} 是固定 tab 容器，至少需要一个标签页。",
+    "validateTabIdBad": "{where} 的页签 id「{tabId}」不合法（只允许字母/数字/下划线/点/短横线，最长 64）。",
+    "validateTabIdDup": "{where} 的页签 id「{tabId}」与其它页签重复（整个布局文档内必须唯一）。",
     "validateNeedVisible": "至少需要保留一个可见区域（全部隐藏时无法保存）。",
     "validateBadPopup": "{where} 的弹出位置不合法。",
     "validatePanelEmpty": "{where} 至少需要一个内容 view。",

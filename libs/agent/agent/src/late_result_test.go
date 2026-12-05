@@ -46,7 +46,7 @@ func (r *lateResultRunner) inputs() []TurnInput {
 }
 
 // insertEchoRunner 模拟一次可抢占等待：waiting 后收到插话，ack inbox 并把它
-// 作为本轮新增消息回传（与 internal/run 的 turnBuffer.append 一致）。
+// 作为本轮新增消息回传（与执行器的本轮增量一致）。
 type insertEchoRunner struct {
 	once    sync.Once
 	started chan struct{}

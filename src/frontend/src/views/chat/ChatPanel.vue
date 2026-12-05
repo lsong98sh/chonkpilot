@@ -133,6 +133,21 @@
       <span class="llm-fail-text">{{ $t('chat.llm_interrupted') }}</span>
       <button type="button" class="llm-fail-cta" @click="onInterruptedContinue">{{ $t('chat.continue_link') }}</button>
     </div>
+    <!-- 恢复（resume ≠ continue，2026-12-01）：仅异常中断（断网/强制退出）且有被中断的工具的主会话。
+         预演阶段显示 processed/total（长工具不静默等待）；点击 = llm-resume（服务端异步预演 + 同 turn 续跑）。 -->
+    <div v-if="messageListRef?.resumeState === 'running'" class="llm-fail-hint llm-resume-hint">
+      <span class="llm-fail-text">
+        {{ messageListRef?.resumePhase === 'llm'
+          ? $t('chat.resuming_llm')
+          : messageListRef?.resumeTotal
+            ? $t('chat.resuming', { done: messageListRef?.resumeProcessed || 0, total: messageListRef.resumeTotal })
+            : $t('chat.resuming_start') }}
+      </span>
+    </div>
+    <div v-else-if="messageListRef?.resumeAvailable" class="llm-fail-hint llm-resume-hint">
+      <span class="llm-fail-text">{{ $t('chat.resume_hint') }}</span>
+      <button type="button" class="llm-fail-cta" @click="messageListRef?.resumeSession()">{{ $t('chat.resume_action') }}</button>
+    </div>
     <!-- 终态错误：**唯一错误呈现面**（ERRUX-1，2026-10-17）。聊天流内不再渲染错误气泡；
          本提示条 = 摘要（人话分类）+ retry 次数 +「查看错误信息」（展开原始错误全文）+ 可选 CTA。
          终态判据：llm-complete{status:error, retry_wait_ms=0}（中间态走上方 llm-retry）。 -->
@@ -159,7 +174,7 @@
     <!-- 继续/重试操作区（输入区上方，**左对齐**）：turn 未完成 →"继续"（**文本按钮**）；存在中断工具 →"重试"；空回复提示。
          显示条件（A7，2026-09-24 用户口径）：正常回复后不显示 / 会话进行中（isLoading）不显示 —— 仅"需要继续"时出现。 -->
     <div
-      v-if="(messageListRef?.showContinue || messageListRef?.lastInterruptedPair || messageListRef?.emptyReplyHint || turnOutcomeText) && (!messageListRef?.isLoading || messageListRef?.turnOutcome === 'stopping')"
+      v-if="!messageListRef?.resumeAvailable && messageListRef?.resumeState !== 'running' && (messageListRef?.showContinue || messageListRef?.lastInterruptedPair || messageListRef?.emptyReplyHint || turnOutcomeText) && (!messageListRef?.isLoading || messageListRef?.turnOutcome === 'stopping')"
       class="turn-actions"
     >
       <!-- 终态文案：取消 / 断链中断 / 截断 分开表达（不再合并成同一种观感） -->
@@ -192,7 +207,6 @@
       v-if="!subChatReadOnly"
       @send="handleSend"
       @cancel="handleCancel"
-      @queue="handleQueue"
       @open-config="onUsageOpenConfig"
       :loading="isLoading"
       :queue-count="queueCount"
@@ -806,8 +820,7 @@ async function onInterruptedContinue() {
   const txt = String(userConfig.value?.continueText || '继续')
   await handleSend(txt)
 }
-// busy 时无【发送】按钮（只有【取消】【入队】），此入口仅在空闲态可用；
-// 直接 doSend（MessageList onMessageSend → sendChatMessage），不入队。
+// busy 时点同一发送键 → MessageList.onMessageSend 检测 isLoading → 自动入队（不再单独「入队」按钮）。
 async function handleSend(text) {
   if (!text.trim() || isInitializing.value) return
   clearFailHint() // 新一次发送：上一次的失败提示 / 重试进度不再保留（本次若失败会重新提示）
@@ -823,24 +836,6 @@ async function handleSend(text) {
   // Wait for next tick to ensure prop has propagated to MessageList
   await nextTick()
   mq.emit(EventNames.messageSend, buildMessagePayload(sid, text))
-}
-
-// ── 入队（LLM 忙碌时）──
-// 仅前端操作：MessageList onMessageQueue 把文本放入待发队列（不写 DB、不启动 turn、
-// 不显示气泡），等 LLM 结束后由 drain 发送（docs/spec/00-overview/01-端到端数据流.md §5.3）。
-async function handleQueue(text) {
-  if (!text.trim() || isInitializing.value) return
-  clearFailHint() // 同上：新一次发送（入队）清掉上一次的失败提示 / 重试进度
-  const cfgErr = llmConfigReady()
-  if (cfgErr) {
-    message.warning(t(cfgErr))
-    nextTick(() => mq.emit(EventNames.chatQueueRestore, { text }))
-    return
-  }
-  const sid = await ensureSessionId()
-  if (!sid) return
-  await nextTick()
-  mq.emit(EventNames.messageQueue, buildMessagePayload(sid, text))
 }
 
 // S25 前端发送前校验 LLM 配置（35-错误处理与恢复 S25）：
@@ -1359,6 +1354,11 @@ onUnmounted(() => {
 }
 .llm-fail-cta:hover {
   opacity: 0.8;
+}
+/* 恢复横幅：与错误/重试条区分（信息态 = 强调色边框，不是告警态）。 */
+.llm-resume-hint {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface));
 }
 /* ── 可见重试 / 终态错误提示条（RETRY-1 / ERRUX-1，2026-10-17）──
    终态错误条 = 摘要 + retry 次数 +「查看错误信息」+（可选）CTA；原始错误展开占整行（flex-basis:100%）。 */

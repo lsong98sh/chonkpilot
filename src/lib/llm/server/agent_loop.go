@@ -85,10 +85,11 @@ func (tc *turnCtx) runAgentLoop() {
 	tools := &agentRuntimeChatInvoker{tc: tc}
 
 	// 单轮工具循环上限：provider 配置（tc.maxToolIterations）优先，缺省回落宿主默认。
-	// 这是该参数的唯一消费点；内核 Config.MaxSteps 只是库级兜底。
+	// 这是该参数的唯一消费点；flowrun.Config.MaxSteps 是执行器的同口径兜底。
 	maxSteps := effectiveMaxSteps(tc.maxToolIterations)
 
 	turn, err := newAgentTurn(agentTurnConfig{
+		FlowInsertMode:     tc.server.opts.FlowInsertMode,
 		InstanceID:         tc.req.InstanceID,
 		SessionID:          tc.req.Session,
 		History:            history,
@@ -368,7 +369,7 @@ func (tc *turnCtx) finishAgentTurn(status agent.TurnStatus, runErr error, text s
 }
 
 // agentRuntimeChatInvoker 是生产工具派发端口（复用 dispatchToolCall：策略/任务树/落库/
-// 通知同源），以 chat.ToolInvoker 形态交给 agentTurn → agentexec → internal/run。
+// 通知同源），以 chat.ToolInvoker 形态交给 agentTurn → agentexec → flowrun。
 type agentRuntimeChatInvoker struct{ tc *turnCtx }
 
 func (t *agentRuntimeChatInvoker) Dispatch(_ context.Context, call chat.ToolCall) (chat.ToolOutcome, error) {
@@ -388,7 +389,7 @@ func (t *agentRuntimeChatInvoker) Dispatch(_ context.Context, call chat.ToolCall
 	return chat.ToolOutcome{Result: chat.ToolResult{CallID: call.ID, Content: msg.Content}}, nil
 }
 
-// Cancel/Detach 走执行池控制面（internal/run 不调用）。
+// Cancel/Detach 走执行池控制面（flowrun 通过 ToolFlowConfig 回调）。
 func (t *agentRuntimeChatInvoker) Cancel(_ context.Context, instanceID, opID string) (bool, error) {
 	if t.tc == nil || t.tc.server == nil || t.tc.server.execSink == nil || opID == "" {
 		return false, nil

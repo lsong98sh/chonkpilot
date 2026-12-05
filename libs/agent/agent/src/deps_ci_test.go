@@ -1,14 +1,13 @@
 package agent
 
-// P4.3 依赖守卫（CI 级）：agent 内核与 internal/run 必须保持**零外部依赖**。
+// P4.3 依赖守卫（CI 级）：agent 内核必须保持**零外部依赖**。
 //
 // 断言方式：
 //  1. `go list -deps ./...`：整个 agent 模块只允许标准库 + 本模块自身包；
 //     任何带域名的第三方/兄弟模块（chat / session / router / gateway / data / llm /
 //     plugin-framework …）一律失败。
-//  2. `go list -deps .` 与 `go list -deps ./internal/run`：内核与执行器不得反向依赖
-//     公开包装 `runpub`（否则 runpub → internal/run → agent → runpub 的环形边界会被
-//     误引入）；public 包装只允许被宿主/测试引用。
+//  2. `go list -deps .`：内核不得反向依赖公开方言包 `runpub`（避免
+//     runpub → agent 之外的环形边界）；public 包装只允许被宿主/测试引用。
 //
 // `go` 不在 PATH（裁剪的测试环境）→ Skip 并打印原因，不伪造通过。
 
@@ -55,7 +54,7 @@ func TestDepsCIZeroExternal(t *testing.T) {
 }
 
 func TestDepsCICoreDoesNotImportRunpub(t *testing.T) {
-	for _, pkg := range []string{".", "./internal/run"} {
+	for _, pkg := range []string{"."} {
 		for _, dep := range depsList(t, pkg) {
 			if dep == selfModule+"/runpub" {
 				t.Fatalf("%s 不得依赖 runpub（公开包装只能由宿主/测试引用）", pkg)

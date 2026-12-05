@@ -153,6 +153,15 @@
         />
       </div>
       <p class="ce-tip">只允许引用**既有**主题（不得新增 / 修改主题或 payload 形状）。</p>
+      <p class="ce-tip">
+        载荷字符串支持页签模板（执行时求值）：
+        <code v-pre>{{tab_id}}</code> <code v-pre>{{tab_key}}</code>
+        <code v-pre>{{tab_label}}</code> <code v-pre>{{view_key}}</code>
+        <code v-pre>{{instance_key}}</code> <code v-pre>{{layout_id}}</code>
+        <code v-pre>{{active_tab_id}}</code> <code v-pre>{{active_tab_key}}</code>
+        <code v-pre>{{active_view_key}}</code> <code v-pre>{{leaf_id}}</code>
+        <code v-pre>{{leaf_title}}</code>。页签内命令 = 该页签；标签栏常驻命令 = 当前活动页签。
+      </p>
       <p v-if="!model.topic" class="ce-tip warn">未填写主题，保存时会被拦截。</p>
       <p v-if="payloadInvalid" class="ce-tip warn">载荷不是合法 JSON（当前按空对象发送，保存前请修正）。</p>
     </template>

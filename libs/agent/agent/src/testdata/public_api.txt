@@ -91,6 +91,10 @@ const InboxConsumed
 const InboxDiscarded
 const InboxInserted
 const InboxQueued
+const InsertCancel
+const InsertDetach
+const InsertInterrupt
+const InsertSafePoint
 const MemberActive
 const MemberBusy
 const MemberInvited
@@ -180,6 +184,7 @@ const WaitTask
 func CanTransitionTool
 func CancelAbort
 func CancelCooperative
+func DefaultToolMeta
 func DeriveInterruptibility
 func Init
 func Insert
@@ -187,6 +192,7 @@ func MigrateSnapshot
 func NewMemoryStore
 func NewRecordingRunner
 func QueueOnly
+func ResolveCancelMode
 func SplitSnapshot
 func StrictInsert
 func Text
@@ -198,6 +204,7 @@ func WithArtifactSize
 func WithAskAutoAnswer
 func WithEventRetention
 func WithForkScope
+func WithInsertMode
 func WithLLM
 func WithLLMRef
 func WithMode
@@ -328,6 +335,7 @@ type ForkOption
 type ForkPoint
 type InboxItem
 type InboxStatus
+type InsertMode
 type Interruptibility
 type LLMRef
 type Lagged

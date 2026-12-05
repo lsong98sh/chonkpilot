@@ -275,3 +275,35 @@ func TestAgentRuntimePilotKick(t *testing.T) {
 		t.Fatalf("kick 轮消息不符（user=%d assistant=%v）：%+v", userCount, hasAssistant, msgs)
 	}
 }
+
+func TestAgentRuntimePilotFlowText(t *testing.T) {
+	llm := mockLLMServer()
+	defer llm.Close()
+	s := newTestServerWithOptions(t, llm, nil)
+	rec := runEngineTurnCase(t, s, "s-fr-text", "t-fr-text",
+		func(session, turn string, _ *eventLog) { sendTextTurn(s, session, turn, "hello") })
+	if len(rec.msgs) != 2 || !strings.Contains(rec.complete, "status=complete") {
+		t.Fatalf("msgs=%v complete=%s", rec.msgs, rec.complete)
+	}
+}
+
+func TestAgentRuntimePilotFlowAsk(t *testing.T) {
+	llm := mockLLMServer()
+	defer llm.Close()
+	s := newTestServerWithOptions(t, llm, nil)
+	const session, turn = "s-fr-ask", "t-fr-ask"
+	drive := func(session, turn string, log *eventLog) {
+		sendTextTurn(s, session, turn, "ask please")
+		ask := waitEvent(t, log, "ask-user", func(ev map[string]any) bool { return str(ev["ask_id"]) != "" })
+		waitAskPlaceholder(t, turn)
+		s.bus.Publish("session-ask-reply", jb(map[string]any{"ask_id": ask["ask_id"], "answer": "y"}))
+	}
+	rec := runEngineTurnCase(t, s, session, turn, drive)
+	defer time.Sleep(200 * time.Millisecond)
+	if len(rec.toolRows) != 1 || rec.toolRows[0] != "tc-ask|completed" {
+		t.Fatalf("ask tool 行 = %v", rec.toolRows)
+	}
+	if !strings.Contains(rec.complete, "status=complete") {
+		t.Fatalf("终态 = %s", rec.complete)
+	}
+}

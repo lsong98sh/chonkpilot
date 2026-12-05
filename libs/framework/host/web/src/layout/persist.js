@@ -35,10 +35,14 @@ import { cloneTree, walk, validateLayoutGraph } from '../layout-free/utils/layou
  *
  * v10（2026-11-30）：命名布局库 + layoutId 引用。
  *   - `mainLayoutId`（主布局 id，默认 `main-layout`）+ `layouts{ id: {name, root} }`；
- *   - `extensions` 导航页签内容改由子布局 `extension-layout` 承载（右侧排列、仅图标）；
+ *   - `extensions` 导航页签内容改由子布局 `extension-layout` 承载（仅图标）；
  *   - 迁移只补缺失项：已有 layouts / 已引用 layoutId 的页签不动。
+ *
+ * v11（2026-12-01）：扩展区嵌套布局的标签栏改到**左侧竖排**（与左侧「扩展」页原纵向子 tab 一致）。
+ *   → 仅当子布局仍是 v10 默认形状（`extension_root` + 5 个 ext-* 页签 + `tabPosition:'right'`）
+ *     时改 `left`；用户自定义过的（改顺序/增删/已改位置）不动。
  */
-export const DOC_VERSION = 10
+export const DOC_VERSION = 11
 
 /** 左侧导航固定页签（顺序 = 展示顺序；label/icon 由 view 定义提供）。 */
 const LEFT_NAV_VIEWS = ['workspace', 'filetree', 'sessions', 'memory', 'extensions']
@@ -54,26 +58,37 @@ function leftNavTabs() {
   ))
 }
 
-/** 扩展区默认子布局：5 个独立视图、右侧排列、仅图标、固定集合不可关。 */
+/** 扩展区 5 个独立视图（顺序即默认页签顺序） */
+const EXT_VIEW_KEYS = ['ext-resource', 'ext-skill', 'ext-tool', 'ext-prompt', 'ext-agent']
+
+/** 扩展区默认子布局：5 个独立视图、左侧排列、仅图标、固定集合不可关。 */
 export function extensionLayoutRoot() {
   return {
     id: 'extension_root',
     type: 'leaf',
     kind: 'fixed-tabs',
-    tabs: [
-      { viewKey: 'ext-resource', instanceKey: null },
-      { viewKey: 'ext-skill', instanceKey: null },
-      { viewKey: 'ext-tool', instanceKey: null },
-      { viewKey: 'ext-prompt', instanceKey: null },
-      { viewKey: 'ext-agent', instanceKey: null },
-    ],
-    tabPosition: 'right',
+    tabs: EXT_VIEW_KEYS.map((viewKey) => ({ viewKey, instanceKey: null })),
+    tabPosition: 'left',
     tabLabelMode: 'icon',
     lazyTabs: true,
     tabsClosable: false,
     tabsMenu: false,
     compactLabels: false,
   }
+}
+
+/** 是否 v10 默认形状的扩展区子布局（用于 v11 位置迁移；用户自定义过则不动）。 */
+function isLegacyExtensionRoot(root) {
+  return Boolean(
+    root &&
+      root.id === 'extension_root' &&
+      root.type === 'leaf' &&
+      root.kind === 'fixed-tabs' &&
+      root.tabPosition === 'right' &&
+      Array.isArray(root.tabs) &&
+      root.tabs.length === EXT_VIEW_KEYS.length &&
+      EXT_VIEW_KEYS.every((key, i) => root.tabs[i]?.viewKey === key),
+  )
 }
 
 /* ── 默认尺寸（语义命名，不复用已删除的旧配置键名）──────────── */
@@ -413,6 +428,11 @@ export function migrateDoc(obj) {
         }
       }
     })
+  }
+  // v11（2026-12-01）：扩展区嵌套布局标签栏改左侧（仅迁移仍是 v10 默认形状的，用户定制不覆盖）。
+  if (v < 11) {
+    const root = doc.layouts?.[EXTENSION_LAYOUT_ID]?.root
+    if (isLegacyExtensionRoot(root)) root.tabPosition = 'left'
   }
   if (!doc.mainLayoutId) doc.mainLayoutId = 'main-layout'
   if (!doc.layouts || typeof doc.layouts !== 'object') doc.layouts = {}

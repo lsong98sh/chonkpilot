@@ -7,6 +7,7 @@
     :empty-text="emptyText"
     show-close-active
     :label-mode="tabLabelMode"
+    :bar-commands="barCommands"
     ctx-scope="free"
     :ctx-owner-id="leafId"
     @activate="onActivate"
@@ -15,6 +16,8 @@
     @move-front="onMoveFront"
     @toggle-pin="onTogglePin"
     @close-mode="onCloseMode"
+    @tab-command="onTabCommand"
+    @bar-command="onBarCommand"
   >
     <template v-if="tabs.length">
       <div
@@ -57,6 +60,8 @@ import { useConfigStore } from '../stores/config'
 import { useRuntimeStore } from '../stores/runtime'
 import { viewIcon, viewLabel } from '../config/views'
 import { activateTab, closeActiveTabs, closeTab, closeTabsMode, moveTabFront, toggleTabPin } from '../stores/actions'
+import { findLeafInDoc } from '../utils/layout'
+import { runCommand } from '../utils/commands'
 import { useLayoutRefRoot } from '../composables/layout-ref'
 import { tr } from '../deps.js'
 
@@ -71,6 +76,8 @@ const props = defineProps({
   tabLabelMode: { type: String, default: 'both' },
   /** 已进入的 layoutId 链（子布局引用防环） */
   layoutChain: { type: Array, default: () => [] },
+  /** 标签栏末端常驻命令（区域配置；2026-11-30） */
+  barCommands: { type: Array, default: () => [] },
 })
 
 const runtime = useRuntimeStore()
@@ -117,16 +124,24 @@ const emptyText = computed(() =>
 const tabModels = computed(() =>
   tabs.value.map((t) => ({
     key: t.tabId,
+    tabId: t.tabId,
     label: labelOf(t),
     icon: iconOf(t),
     instanceKey: t.instanceKey,
     viewKey: t.viewKey,
     layoutId: t.layoutId,
+    commands: Array.isArray(t.commands) ? t.commands : [],
     pinned: t.pinned === true,
     title: `${labelOf(t)}${t.instanceKey ? ` · ${t.instanceKey}` : ''}`,
     closable: t.pinned !== true,
   })),
 )
+
+/** 当前活动页签模型（常驻命令上下文） */
+const activeTabModel = computed(() => tabModels.value[activeIndex.value] ?? null)
+
+/** 命令上下文里的区域节点（live / 设计草稿） */
+const leafDoc = computed(() => findLeafInDoc(props.design ? config.draft : config.live, props.leafId))
 
 /* ── 内联动作（G-89：同进程交互不走 mq）── */
 function onActivate(tab) {
@@ -146,6 +161,20 @@ function onTogglePin(tab) {
 }
 function onCloseMode(mode, payload) {
   closeTabsMode(mode, payload)
+}
+
+/** 页签内命令：上下文绑定该页签（自由容器运行时 id = tabId） */
+function onTabCommand({ entry, tab } = {}) {
+  runCommand(entry?.command, { leaf: leafDoc.value, tab, activeTab: activeTabModel.value })
+}
+
+/** 标签栏常驻命令：上下文绑定当前活动页签 */
+function onBarCommand({ entry } = {}) {
+  runCommand(entry?.command, {
+    leaf: leafDoc.value,
+    tab: activeTabModel.value,
+    activeTab: activeTabModel.value,
+  })
 }
 
 function toRef(tab) {

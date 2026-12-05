@@ -63,7 +63,7 @@
           </div>
         </template>
         <template v-else>
-          <div v-if="selectableViews(item).length > 1" class="drawer-tabs">
+          <div v-if="showDrawerTabs(item)" class="drawer-tabs">
             <button
               v-for="(t, i) in selectableViews(item)"
               :key="tabKey(t, i)"
@@ -74,6 +74,31 @@
               <LfIcon :name="iconOf(t)" :size="13" />
               <span>{{ labelOf(t) }}</span>
               <span v-if="t.instanceKey" class="key">{{ t.instanceKey }}</span>
+              <!-- 抽屉页签内命令（2026-11-30）：活动常显、非活动 hover；点击不切页签 -->
+              <span v-if="tabCommands(t).length" class="drawer-tab-cmds">
+                <button
+                  v-for="c in tabCommands(t)"
+                  :key="c.id"
+                  class="drawer-tab-cmd"
+                  :data-command-id="c.id"
+                  :title="c.title || c.command?.type || ''"
+                  @click.stop="runDrawerTabCmd(item, t, c)"
+                >
+                  <LfIcon :name="c.icon" :size="11" />
+                </button>
+              </span>
+            </button>
+            <!-- 抽屉标签栏末端常驻命令 -->
+            <span class="drawer-tab-grow" />
+            <button
+              v-for="c in drawerBarCommands(item)"
+              :key="c.id"
+              class="drawer-tab-cmd is-bar"
+              :data-command-id="c.id"
+              :title="c.title || c.command?.type || ''"
+              @click.stop="runDrawerBarCmd(item, c)"
+            >
+              <LfIcon :name="c.icon" :size="12" />
             </button>
           </div>
           <div class="drawer-view">
@@ -127,6 +152,7 @@ import { useRuntimeStore } from '../../stores/runtime'
 import { viewIcon, viewLabel } from '../../config/views'
 import { closeDrawer } from '../../stores/actions'
 import { tabKeyOf } from '../../utils/regions'
+import { runCommand } from '../../utils/commands'
 import { useLayoutRefRoot, layoutDisplayName } from '../../composables/layout-ref'
 import { sizeToCss } from '../../utils/cssSize'
 import { tr } from '../../deps.js'
@@ -237,9 +263,11 @@ function activeKey(item) {
   const list = selectableViews(item)
   const stored = activeTab[item.drawerId]
   if (stored && list.some((t, i) => tabKey(t, i) === stored)) return stored
-  // 命令指定了 view → 默认选中它
+  // 命令指定了 view → 默认选中它（按内容匹配，tabId 参与身份后不能拼字符串比 key）
   if (item.viewKey) {
-    const idx = list.findIndex((t, i) => tabKey(t, i) === `${item.viewKey}|${item.instanceKey ?? ''}|${i}`)
+    const idx = list.findIndex(
+      (t) => t.viewKey === item.viewKey && (t.instanceKey ?? null) === (item.instanceKey ?? null),
+    )
     if (idx >= 0) return tabKey(list[idx], idx)
   }
   return list.length ? tabKey(list[0], 0) : ''
@@ -256,6 +284,52 @@ function currentView(item) {
   const tab = currentTab(item)
   if (!tab || tab.layoutId) return null
   return { viewKey: tab.viewKey, instanceKey: tab.instanceKey ?? null }
+}
+
+/* ── 抽屉标签栏命令（2026-11-30）── */
+
+/** 抽屉常驻命令（配置项；visible=false 隐藏） */
+function drawerBarCommands(item) {
+  return (item.def?.tabBarCommands || []).filter((c) => c && c.visible !== false)
+}
+
+/** 抽屉页签内命令（visible=false 隐藏） */
+function tabCommands(tab) {
+  return (tab?.commands || []).filter((c) => c && c.visible !== false)
+}
+
+/**
+ * 是否画抽屉页签栏：多内容 view；或单内容但配了页签命令 / 常驻命令
+ * （否则命令图标无处可放，2026-11-30）。
+ */
+function showDrawerTabs(item) {
+  const list = selectableViews(item)
+  if (list.length > 1) return true
+  return drawerBarCommands(item).length > 0 || list.some((t) => tabCommands(t).length > 0)
+}
+
+/** 命令上下文里的「区域」：抽屉自身（leaf_id = drawer:<id>） */
+function drawerLeaf(item) {
+  return { id: `drawer:${item.drawerId}`, title: item.def?.label || '', kind: 'drawer' }
+}
+
+/** 当前活动页签模型（命令模板变量） */
+function activeDrawerTab(item) {
+  const t = currentTab(item)
+  return t ? { ...t, key: activeKey(item) } : null
+}
+
+function runDrawerTabCmd(item, tab, entry) {
+  runCommand(entry?.command, {
+    leaf: drawerLeaf(item),
+    tab,
+    activeTab: activeDrawerTab(item),
+  })
+}
+
+function runDrawerBarCmd(item, entry) {
+  const active = activeDrawerTab(item)
+  runCommand(entry?.command, { leaf: drawerLeaf(item), tab: active, activeTab: active })
 }
 </script>
 
@@ -376,6 +450,44 @@ function currentView(item) {
   background: var(--lf-accent-soft);
   border-radius: 8px;
   padding: 0 4px;
+}
+
+/* 页签内命令：活动常显、非活动 hover；常驻命令（is-bar）始终可见 */
+.drawer-tab-cmds {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.drawer-tab-cmd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.drawer-tab.active .drawer-tab-cmd,
+.drawer-tab:hover .drawer-tab-cmd,
+.drawer-tab-cmd.is-bar {
+  opacity: 0.85;
+}
+
+.drawer-tab-cmd:hover {
+  opacity: 1;
+  background: var(--lf-accent-soft);
+  color: var(--lf-accent);
+}
+
+.drawer-tab-grow {
+  flex: 1;
 }
 
 .drawer-main {

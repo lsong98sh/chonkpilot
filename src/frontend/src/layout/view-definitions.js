@@ -72,7 +72,7 @@ export const VIEW_DEFINITIONS = [
     defaultMinWidth: 180,
     defaultMaxWidth: 600,
   },
-  /* 扩展区 5 个独立视图（v10）：由子布局 `extension-layout` 承载（默认右侧排列、仅图标）。
+  /* 扩展区 5 个独立视图（v10/v11）：由子布局 `extension-layout` 承载（默认左侧竖排、仅图标）。
      与左侧导航的 `extensions` 页签区分：后者只是导航身份（内容 = extension-layout）。 */
   {
     key: 'ext-resource',

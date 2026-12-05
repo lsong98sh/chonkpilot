@@ -3,6 +3,7 @@
 > 目的：把“100% 功能等价”变成可逐项勾选的验收分母。  
 > 历史模式（P0/P1 期）：旧 = 主仓直接调用 `chat.Engine` + `llm/server` 编排；过渡 = `agent.Chat` + `chatadapter.Runner` 驱动同一个 `chat.Engine`。  
 > **P4.2 后（2026-11-26）**：`chat.Engine` 与 `chatadapter`/`parity` 已删除，生产唯一执行器 = `agent.Chat` + `internal/run`（主仓 `runAgentLoop` → `agentTurn`）。本文中凡出现 `chatadapter`/`parity` 的步骤与测试命令均为历史记录，不再可执行。  
+> **2026-12-05（flow 接入收口）**：`internal/run` 已删除；生产唯一执行器 = `agent.Chat` + 主仓 `flowrun`（每 turn 一个 Flow Driver，工具是 ToolFlow 子流程）。`runpub` 仅保留中立方言类型/常量。本文中 `internal/run`/`runpub.NewInternalRunner` 的描述均为历史记录。
 > 判定 = 语义等价（最终消息/工具顺序/LLM 请求/终止状态/持久化一致；事件允许超集）。
 
 ## 判定与归一化

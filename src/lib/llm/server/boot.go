@@ -57,6 +57,7 @@ func New(bus mq.Bus, opts Options) *Server {
 		appTools:        make(map[string]bool),
 		agents:          make(map[string]AgentDef),
 		continuePending: make(map[string]bool),
+		resumeCancels:   make(map[string]*resumeGuard),
 		taskTurnIndex:   make(map[string]*turnCtx),
 		inboxIndex:      make(map[string]facade.InboxItem),
 		inboxLoaded:     make(map[string]bool),
@@ -250,6 +251,12 @@ func (s *Server) Stop() {
 	// 关停闸门：此后拒绝新建轮次 / inbox 兜底消费；turnWG 收口后不再有后台写库。
 	s.mu.Lock()
 	s.stopped = true
+	// 恢复预演（尚无 turnCtx）：随 Stop 取消（goroutine 记入 turnWG → 后续 waitTurns 收口）。
+	for key, g := range s.resumeCancels {
+		g.aborted.Store(true)
+		g.cancel()
+		delete(s.resumeCancels, key)
+	}
 	s.mu.Unlock()
 	// 后台 capability dir 接入可能正在 spawn/连接下游：先等其收口，再停 gateway/capWatch
 	// （否则 connect 与 provider.Close 并发读写连接态）。

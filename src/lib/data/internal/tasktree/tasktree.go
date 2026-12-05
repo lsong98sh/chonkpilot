@@ -100,7 +100,7 @@ func (s *Service) TasktreeTasks(req facade.TasktreeTasksRequest) (facade.Tasktre
 	}
 	// 一树一库：无 dialog_id 时为**全实例快照**（任务层启动恢复）→ 跨对话库聚合（61 §0.6 例外）。
 	if req.DialogID == "" {
-		files, err := sessionstore.ListDialogFiles(prj.Path())
+		files, err := sessionstore.ListDialogFiles(prj)
 		if err != nil {
 			return facade.TasktreeTasksResponse{}, err
 		}

@@ -180,6 +180,8 @@ export const MsgTopics = {
   llmInboxPromote: 'llm-inbox-promote',
   llmInboxRevert: 'llm-inbox-revert',
   llmCancel: 'llm-cancel',
+  llmResumeStatus: 'llm-resume-status',
+  llmResume: 'llm-resume',
   askUserReply: 'ask-user-reply',
   askResolve: 'ask-resolve',
   toolRetry: 'tool-retry',
@@ -196,6 +198,7 @@ export const MsgTopics = {
   sessionComplete: 'session-complete',
   sessionUsage: 'session-usage',
   sessionRetry: 'session-retry',
+  sessionResumeProgress: 'session-resume-progress',
   sessionInterrupted: 'session-interrupted',
   sessionAsk: 'session-ask',
   sessionCost: 'session-cost',
@@ -353,6 +356,7 @@ export const FieldKeys = {
   errors: 'errors',
   est_prompt_tokens: 'est_prompt_tokens',
   exclude_turn: 'exclude_turn',
+  exclude_turn_ids: 'exclude_turn_ids',
   exec_json: 'exec_json',
   expandedKeys: 'expandedKeys',
   expires_at: 'expires_at',
@@ -469,6 +473,7 @@ export const FieldKeys = {
   plugins: 'plugins',
   pre_hook_subject: 'pre_hook_subject',
   probe: 'probe',
+  processed: 'processed',
   progress: 'progress',
   project: 'project',
   project_spec: 'project_spec',
@@ -493,6 +498,7 @@ export const FieldKeys = {
   remove: 'remove',
   removed: 'removed',
   removed_tools: 'removed_tools',
+  repaired: 'repaired',
   resource: 'resource',
   resources: 'resources',
   result: 'result',
@@ -500,6 +506,8 @@ export const FieldKeys = {
   result_digest: 'result_digest',
   result_summary: 'result_summary',
   results: 'results',
+  resumable: 'resumable',
+  resume_phase: 'resume_phase',
   retention_days: 'retention_days',
   retry_attempt: 'retry_attempt',
   retry_count: 'retry_count',
@@ -509,6 +517,7 @@ export const FieldKeys = {
   round: 'round',
   rows: 'rows',
   rules: 'rules',
+  running: 'running',
   scenario_id: 'scenario_id',
   scene_name: 'scene_name',
   schema: 'schema',
@@ -537,6 +546,7 @@ export const FieldKeys = {
   svn: 'svn',
   system: 'system',
   tab: 'tab',
+  tab_id: 'tab_id',
   tab_key: 'tab_key',
   target_bytes: 'target_bytes',
   target_leaf_id: 'target_leaf_id',
@@ -551,6 +561,7 @@ export const FieldKeys = {
   tool: 'tool',
   tool_call_id: 'tool_call_id',
   tool_call_status: 'tool_call_status',
+  tool_count: 'tool_count',
   tools: 'tools',
   top_session: 'top_session',
   top_session_id: 'top_session_id',
@@ -672,6 +683,7 @@ export const FieldDict = {
   errors: 'errors',
   est_prompt_tokens: 'est_prompt_tokens',
   exclude_turn: 'exclude_turn',
+  exclude_turn_ids: 'exclude_turn_ids',
   exec_json: 'exec_json',
   expires_at: 'expires_at',
   explicit: 'explicit',
@@ -806,6 +818,7 @@ export const FieldDict = {
   pre_hook_subject: 'pre_hook_subject',
   prefix: 'prefix',
   probe: 'probe',
+  processed: 'processed',
   progress: 'progress',
   project: 'project',
   project_spec: 'project_spec',
@@ -832,12 +845,15 @@ export const FieldDict = {
   remove: 'remove',
   removed: 'removed',
   removed_tools: 'removed_tools',
+  repaired: 'repaired',
   resource: 'resource',
   resources: 'resources',
   result: 'result',
   result_digest: 'result_digest',
   result_summary: 'result_summary',
   results: 'results',
+  resumable: 'resumable',
+  resume_phase: 'resume_phase',
   retention_days: 'retention_days',
   retry_attempt: 'retry_attempt',
   retry_count: 'retry_count',
@@ -847,6 +863,7 @@ export const FieldDict = {
   round: 'round',
   rows: 'rows',
   rules: 'rules',
+  running: 'running',
   saved: 'saved',
   scenario_id: 'scenario_id',
   scene_name: 'scene_name',
@@ -877,6 +894,7 @@ export const FieldDict = {
   svn: 'svn',
   system: 'system',
   tab: 'tab',
+  tab_id: 'tab_id',
   tab_key: 'tab_key',
   target_bytes: 'target_bytes',
   target_leaf_id: 'target_leaf_id',
@@ -891,6 +909,7 @@ export const FieldDict = {
   tool: 'tool',
   'tool-call-id': 'tool_call_id',
   tool_call_status: 'tool_call_status',
+  tool_count: 'tool_count',
   tools: 'tools',
   top_session: 'top_session',
   top_session_id: 'top_session_id',
@@ -1912,7 +1931,10 @@ export const DataSessionCompleteTurnKeys = {
 /** data-session-cleanup-stale 字段键（payload/result/event 合并去重）。 */
 export const DataSessionCleanupStaleKeys = {
   count: 'count',
+  dialog_id: 'dialog_id',
+  exclude_turn_ids: 'exclude_turn_ids',
   ok: 'ok',
+  turn_id: 'turn_id',
 }
 
 /** data-inbox-append 字段键（payload/result/event 合并去重）。 */
@@ -2325,6 +2347,34 @@ export const LlmCancelKeys = {
   turn: 'turn',
 }
 
+/** llm-resume-status 字段键（payload/result/event 合并去重）。 */
+export const LlmResumeStatusKeys = {
+  data_dir: 'data_dir',
+  dialog_id: 'dialog_id',
+  instance_id: 'instance_id',
+  ok: 'ok',
+  reason: 'reason',
+  repaired: 'repaired',
+  resumable: 'resumable',
+  running: 'running',
+  session: 'session',
+  tool_count: 'tool_count',
+  turn: 'turn',
+  work_dir: 'work_dir',
+}
+
+/** llm-resume 字段键（payload/result/event 合并去重）。 */
+export const LlmResumeKeys = {
+  accepted: 'accepted',
+  data_dir: 'data_dir',
+  dialog_id: 'dialog_id',
+  error: 'error',
+  instance_id: 'instance_id',
+  session: 'session',
+  turn: 'turn',
+  work_dir: 'work_dir',
+}
+
 /** ask-user-reply 字段键（payload/result/event 合并去重）。 */
 export const AskUserReplyKeys = {
   answer: 'answer',
@@ -2503,6 +2553,17 @@ export const SessionRetryKeys = {
   retry_wait_ms: 'retry_wait_ms',
   retryable: 'retryable',
   session: 'session',
+  turn: 'turn',
+}
+
+/** session-resume-progress 字段键（payload/result/event 合并去重）。 */
+export const SessionResumeProgressKeys = {
+  error: 'error',
+  instance_id: 'instance_id',
+  processed: 'processed',
+  resume_phase: 'resume_phase',
+  session: 'session',
+  total: 'total',
   turn: 'turn',
 }
 
@@ -3045,6 +3106,7 @@ export const LayoutTabActivateKeys = {
   layout_id: 'layout_id',
   leaf_id: 'leaf_id',
   ok: 'ok',
+  tab_id: 'tab_id',
   tab_key: 'tab_key',
   view_key: 'view_key',
 }
@@ -3064,6 +3126,7 @@ export const LayoutTabCloseKeys = {
   leaf_id: 'leaf_id',
   mode: 'mode',
   ok: 'ok',
+  tab_id: 'tab_id',
   tab_key: 'tab_key',
 }
 
@@ -3112,6 +3175,7 @@ export const LayoutStateKeys = {
   leaf_id: 'leaf_id',
   node_id: 'node_id',
   open: 'open',
+  tab_id: 'tab_id',
   tab_key: 'tab_key',
   view_key: 'view_key',
   visible: 'visible',

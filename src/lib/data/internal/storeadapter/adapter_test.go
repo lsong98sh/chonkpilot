@@ -71,8 +71,10 @@ func TestPurgeDialog(t *testing.T) {
 	if countDialogRows(t, st, dialogID) {
 		t.Fatal("目录行应已删")
 	}
-	if _, err := os.Stat(data.DialogDBPath(prjPath, dialogID)); !os.IsNotExist(err) {
-		t.Fatalf("对话库文件应已删: %v", err)
+	if !data.IsSQLMerged() {
+		if _, err := os.Stat(data.DialogDBPath(prjPath, dialogID)); !os.IsNotExist(err) {
+			t.Fatalf("对话库文件应已删: %v", err)
+		}
 	}
 
 	// 幂等：行 / 文件都已缺失 → 再删仍成功。
@@ -119,8 +121,10 @@ func TestComponentDeleteSessionPurgesDialog(t *testing.T) {
 	if countDialogRows(t, st, d.DialogID) {
 		t.Fatal("主 session 删除应删目录行")
 	}
-	if _, err := os.Stat(data.DialogDBPath(prjPath, d.DialogID)); !os.IsNotExist(err) {
-		t.Fatalf("主 session 删除应删库文件: %v", err)
+	if !data.IsSQLMerged() {
+		if _, err := os.Stat(data.DialogDBPath(prjPath, d.DialogID)); !os.IsNotExist(err) {
+			t.Fatalf("主 session 删除应删库文件: %v", err)
+		}
 	}
 
 	prj2, releasePrj2, err := data.OpenSharedLayer(prjPath, data.LayerPrjUsr)

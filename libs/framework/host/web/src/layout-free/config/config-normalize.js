@@ -79,6 +79,51 @@ function normBg(v) {
   return typeof v === 'string' ? v : ''
 }
 
+/** 页签可读 id（2026-11-30）：字母/数字/下划线/点/连字符，≤64。非法 → 清空（回落旧身份）。 */
+const TAB_ID_RE = /^[A-Za-z0-9_.-]{1,64}$/
+export { TAB_ID_RE }
+export function normalizeTabId(v) {
+  if (typeof v !== 'string') return undefined
+  const s = v.trim()
+  return TAB_ID_RE.test(s) ? s : undefined
+}
+
+/** 图标命令条目（页签内命令 / 标签栏常驻命令共用）：{id,icon,title,visible,command} */
+function normIconCommands(list) {
+  if (!Array.isArray(list)) return undefined
+  const out = []
+  list.forEach((it, i) => {
+    if (!it || typeof it !== 'object') return
+    out.push({
+      id: typeof it.id === 'string' && it.id ? it.id : `cmd-${i + 1}`,
+      icon: typeof it.icon === 'string' && it.icon ? it.icon : 'play',
+      title: typeof it.title === 'string' ? it.title : '',
+      visible: it.visible !== false,
+      command: it.command && typeof it.command === 'object' ? it.command : undefined,
+    })
+  })
+  return out.length ? out : undefined
+}
+
+/** 页签数组规范化（固定页签 / 自由容器预置 / 抽屉内容共用）；载入期按组去重，保存校验要求全文档唯一。 */
+function normTabs(tabs) {
+  if (!Array.isArray(tabs)) return tabs
+  const seen = new Set()
+  tabs.forEach((t) => {
+    if (!t || typeof t !== 'object') return
+    upgradeTab(t)
+    if (t.layoutId !== undefined && typeof t.layoutId !== 'string') t.layoutId = undefined
+    t.tabId = normalizeTabId(t.tabId)
+    // 载入期先避免 key 冲突（后出现的重复 id 回落旧身份）；编辑器/保存校验会明确报错。
+    if (t.tabId && seen.has(t.tabId)) t.tabId = undefined
+    if (t.tabId) seen.add(t.tabId)
+    if (t.icon !== undefined) t.icon = String(t.icon || '')
+    if (t.params !== undefined && (typeof t.params !== 'object' || t.params === null)) t.params = undefined
+    t.commands = normIconCommands(t.commands)
+  })
+  return tabs
+}
+
 /**
  * 栏内 view/image 条目的尺寸：px/em/rem/auto/fit-content/`数字%`，非法 → fallback。
  * 与 `LfBarItem` / 编辑器单位下拉同一口径。
@@ -164,16 +209,10 @@ function normNodeTree(root, toolbarIds) {
       if (v === undefined || v === null) delete node[k]
       else node[k] = v
     }
-    // 页签：viewKey XOR layoutId + 显示字段规范化
-    if (Array.isArray(node.tabs)) {
-      node.tabs.forEach((t) => {
-        if (!t || typeof t !== 'object') return
-        upgradeTab(t)
-        if (t.layoutId !== undefined && typeof t.layoutId !== 'string') t.layoutId = undefined
-        if (t.icon !== undefined) t.icon = String(t.icon || '')
-        if (t.params !== undefined && (typeof t.params !== 'object' || t.params === null)) t.params = undefined
-      })
-    }
+    // 页签：viewKey XOR layoutId + 显示字段 / 可配置 id / 页签命令规范化
+    if (Array.isArray(node.tabs)) normTabs(node.tabs)
+    // 标签栏常驻图标命令（区域级；所有页签共用）
+    node.tabBarCommands = normIconCommands(node.tabBarCommands)
     if (!TAB_LABEL_MODES.some((m) => m.value === node.tabLabelMode)) node.tabLabelMode = 'both'
     // 懒挂载（仅 tab 容器）：首次激活前不挂载（重型 view 不必启动时全部取数）
     node.lazyTabs = node.lazyTabs === true ? true : undefined
@@ -273,6 +312,8 @@ export function normalize(config) {
   const drawers = (Array.isArray(config.drawers) ? config.drawers : []).map((d) => ({
     ...d,
     layoutId: typeof d.layoutId === 'string' && d.layoutId ? d.layoutId : undefined,
+    tabs: normTabs(d.tabs),
+    tabBarCommands: normIconCommands(d.tabBarCommands),
     size: normalizeSize(d.size, { fallback: 360, allowPercent: false, allowAuto: false, allowFit: false }),
     toolbarId: toolbarIds.has(d.toolbarId) ? d.toolbarId : null,
     toolbarPosition: TOOLBAR_POSITIONS.some((p) => p.value === d.toolbarPosition) ? d.toolbarPosition : 'top',

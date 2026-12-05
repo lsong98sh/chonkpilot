@@ -15,7 +15,7 @@ from .framework import case
 
 # 2026-11-28：左侧 = layout fixed-tabs 叶子（leaf_file）里的 5 个独立 view 页签。
 LEFT_LEAF = '.layout-leaf[data-leaf-id="leaf_file"]'
-# v10：扩展区 5 个独立 view 由子布局 extension-layout 承载（右侧排列、仅图标）
+# v10/v11：扩展区 5 个独立 view 由子布局 extension-layout 承载（左侧竖排、仅图标）
 EXT_LEAF = '.layout-leaf[data-leaf-id="extension_root"]'
 TAB_SEL = LEFT_LEAF + ' > .leaf-main > .leaf-content > .tabbed > .tabbar .tab[data-tab-key]'
 MODE_VIEW = {

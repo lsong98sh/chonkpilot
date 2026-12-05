@@ -279,6 +279,14 @@ export function createLayoutActions() {
       this.markDirty()
     },
 
+    /** 标签栏常驻图标命令（v10.1，2026-11-30）：区域级；空数组 = 清除 */
+    setLeafTabBarCommands(nodeId, commands) {
+      const leaf = findLeafInDoc(this.draft, nodeId)
+      if (!leaf || !isTabsContainer(leaf)) return
+      leaf.tabBarCommands = Array.isArray(commands) && commands.length ? commands : undefined
+      this.markDirty()
+    },
+
     /* ---------------- 区域显隐（WIN-025 / UILAYOUT-2） ----------------
        语义：`visible === false` = 隐藏；缺省 / true = 可见。
        - 叶子与容器同权（容器隐藏 = 整棵子树不显示，子节点 visible 原样保留）

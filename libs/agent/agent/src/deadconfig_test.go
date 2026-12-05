@@ -80,6 +80,4 @@ func TestNoDeadKernelConfigFields(t *testing.T) {
 	fset := token.NewFileSet()
 	// ChatOptions 的读取分布在根包（agent.go / chat.go）。
 	checkStructFields(t, fset, "types.go", "ChatOptions", scanSelectors(t, "."))
-	// run.Config 的读取分布在内核执行器包。
-	checkStructFields(t, fset, "internal/run/runner.go", "Config", scanSelectors(t, "internal/run"))
 }

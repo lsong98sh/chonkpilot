@@ -32,6 +32,7 @@ type messagePayload struct {
 	ToolCallID string           `json:"tool_call_id,omitempty"`
 	Delivery   Delivery         `json:"delivery,omitempty"`
 	Strict     bool             `json:"strict,omitempty"`
+	InsertMode InsertMode       `json:"insert_mode,omitempty"`
 	Request    ExecutionRequest `json:"request,omitempty"`
 	Mentions   []string         `json:"mentions,omitempty"`
 	CreatedAt  time.Time        `json:"created_at,omitempty"`
@@ -47,6 +48,7 @@ func messagePayloadOf(m Message) messagePayload {
 		ToolCallID: m.ToolCallID,
 		Delivery:   m.Delivery,
 		Strict:     m.Strict,
+		InsertMode: m.InsertMode,
 		Request:    m.Request,
 		Mentions:   m.Mentions,
 		CreatedAt:  m.CreatedAt,
@@ -63,6 +65,7 @@ func (p messagePayload) message() Message {
 		ToolCallID: p.ToolCallID,
 		Delivery:   p.Delivery,
 		Strict:     p.Strict,
+		InsertMode: p.InsertMode,
 		Request:    p.Request,
 		Mentions:   p.Mentions,
 		CreatedAt:  p.CreatedAt,

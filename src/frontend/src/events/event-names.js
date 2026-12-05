@@ -47,6 +47,10 @@ export const EventNames = {
   turnStart: 'turn-start', // 后端 → 前端：服务端分配 turn id（桥 mqTypeMap：session-turn-start → turn-start）
   llmUsage: 'llm-usage', // 后端 → 前端：每个 LLM step 的用量（send=估算 / done=真实 usage；桥 mqTypeMap：session-usage → llm-usage）
   llmCancel: 'llm-cancel', // 前端 → 后端：取消当前轮（{session, turn}，21-llm-server；替代 CancelChat RPC）
+  // 恢复（resume ≠ continue，2026-12-01）：异常中断（断网/强制退出）的主会话恢复。
+  llmResumeStatus: 'llm-resume-status', // 前端 → 后端：恢复可用性查询 {instance_id?, session, dialog_id?, work_dir?, data_dir?}
+  llmResume: 'llm-resume', // 前端 → 后端：恢复受理（异步预演 + 同 turn 续跑）{session, turn?, dialog_id?, work_dir?, data_dir?}
+  sessionResumeProgress: 'session-resume-progress', // 后端 → 前端：恢复进度 {session, turn, resume_phase, processed?, total?, error?}
   // INBOX（中途插话 / 等下一轮，2026-10-17；2026-11-01 语义调整）：所有发送先落 prjusr inbox，
   // `insert=true` = 用户显式插话（可插入相位批量插入），缺省 = 排队下一轮（61 §4.3）
   llmInboxAdd: 'llm-inbox-add', // 前端 → 后端：统一发送入口 {instance_id, session, llm, content, think?, effort?, scenario_id?, insert?}

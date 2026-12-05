@@ -146,6 +146,14 @@ type TurnCleanupStaleRequest struct {
 	InstanceID string `json:"instance_id"`
 	// Scope 实例数据根（可选；语义同上）。
 	Scope Scope `json:"scope,omitempty"`
+	// DialogID 对话 id（非空 → 只在该对话库内清理；定向清理必填）。
+	DialogID string `json:"dialog_id,omitempty"`
+	// TurnID 定向清理**单轮**（可选；空 = 全库启动清理）。非空时只收敛该轮及其遗留
+	// 非终态 tool_pair（恢复预演前对「崩溃遗留 running」的就地修复），不扫 inbox TTL。
+	TurnID string `json:"turn_id,omitempty"`
+	// ExcludeTurnIDs 是**本进程正在运行**的轮次（可选；启动清理时跳过其轮次行与 tool_pair）。
+	// 防止「首轮 llm-start 触发全库清理」误伤同进程其它会话/恢复中的轮次。
+	ExcludeTurnIDs []string `json:"exclude_turn_ids,omitempty"`
 }
 
 // TurnCleanupStaleResponse 是遗留 running 轮次清理出参。

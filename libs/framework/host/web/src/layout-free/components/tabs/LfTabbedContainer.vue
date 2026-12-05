@@ -10,7 +10,11 @@
   >
     <!-- 标签栏：外层 overflow:hidden 裁剪，内层 max-content 保持自然宽。
          单页签叶子（如右侧聊天 = 单容器）默认不画标签栏（hide-single-tab，2026-11-29）。 -->
-    <div v-if="showTabbar" class="tabbar">
+    <div
+      v-if="showTabbar"
+      class="tabbar"
+      :style="{ '--lf-tabbar-actions-w': actionsW + 'px', '--lf-tabbar-actions-h': actionsH + 'px' }"
+    >
       <div ref="innerRef" class="tab-scroll">
         <button
           v-for="tab in displayTabs"
@@ -18,6 +22,7 @@
           class="tab"
           :class="{ active: tab.key === activeKey, pinned: tab.pinned }"
           :data-tab-key="tab.key"
+          :data-tab-id="tab.tabId || undefined"
           :data-view-key="tab.viewKey || undefined"
           :data-layout-id="tab.layoutId || undefined"
           :data-pinned="tab.pinned === true ? 'true' : 'false'"
@@ -30,6 +35,20 @@
           <LfIcon :name="tab.icon" :size="13" class="tab-ico" />
           <span class="tab-txt">{{ tab.label }}</span>
           <span v-if="tab.instanceKey" class="tab-key">{{ tab.instanceKey }}</span>
+          <!-- 页签内命令图标（2026-11-30）：活动页签常显、非活动 hover 显示；
+               点击不激活页签（.stop），命令上下文 = 该页签自身。 -->
+          <span v-if="visibleTabCommands(tab).length" class="tab-cmds">
+            <button
+              v-for="c in visibleTabCommands(tab)"
+              :key="c.id"
+              class="tab-cmd"
+              :data-command-id="c.id"
+              :title="commandTitle(c)"
+              @click.stop="emit('tabCommand', { entry: c, tab })"
+            >
+              <LfIcon :name="c.icon" :size="12" />
+            </button>
+          </span>
           <button
             v-if="tab.closable && allowClose"
             class="tab-close"
@@ -55,8 +74,24 @@
         <span v-if="hiddenCount" class="tab-more-count">{{ hiddenCount }}</span>
       </div>
 
-      <div v-if="showCloseActive && allowClose" class="tab-actions">
+      <!-- 标签栏末端：常驻命令图标 + 关闭当前。常驻命令始终可见，上下文 = 当前活动页签。 -->
+      <div
+        v-if="visibleBarCommands.length || (showCloseActive && allowClose)"
+        ref="actionsRef"
+        class="tab-actions"
+      >
         <button
+          v-for="c in visibleBarCommands"
+          :key="c.id"
+          class="lf-btn ghost tiny tab-bar-cmd"
+          :data-command-id="c.id"
+          :title="commandTitle(c)"
+          @click.stop="emit('barCommand', { entry: c, tab: activeTabModel })"
+        >
+          <LfIcon :name="c.icon" :size="13" />
+        </button>
+        <button
+          v-if="showCloseActive && allowClose"
           class="lf-btn ghost tiny"
           :title="tr('container.tabsCloseActive')"
           :disabled="activeIndex < 0"
@@ -207,13 +242,16 @@ const props = defineProps({
   labelMode: { type: String, default: 'both' },
   /** 单页签时隐藏标签栏（单容器视图，如右侧聊天）：默认开。 */
   hideSingleTab: { type: Boolean, default: true },
+  /** 标签栏末端常驻图标命令：[{id,icon,title,visible,command}]（2026-11-30） */
+  barCommands: { type: Array, default: () => [] },
 })
 
 /**
  * G-89：标签容器不再发布 `lf-*` 主题，交互一律以事件交给父视图
  * （父视图直接调用 runtime / config store 动作）。
  */
-const emit = defineEmits(['activate', 'close', 'closeActive', 'moveFront', 'togglePin', 'closeMode'])
+const emit = defineEmits(['activate', 'close', 'closeActive', 'moveFront', 'togglePin', 'closeMode',
+  'tabCommand', 'barCommand'])
 
 const edit = useEditStore()
 const isVertical = computed(() => props.position === 'left' || props.position === 'right')
@@ -221,13 +259,28 @@ const isVertical = computed(() => props.position === 'left' || props.position ==
 const labelMode = computed(() =>
   ['both', 'icon', 'text'].includes(props.labelMode) ? props.labelMode : 'both',
 )
-const showTabbar = computed(() => props.tabs.length > 1 || !props.hideSingleTab)
+/**
+ * 单页签时默认隐藏标签栏（单容器视图，如右侧聊天）。
+ * 例外：配置了页签命令 / 标签栏常驻命令时必须保留标签栏，否则命令图标无处可放（2026-11-30）。
+ */
+const showTabbar = computed(
+  () =>
+    props.tabs.length > 1 ||
+    !props.hideSingleTab ||
+    (props.barCommands || []).some((c) => c && c.visible !== false) ||
+    props.tabs.some((t) => (t.commands || []).some((c) => c && c.visible !== false)),
+)
 
 const barRef = ref(null)
 const innerRef = ref(null)
 const moreRef = ref(null)
+const actionsRef = ref(null)
 const morePopRef = ref(null)
 const morePopStyle = ref({})
+
+/** 末端操作区宽/高（px）：溢出判定与 "..." 让位都按实测值（含常驻命令，2026-11-30） */
+const actionsW = ref(0)
+const actionsH = ref(0)
 
 /** 溢出判定结果 */
 const needMore = ref(false)
@@ -246,6 +299,26 @@ const menu = computed(() => edit.tabMenu)
    一旦外部因为「固定排到最前」「关闭标签」等原因重排，快照会把它挡掉，
    出现 DOM 与 store 不一致。溢出弹框的「选中置首」改成派发 mq 命令，由 store 真正重排。 */
 const displayTabs = computed(() => props.tabs || [])
+
+/** 常驻命令（visible=false 隐藏；无 command 的条目仍渲染图标，点击由 runCommand 提示未配置） */
+const visibleBarCommands = computed(() =>
+  (props.barCommands || []).filter((c) => c && c.visible !== false),
+)
+
+/** 当前活动页签模型（常驻命令的命令上下文） */
+const activeTabModel = computed(
+  () => displayTabs.value.find((t) => t.key === props.activeKey) || null,
+)
+
+/** 页签内命令（visible=false 隐藏；无 command 的条目仍渲染图标，点击由 runCommand 提示未配置） */
+function visibleTabCommands(tab) {
+  return (tab?.commands || []).filter((c) => c && c.visible !== false)
+}
+
+/** 图标命令的悬停提示（title 优先；缺省回落到命令类型） */
+function commandTitle(c) {
+  return c?.title || (c?.command?.type ?? '')
+}
 
 /** 标签按钮集合（跳过 placeholder 这类非标签子元素） */
 function tabEls() {
@@ -276,8 +349,12 @@ function recompute() {
   const padRight = parseFloat(cs.paddingRight) || 0
   const padLeft = parseFloat(cs.paddingLeft) || 0
   const padBottom = parseFloat(cs.paddingBottom) || 0
-  const actionsW = props.showCloseActive && props.allowClose ? 30 : 0
-  const availInner = barRect.width - padLeft - padRight - actionsW
+  // 末端操作区（常驻命令 + 关闭当前）按实测尺寸让位；写回仅在变化时（避免 onUpdated 递归）
+  const aw = actionsRef.value?.offsetWidth || 0
+  const ah = actionsRef.value?.offsetHeight || 0
+  if (aw !== actionsW.value) actionsW.value = aw
+  if (ah !== actionsH.value) actionsH.value = ah
+  const availInner = barRect.width - padLeft - padRight - aw
 
   // 自适应文字：整排「图标+文字」放不下 → 整栏只显示图标（title 保名）；
   // 图标态仍放不下再由下方溢出逻辑出 "..." 按钮。文字态自然宽缓存在 labelsFullWidth，
@@ -329,8 +406,8 @@ function recompute() {
   }
 
   const limit = vertical
-    ? barRect.bottom - padBottom
-    : barRect.right - padRight - actionsW
+    ? barRect.bottom - padBottom - ah
+    : barRect.right - padRight - aw
 
   if (!last) {
     setNeedMore(false, 0)
@@ -663,6 +740,54 @@ onBeforeUnmount(() => {
   color: #d33;
 }
 
+/* 页签内命令图标（2026-11-30）：活动页签常显、非活动 hover 显示；
+   与关闭按钮同处标签右侧，点击不激活页签。 */
+.tab-cmds {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  margin-left: 1px;
+}
+
+.tab-cmd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease;
+}
+
+.tab.active .tab-cmd,
+.tab:hover .tab-cmd {
+  opacity: 0.85;
+}
+
+.tab-cmd:hover {
+  opacity: 1;
+  background: var(--lf-accent-soft);
+  color: var(--lf-accent);
+}
+
+/* 标签栏末端常驻命令：始终可见 */
+.tab-bar-cmd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--lf-text-weak);
+}
+
+.tab-bar-cmd:hover {
+  color: var(--lf-accent);
+}
+
 /* 竖排：标签去掉底边圆角 */
 .vertical .tab {
   border-bottom: 1px solid transparent;
@@ -701,7 +826,8 @@ onBeforeUnmount(() => {
  */
 .tab-more {
   position: absolute;
-  right: 0;
+  /* 末端操作区（常驻命令 + 关闭当前）实际宽；"..." 让位，不遮挡常驻命令 */
+  right: var(--lf-tabbar-actions-w, 0px);
   top: 0;
   bottom: 0;
   z-index: 2;
@@ -720,7 +846,7 @@ onBeforeUnmount(() => {
   right: auto;
   left: 0;
   top: auto;
-  bottom: 0;
+  bottom: var(--lf-tabbar-actions-h, 0px);
   width: 100%;
   min-width: 0;
   height: 26px;
@@ -746,10 +872,13 @@ onBeforeUnmount(() => {
   flex: none;
   display: flex;
   align-items: center;
+  margin-left: auto;
   padding: 0 4px;
 }
 
 .vertical .tab-actions {
+  margin-left: 0;
+  margin-top: auto;
   padding: 4px 0;
 }
 

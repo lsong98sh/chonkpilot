@@ -202,7 +202,7 @@ func (s *Server) closeDelegatedTurn(instanceID, turnID string) bool {
 	// 后台），再推进任务树状态 + 层回调（此时执行侧多已终态，回调不再跑阶梯）。
 	_, _ = s.cancelExecTurn(tc.req.InstanceID, tc.req.Turn)
 	s.tasks.cancelByTurn(tc.req.InstanceID, tc.req.Turn)
-	s.complete(tc, "interrupted", "interrupted", "")
+	s.complete(tc, "interrupted", finishReasonUserCancel, "")
 	tc.Close()
 	return true
 }
@@ -222,7 +222,7 @@ func (s *Server) closeChildTurn(h *childTurn) {
 	// 先做执行侧 turn 级取消（幂等；与 closeDelegatedTurn 同口径），再推进任务树。
 	_, _ = s.cancelExecTurn(h.tc.req.InstanceID, h.Turn)
 	s.tasks.cancelByTurn(h.tc.req.InstanceID, h.Turn)
-	s.complete(h.tc, "interrupted", "interrupted", "")
+	s.complete(h.tc, "interrupted", finishReasonUserCancel, "")
 	h.tc.Close()
 }
 
@@ -355,7 +355,7 @@ func (s *Server) closeDelegatedFast(instanceID, parentTurn string, ids *[]string
 		*ids = append(*ids, h.Turn)
 		// 先关下一级（子 agent 先终态），再落本子轮终态、关轮。
 		s.closeDelegatedFast(h.tc.req.InstanceID, h.Turn, ids)
-		s.complete(h.tc, "interrupted", "interrupted", "")
+		s.complete(h.tc, "interrupted", finishReasonUserCancel, "")
 		h.tc.Close()
 	}
 }

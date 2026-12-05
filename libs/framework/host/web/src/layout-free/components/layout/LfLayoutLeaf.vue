@@ -68,6 +68,7 @@
           :design="design"
           :tab-label-mode="node.tabLabelMode ?? 'both'"
           :layout-chain="layoutChain"
+          :bar-commands="node.tabBarCommands ?? []"
         />
         <!-- 固定 tab 容器 -->
         <LfFixedTabsView
@@ -82,6 +83,7 @@
           :tab-label-mode="node.tabLabelMode ?? 'both'"
           :lazy-tabs="node.lazyTabs === true"
           :layout-chain="layoutChain"
+          :bar-commands="node.tabBarCommands ?? []"
         />
         <!-- 单容器：一个 view -->
         <LfViewHost

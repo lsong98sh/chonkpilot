@@ -15,6 +15,7 @@ import harness as _h
 from .framework import case
 from .cases_chat_ops import (HANG_LLM, _add_hang, _open_session, _restore_llms,
                              _select, _send, _start_hang, _stop_hang)
+from .cases_chat_ui import _reset_input
 
 # 上行发布 spy（2026-11-29，WS 统一总线后修复）：旧实现包 `window.fetch('/publish')`，
 # 前端发布改走 WebSocket 后 HTTP fetch 再也观测不到上行 → 「点了没反应」误报。改用
@@ -165,18 +166,20 @@ def s_task_ui_01(env):
         _send(env, sid, "stop me", llm=HANG_LLM)
 
         def _actions():
+            # 2026-12-01：发送/取消合并为同一图标按钮（空输入 + 忙碌 → data-chat-action=cancel）
             return env.jsj("JSON.stringify([...document.querySelectorAll("
-                           "'.input-actions-right button')]"
-                           ".map(b=>b.textContent.trim()))") or []
+                           "'.input-actions-right [data-chat-action]')]"
+                           ".map(b=>b.getAttribute('data-chat-action')))") or []
 
-        env.wait(lambda: True if any(x in ("Cancel", "取消", "终止", "停止")
-                                     for x in _actions()) else None,
-                 "忙碌态 Cancel 按钮", timeout=20)
+        # 2026-12-01：动作按钮按「输入框是否有内容」切换——断言取消态前清空文本/附件/prompt
+        _reset_input(env)
+        env.wait(lambda: True if "cancel" in _actions() else None,
+                 "忙碌 + 空输入 → 取消图标按钮", timeout=20)
         clicked = env.js(
-            "(()=>{const bs=[...document.querySelectorAll('.input-actions-right button')];"
-            "const b=bs.find(x=>['Cancel','取消','终止','停止'].includes(x.textContent.trim()));"
+            "(()=>{const b=[...document.querySelectorAll('.input-actions-right [data-chat-action=\"cancel\"]')]"
+            ".find(x=>x.getBoundingClientRect().width>0);"
             "if(!b)return 'no-btn';b.click();return 'ok';})()")
-        env.check("点击 Cancel", clicked == "ok", clicked)
+        env.check("点击取消图标按钮", clicked == "ok", clicked)
         cancels = env.wait(lambda: _payloads(env, "llm-cancel")
                            if len(_payloads(env, "llm-cancel")) >= 1 else None,
                            "llm-cancel 已发布", timeout=15)

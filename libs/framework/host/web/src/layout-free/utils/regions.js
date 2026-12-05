@@ -180,14 +180,33 @@ export function upgradeTab(tab) {
 }
 
 /**
- * 页签的稳定标识（激活项 / 关闭 / 固定都按它传递，不含数组下标）。
+ * 页签的稳定标识（激活项 / 关闭 / 固定 / MQ 定位都按它传递，不含数组下标）。
+ *   显式 `tabId`（2026-11-30）→ `tab:<id>`（用户可配置的可读身份，如 `project-view`）；
  *   有 `viewKey` → `viewKey|instanceKey`（**身份优先**：左侧导航「扩展」页签的内容虽是子布局，
  *     但页签身份仍是 extensions，既有导航/命令按 viewKey 定位）；
- *   纯子布局页签 → `layout:<layoutId>`（互不冲突：viewKey 用 `|`，布局用 `layout:` 前缀）。
+ *   纯子布局页签 → `layout:<layoutId>`（互不冲突：viewKey 用 `|`，布局与 id 用前缀）。
+ *
+ * 旧文档不填 `tabId` → 行为与 v10 完全一致；填了则同一页签的 active/关闭/命令/MQ 全部收敛到 id。
  */
 export function tabKeyOf(tab) {
+  if (tab?.tabId) return `tab:${tab.tabId}`
   if (tab?.viewKey) return `${tab.viewKey}|${tab.instanceKey ?? ''}`
   if (tab?.layoutId) return `layout:${tab.layoutId}`
+  return '|'
+}
+
+/** 稳定 key 是否是新式 `tab:<id>` 身份（运行时/激活态解析用）。 */
+export function isExplicitTabKey(key) {
+  return typeof key === 'string' && key.startsWith('tab:')
+}
+
+/**
+ * 页签**内容**标识（不含 `tabId`）：自由 tab 容器「同一 view/layout 只开一个」的去重依据。
+ * `tabKeyOf` 是身份（可被 tabId 覆盖）；内容去重必须忽略 tabId，否则每次命令都会新开页签。
+ */
+export function contentKeyOf(tab) {
+  if (tab?.layoutId) return `layout:${tab.layoutId}`
+  if (tab?.viewKey) return `${tab.viewKey}|${tab.instanceKey ?? ''}`
   return '|'
 }
 

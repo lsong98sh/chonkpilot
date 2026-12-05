@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"github.com/chonkpilot/chonkpilot-data/facade"
@@ -126,6 +127,7 @@ func Build(cfg BootConfig, opts BuildOptions) (*App, error) {
 		app.Server = server.New(bus, server.Options{
 			LLMBase:         cfg.LLMBase,
 			LLMModel:        cfg.LLMModel,
+			FlowInsertMode:  os.Getenv("CHONKPILOT_FLOW_INSERT_MODE"),
 			GatewayServers:  opts.GatewayServers,
 			LogWriter:       opts.LogWriter,
 			Form:            cfg.Form,

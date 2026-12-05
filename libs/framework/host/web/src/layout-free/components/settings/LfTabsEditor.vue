@@ -9,57 +9,95 @@
 
     <div v-if="!model.length" class="te-empty">{{ emptyText }}</div>
 
-    <div v-for="(tab, i) in model" :key="i" class="te-row">
-      <span class="idx">{{ i + 1 }}</span>
-      <select :value="contentValue(tab)" @change="onView(i, $event)">
-        <optgroup label="视图">
-          <option
-            v-for="v in optionsFor(i)"
-            :key="v.key"
-            :value="v.key"
-            :disabled="v.disabled && v.key !== tab.viewKey"
-          >
-            {{ v.label }}{{ v.disabled && v.key !== tab.viewKey ? v.takenLabel : '' }}
+    <div v-for="(tab, i) in model" :key="i" class="te-item">
+      <div class="te-row">
+        <span class="idx">{{ i + 1 }}</span>
+        <select :value="contentValue(tab)" @change="onView(i, $event)">
+          <optgroup label="视图">
+            <option
+              v-for="v in optionsFor(i)"
+              :key="v.key"
+              :value="v.key"
+              :disabled="v.disabled && v.key !== tab.viewKey"
+            >
+              {{ v.label }}{{ v.disabled && v.key !== tab.viewKey ? v.takenLabel : '' }}
+            </option>
+          </optgroup>
+          <optgroup v-if="layoutOptions.length" label="子布局">
+            <option v-for="l in layoutOptions" :key="l.id" :value="`layout:${l.id}`">
+              {{ l.name }}（{{ l.id }}）
+            </option>
+          </optgroup>
+        </select>
+        <select
+          v-if="!tab.layoutId && isMulti(tab.viewKey)"
+          :value="tab.instanceKey ?? ''"
+          title="多实例 view 需要配套 key"
+          @change="onKey(i, $event)"
+        >
+          <option value="">不使用 key</option>
+          <option v-for="k in keyList" :key="k.key" :value="k.key">
+            {{ k.label }}（{{ k.key }} = {{ k.value }}）
           </option>
-        </optgroup>
-        <optgroup v-if="layoutOptions.length" label="子布局">
-          <option v-for="l in layoutOptions" :key="l.id" :value="`layout:${l.id}`">
-            {{ l.name }}（{{ l.id }}）
-          </option>
-        </optgroup>
-      </select>
-      <select
-        v-if="!tab.layoutId && isMulti(tab.viewKey)"
-        :value="tab.instanceKey ?? ''"
-        title="多实例 view 需要配套 key"
-        @change="onKey(i, $event)"
-      >
-        <option value="">不使用 key</option>
-        <option v-for="k in keyList" :key="k.key" :value="k.key">
-          {{ k.label }}（{{ k.key }} = {{ k.value }}）
-        </option>
-      </select>
-      <span v-else class="single">{{ tab.layoutId ? '子布局' : '单例' }}</span>
-      <input type="text" :value="tab.label ?? ''" placeholder="标签文字（可选）" @input="onLabel(i, $event)" />
-      <button class="mini" title="上移" :disabled="i === 0" @click="move(i, -1)">↑</button>
-      <button
-        class="mini"
-        title="下移"
-        :disabled="i === model.length - 1"
-        @click="move(i, 1)"
-      >
-        ↓
-      </button>
-      <button class="mini danger" title="删除" @click="remove(i)">✕</button>
+        </select>
+        <span v-else class="single">{{ tab.layoutId ? '子布局' : '单例' }}</span>
+        <input
+          class="tid"
+          type="text"
+          :value="tab.tabId ?? ''"
+          :title="tab.tabId ? `稳定标识 = tab:${tab.tabId}` : '可读页签 id（如 project-view）；留空保持默认身份'"
+          placeholder="页签 id（如 project-view）"
+          @input="onTabId(i, $event)"
+        />
+        <input type="text" :value="tab.label ?? ''" placeholder="标签文字（可选）" @input="onLabel(i, $event)" />
+        <button class="mini" title="上移" :disabled="i === 0" @click="move(i, -1)">↑</button>
+        <button
+          class="mini"
+          title="下移"
+          :disabled="i === model.length - 1"
+          @click="move(i, 1)"
+        >
+          ↓
+        </button>
+        <button class="mini danger" title="删除" @click="remove(i)">✕</button>
+      </div>
+      <div class="te-sub">
+        <button class="te-cmd-toggle" :class="{ open: expanded.has(i) }" @click="toggle(i)">
+          {{ expanded.has(i) ? '▾' : '▸' }} 页签命令（{{ (tab.commands ?? []).length }}）
+        </button>
+      </div>
+      <div v-if="expanded.has(i)" class="te-cmd-body">
+        <LfIconCommandsEditor
+          :model="tab.commands ?? []"
+          title="页签内命令图标"
+          empty-text="尚无页签命令。"
+          add-label="添加页签命令"
+          :slot-prefix="`${slot?.prefix ?? hostNodeId}#${i}`"
+          @change="(next) => onTabCommands(i, next)"
+        />
+      </div>
+    </div>
+
+    <!-- 标签栏常驻命令（区域级；抽屉也可传） -->
+    <div v-if="showBarCommands" class="te-bar-cmds">
+      <LfIconCommandsEditor
+        :model="barCommands"
+        title="标签栏常驻命令图标"
+        empty-text="尚无常驻命令。"
+        add-label="添加常驻命令"
+        :slot-prefix="`${slot?.prefix ?? hostNodeId}#bar`"
+        @change="(next) => emit('barCommandsChange', next)"
+      />
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { getView } from '../../config/views'
 import { useKeysStore } from '../../stores/keys'
 import { useConfigStore } from '../../stores/config'
+import LfIconCommandsEditor from './LfIconCommandsEditor.vue'
 
 /**
  * 标签页编辑器（区域 与 抽屉 共用）。
@@ -84,12 +122,24 @@ const props = defineProps({
   slot: { type: Object, default: null },
   title: { type: String, default: '标签页配置' },
   emptyText: { type: String, default: '尚未配置内容。' },
+  /** 标签栏常驻命令（区域级）；showBarCommands=false 时不渲染 */
+  barCommands: { type: Array, default: () => [] },
+  showBarCommands: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['change'])
+const emit = defineEmits(['change', 'barCommandsChange'])
 
 const keys = useKeysStore()
 const config = useConfigStore()
+
+/** 展开「页签命令」编辑器的行（本地 UI 状态，不入配置） */
+const expanded = ref(new Set())
+function toggle(i) {
+  const next = new Set(expanded.value)
+  if (next.has(i)) next.delete(i)
+  else next.add(i)
+  expanded.value = next
+}
 
 const keyList = computed(() => keys.list)
 
@@ -167,6 +217,17 @@ function onLabel(i, e) {
   emit('change', props.model.map((t, idx) => (idx === i ? { ...t, label } : t)))
 }
 
+/** 可读页签 id（稳定身份 `tab:<id>`；留空回落 viewKey/layout 身份）。非法字符由保存校验拦截。 */
+function onTabId(i, e) {
+  const raw = String(e.target.value || '').trim()
+  emit('change', props.model.map((t, idx) => (idx === i ? { ...t, tabId: raw || undefined } : t)))
+}
+
+/** 页签内命令（整组替换，父级落库） */
+function onTabCommands(i, next) {
+  emit('change', props.model.map((t, idx) => (idx === i ? { ...t, commands: next } : t)))
+}
+
 function move(i, delta) {
   const next = [...props.model]
   const target = i + delta
@@ -217,11 +278,51 @@ function remove(i) {
   padding: 6px 8px;
 }
 
+.te-item {
+  border-top: 1px dashed var(--lf-border);
+  padding: 4px 0;
+}
+
 .te-row {
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 0;
+  padding: 2px 0;
+  flex-wrap: wrap;
+}
+
+.te-row .tid {
+  flex: 0 0 140px;
+}
+
+.te-sub {
+  padding: 2px 0 0 21px;
+}
+
+.te-cmd-toggle {
+  border: 1px solid var(--lf-border-strong);
+  border-radius: 5px;
+  background: #fff;
+  color: var(--lf-text-weak);
+  font-size: 10px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.te-cmd-toggle.open,
+.te-cmd-toggle:hover {
+  border-color: var(--lf-accent);
+  color: var(--lf-accent);
+}
+
+.te-cmd-body {
+  padding-left: 21px;
+}
+
+.te-bar-cmds {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--lf-border);
 }
 
 .te-row select,

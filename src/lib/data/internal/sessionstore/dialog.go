@@ -239,9 +239,27 @@ func sortDialogs(out []DialogRow) {
 	})
 }
 
-// ListDialogFiles 返回 prjusr 数据根下 `dialogs/` 目录里的库文件名（不含目录；目录缺失 = 空）。
-func ListDialogFiles(prjUsrDBPath string) ([]string, error) {
-	dir := dialogDir(prjUsrDBPath)
+// ListDialogFiles 返回对话库文件名（不含目录；目录缺失 = 空）。
+//
+// SQL 合库模式：没有 per-dialog 文件，返回由 dialogs 目录行 ∪ 实际出现过的 dialog scope
+// 生成的**虚拟文件名**（`dialog-<hex>.db`），调用方仍用 DialogIDFromFile 解析并 OpenDialog；
+// OpenDialog 在合库模式会映射到共享用户库 + dialog scope。
+func ListDialogFiles(catalog *data.DB) ([]string, error) {
+	if catalog == nil {
+		return nil, nil
+	}
+	if catalog.IsSQL() && data.IsSQLMerged() {
+		ids, err := catalog.ListDialogIDs()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]string, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, DialogFileName(id))
+		}
+		return out, nil
+	}
+	dir := dialogDir(catalog.Path())
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -319,7 +337,7 @@ func Reconcile(catalog *data.DB) (ReconcileResult, error) {
 	if catalog == nil {
 		return res, errors.New("sessionstore: catalog is nil")
 	}
-	files, err := ListDialogFiles(catalog.Path())
+	files, err := ListDialogFiles(catalog)
 	if err != nil {
 		return res, err
 	}

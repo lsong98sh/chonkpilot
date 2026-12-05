@@ -38,3 +38,25 @@ type Policies struct {
 	Cancel   CancelPolicy
 	Continue ContinuePolicy
 }
+
+// DefaultToolMeta 返回工具未声明能力时的保守默认：等待期可插话、协作取消。
+//
+// 工具声明只能在此之上收窄（例如 ReadOnly / RiskIrreversible）。
+func DefaultToolMeta() ToolMeta {
+	return ToolMeta{WaitInterruptible: true, Risk: RiskMedium}
+}
+
+// ResolveCancelMode 按工具声明解析取消模式（声明只能收窄，默认沿用历史行为）：
+//   - 不可逆 → cooperative（绝不 abort）
+//   - 只读 → abort（不改外部状态，杀掉安全）
+//   - 其余 → cooperative（历史默认）
+func ResolveCancelMode(m ToolMeta) CancelMode {
+	switch {
+	case m.Risk == RiskIrreversible:
+		return CancelCooperativeMode
+	case m.ReadOnly:
+		return CancelAbortMode
+	default:
+		return CancelCooperativeMode
+	}
+}

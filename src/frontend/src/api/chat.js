@@ -174,3 +174,34 @@ export function publishLLMContinue(sessionId, text, turnId, llmName, thinkEnable
   const ack = mq.emit(EventNames.llmStart, payload, { timeout: 30000 })
   return { turn: turnId || '', ack }
 }
+
+// ── 恢复（resume ≠ continue，2026-12-01）──────────────────────────────────
+// 只针对**异常中断**（断网 / 强制退出 / abort）的主会话：末轮 interrupted、非用户取消、
+// 且存在被中断的工具。用户主动取消不可恢复（纯推理中断用「继续」）。
+// 服务端权威判定（前端只展示/触发），返回 {ok, resumable, running, turn, reason, tool_count, repaired}。
+export function getResumeStatus(sessionId, dialogId = '', workDir = '', dataDir = '') {
+  if (!sessionId) return Promise.resolve(null)
+  const payload = applyLLMScope({ session: sessionId }, sessionId, workDir, dataDir)
+  if (dialogId) payload.dialog_id = dialogId
+  return mq.emit(EventNames.llmResumeStatus, payload, { timeout: 10000 }).then((env) => {
+    const backend = env && env.backend
+    if (!backend || backend.ok === false) return null
+    return backend.result && typeof backend.result === 'object' ? backend.result : null
+  })
+}
+
+// 发起恢复：受理后服务端异步预演（只读工具重跑 / 非只读标记中断）再同 turn 续跑；
+// 进度经 `session-resume-progress` 推送，终态仍走 llm-complete（turn 复用）。
+// 返回 {accepted, turn, error}。
+export function publishResume(sessionId, turnId = '', dialogId = '', workDir = '', dataDir = '') {
+  if (!sessionId) return Promise.resolve(null)
+  const payload = applyLLMScope({ session: sessionId, turn: turnId || '' }, sessionId, workDir, dataDir)
+  if (dialogId) payload.dialog_id = dialogId
+  return mq.emit(EventNames.llmResume, payload, { timeout: 10000 }).then((env) => {
+    const backend = env && env.backend
+    if (!backend || backend.ok === false) {
+      return { accepted: false, error: (backend && backend.errors && backend.errors[0]) || 'backend unreachable' }
+    }
+    return backend.result && typeof backend.result === 'object' ? backend.result : { accepted: true }
+  })
+}

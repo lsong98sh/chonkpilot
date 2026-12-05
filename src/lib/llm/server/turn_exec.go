@@ -1,4 +1,4 @@
-// 执行辅助：本轮执行器（agentTurn 桥 → Chat + internal/run）使用的宿主端口与终态收口。
+// 执行辅助：本轮执行器（agentTurn 桥 → Chat + flowrun）使用的宿主端口与终态收口。
 //   - turnLLMClient/turnStepLLM：生产 LLM 端口（压缩、思维链上屏、usage、超窗兜底）；
 //   - finishTurn：终态判定（DecideTerminal → llm-complete）；
 //   - synthesizeDanglingToolResults：恢复轮补齐悬空 tool_call。
